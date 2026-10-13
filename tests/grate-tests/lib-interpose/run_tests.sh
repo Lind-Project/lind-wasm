@@ -1953,18 +1953,23 @@ run_test "gate0-callback" \
 
 # gate0-callback-cleanup: the same mechanism under repeated use. 20
 # ordinary calls followed by one call whose callback deliberately traps,
-# followed by one more ordinary call. "growth event #1" is required
-# (proves a proxy was installed at all) and "growth event #2" is forbidden
-# anywhere in the output (proves none of the 21 later callback-bearing
-# calls -- including the one right after the trap -- grew the table again;
-# every one of them reused the single reclaimed slot instead).
+# followed by one more ordinary call, all under a configured slot limit
+# of 1 (LIND_CALLBACK_PROXY_SLOTS=1). If slot reuse across calls were
+# broken -- the second of the 22 calls needing a second, never-reused
+# slot -- it would be rejected as exhausted, surfacing as
+# "FAIL: unexpected rejection on an ordinary call" and a nonzero exit
+# before the trap/recovery lines below ever printed. Reaching the final
+# PASS line proves every one of the 22 calls reused the one slot the
+# limit allows, including the call made right after the trapping one
+# (proving that slot's reclaim left it in a safely reusable state, not a
+# broken one).
 #
-# LIND_GRATE_WORKERS=1 pins this grate to a single worker: the growth
-# counter and free-slot list are both worker-local (each worker owns its
-# own table), so with the default pool of up to MAX_GRATE_WORKERS (32)
-# workers, 22 total calls round-robin across distinct, never-reused
-# workers and would never actually exercise slot reuse at all.
-LIND_GRATE_WORKERS=1 run_test "gate0-callback-cleanup" \
+# LIND_GRATE_WORKERS=1 pins this grate to a single worker: the proxy
+# pool is worker-local (each worker owns its own table), so with the
+# default pool of up to MAX_GRATE_WORKERS (32) workers, 22 total calls
+# round-robin across distinct, never-reused workers and would never
+# actually exercise slot reuse at all.
+LIND_GRATE_WORKERS=1 LIND_CALLBACK_PROXY_SLOTS=1 run_test "gate0-callback-cleanup" \
     "gate0-callback/callback_cage.c" \
     "gate0-callback/callback_grate.c" \
     "env=/lib/liblibrary_call_stub.so" "yes" \
@@ -1972,8 +1977,7 @@ LIND_GRATE_WORKERS=1 run_test "gate0-callback-cleanup" \
     -- "[gate0-callback-grate] registered 1/1 handlers" \
        "[Cage|gate0-callback] trapping callback correctly rejected" \
        "[Cage|gate0-callback] PASS: recovered after trap, callback executed, observed=42" \
-    -- "[lind-3i] callback proxy table growth event #1" \
-    -- "[lind-3i] callback proxy table growth event #2"
+    --
 
 # gate0-callback-abimismatch: callback ABI-lowering mismatch. The
 # grate declares the callback as taking one i64 where cage A's real
@@ -2014,6 +2018,57 @@ run_test "gate0-callback-null-accepted" \
     "/callback_cage_null_accepted.cwasm" \
     -- "[gate0-callback-grate-nullable] registered 1/1 handlers" \
        "[Cage|gate0-callback-null-accepted] PASS: NULL callback accepted (nullable)" \
+    --
+
+# gate0-callback-two-same: two callback-typed parameters of the SAME call
+# supplied the identical function pointer, under a configured slot limit
+# of 1 (LIND_CALLBACK_PROXY_SLOTS=1). If the second parameter didn't
+# reuse the first's already-installed proxy -- i.e. it repeated the
+# resolve/ABI-check/install sequence instead of recognizing the repeated
+# `(raw_index, signature)` pair -- it would need a second, never-reused
+# slot that the limit of 1 doesn't allow, surfacing as a rejected return
+# value and a FAIL line instead of the PASS line below. Reaching PASS
+# additionally proves invoking that one shared proxy through BOTH
+# parameters actually ran the real callback twice, in order, not just
+# once or out of order.
+LIND_CALLBACK_PROXY_SLOTS=1 run_test "gate0-callback-two-same" \
+    "gate0-callback/callback_cage_two_same.c" \
+    "gate0-callback/callback_grate_two.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_two_same.cwasm" \
+    -- "[gate0-callback-grate-two] registered 1/1 handlers" \
+       "[Cage|gate0-callback-two-same] PASS: shared proxy invoked twice, in order" \
+    --
+
+# gate0-callback-two-distinct: two callback-typed parameters of the SAME
+# call supplied genuinely DIFFERENT function pointers, under a configured
+# slot limit of 1 (LIND_CALLBACK_PROXY_SLOTS=1) -- not deduplicable, so
+# the second must be rejected as exhausted rather than silently granted a
+# slot beyond the configured limit. The cage's own PASS line requires
+# exactly that rejection (`ret == LIND_V2_GRATE_ERR`); the first,
+# genuinely allowed, parameter installing successfully is what makes the
+# call reach `library_call_two` at all instead of failing earlier.
+LIND_CALLBACK_PROXY_SLOTS=1 run_test "gate0-callback-two-distinct" \
+    "gate0-callback/callback_cage_two_distinct.c" \
+    "gate0-callback/callback_grate_two.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_two_distinct.cwasm" \
+    -- "[gate0-callback-grate-two] registered 1/1 handlers" \
+       "[Cage|gate0-callback-two-distinct] PASS: second distinct callback rejected (slot limit)" \
+    --
+
+# gate0-callback-scalar-result: a callback declared `(i32) -> i32`, not
+# the `(i32) -> ()` every other fixture in this directory uses. Proves
+# the typed proxy mechanism forwards a real, non-void result back
+# through the proxy -- every other fixture's proxy invocation passes an
+# empty `results` slice and so never exercises that path.
+run_test "gate0-callback-scalar-result" \
+    "gate0-callback/callback_cage_scalar_result.c" \
+    "gate0-callback/callback_grate_scalar_result.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_scalar_result.cwasm" \
+    -- "[gate0-callback-grate-scalar-result] registered 1/1 handlers" \
+       "[Cage|gate0-callback-scalar-result] PASS: callback result forwarded, ret=43" \
     --
 GRATE_NO_FPCAST_EMU=false
 GRATE_EXTRA=()
