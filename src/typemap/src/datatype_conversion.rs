@@ -727,3 +727,86 @@ pub fn sc_convert_arg_nullity(arg: u64, arg_cageid: u64, cageid: u64) -> bool {
 
     (arg as *const u8).is_null()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cage_helpers::validate_cageid;
+
+    // A cage ID that is always valid, used for tests that don't care about cage IDs.
+    const CAGE: u64 = 1;
+
+    // ---------- cage ID validation ----------
+
+    #[test]
+    fn validate_cageid_accepts_ids_in_range() {
+        assert!(validate_cageid(0, 0));
+        assert!(validate_cageid(1, 2));
+        assert!(validate_cageid(MAX_CAGEID as u64, MAX_CAGEID as u64));
+    }
+
+    #[test]
+    fn validate_cageid_rejects_ids_above_max() {
+        let too_big = MAX_CAGEID as u64 + 1;
+        assert!(!validate_cageid(too_big, CAGE));
+        assert!(!validate_cageid(CAGE, too_big));
+    }
+
+    // ---------- fast-mode round trips: value -> u64 -> value ----------
+    // In "fast" mode, each sc_convert_* function is a plain cast, so a value
+    // packed into a u64 must come back unchanged.
+
+    #[cfg(feature = "fast")]
+    #[test]
+    fn i32_round_trip() {
+        for v in [0i32, 1, 42, -1, -42, i32::MAX, i32::MIN] {
+            // sign-extended (how a negative i32 is usually widened to 64 bits)
+            assert_eq!(sc_convert_sysarg_to_i32(v as i64 as u64, CAGE, CAGE), v);
+            // zero-extended (only the low 32 bits are set)
+            assert_eq!(sc_convert_sysarg_to_i32(v as u32 as u64, CAGE, CAGE), v);
+        }
+    }
+
+    #[cfg(feature = "fast")]
+    #[test]
+    fn u32_round_trip() {
+        for v in [0u32, 1, 4096, u32::MAX] {
+            assert_eq!(sc_convert_sysarg_to_u32(v as u64, CAGE, CAGE), v);
+        }
+    }
+
+    #[cfg(feature = "fast")]
+    #[test]
+    fn i64_round_trip() {
+        for v in [0i64, 1, -1, i64::MAX, i64::MIN] {
+            assert_eq!(sc_convert_sysarg_to_i64(v as u64, CAGE, CAGE), v);
+        }
+    }
+
+    #[cfg(feature = "fast")]
+    #[test]
+    fn isize_and_usize_round_trip() {
+        for v in [0isize, 1, -1, isize::MAX, isize::MIN] {
+            assert_eq!(sc_convert_sysarg_to_isize(v as u64, CAGE, CAGE), v);
+        }
+        for v in [0usize, 1, usize::MAX] {
+            assert_eq!(sc_convert_sysarg_to_usize(v as u64, CAGE, CAGE), v);
+        }
+    }
+
+    // ---------- other helpers ----------
+
+    #[cfg(feature = "fast")]
+    #[test]
+    fn unusedarg_always_true_in_fast_mode() {
+        assert!(sc_unusedarg(0, CAGE));
+        assert!(sc_unusedarg(UNUSED_ARG, CAGE));
+        assert!(sc_unusedarg(12345, CAGE));
+    }
+
+    #[test]
+    fn arg_nullity_detects_null_pointer() {
+        assert!(sc_convert_arg_nullity(0, CAGE, CAGE));
+        assert!(!sc_convert_arg_nullity(0x1000, CAGE, CAGE));
+    }
+}
