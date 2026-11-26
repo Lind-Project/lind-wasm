@@ -148,6 +148,13 @@ pub extern "C" fn fork_syscall(
             exit_group_initiated: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
             grate_inflight: AtomicU64::new(0),
+            // A forked child starts with no destination arena of its own,
+            // even though `new_vmmap` above (cloned from the parent) may
+            // still carry a vmmap entry for the parent's arena mapping if
+            // one existed. That inherited entry is simply never reused;
+            // fork does not yet transfer destination-arena ownership to
+            // the child.
+            destination_arena: Mutex::new(None),
         };
 
         // increment child counter for parent

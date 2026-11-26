@@ -331,6 +331,7 @@ pub fn rawposix_start(verbosity: isize) {
         exit_group_initiated: AtomicBool::new(false),
         is_dead: AtomicBool::new(false),
         grate_inflight: AtomicU64::new(0),
+        destination_arena: Mutex::new(None),
     };
 
     // Add cage to cagetable

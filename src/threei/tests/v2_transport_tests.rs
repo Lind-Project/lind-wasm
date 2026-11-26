@@ -54,6 +54,7 @@ fn ensure_test_cage(cageid: u64) {
             exit_group_initiated: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
             grate_inflight: AtomicU64::new(0),
+            destination_arena: Mutex::new(None),
         };
         cage::add_cage(cageid, test_cage);
     }

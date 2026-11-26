@@ -251,6 +251,11 @@ pub struct Cage {
     /// Could also be moved to wasmtime/crate/lind-3i if grate_inflight
     /// tracking is considered a VMContext-level concern.
     pub grate_inflight: AtomicU64,
+    /// This cage's own destination arena for cross-cage marshalling (see
+    /// `memory::destination_arena`'s module doc), created lazily by
+    /// `reserve_destination` on this cage's first use as a reservation
+    /// target. `None` until then.
+    pub destination_arena: Mutex<Option<crate::memory::DestinationArena>>,
 }
 
 /// We achieve an O(1) complexity for our cage map implementation through the following three approaches:
@@ -464,6 +469,7 @@ mod tests {
             exit_group_initiated: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
             grate_inflight: AtomicU64::new(0),
+            destination_arena: Mutex::new(None),
         };
 
         add_cage(2, test_cage);

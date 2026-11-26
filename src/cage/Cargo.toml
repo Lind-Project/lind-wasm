@@ -16,6 +16,7 @@ arc-swap = "1"
 
 [dev-dependencies]
 criterion = "0.5"
+serial_test = "3"
 
 [features]
 disable_signals = []
