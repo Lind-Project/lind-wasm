@@ -62,3 +62,7 @@ pub const REGISTER_LIB_HANDLER_SYSCALL: u64 = 1004;
 ///
 /// Match the definition in `glibc/lind_syscall_num.h`.
 pub const REGISTER_LIB_HANDLER_V2_SYSCALL: u64 = 1005;
+/// 3i-specific syscall number for `reserve_destination_buffer`.
+///
+/// Match the definition in `glibc/lind_syscall_num.h`.
+pub const RESERVE_DESTINATION_BUFFER_SYSCALL: u64 = 1006;

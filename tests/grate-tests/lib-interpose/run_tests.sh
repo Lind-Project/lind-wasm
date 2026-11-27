@@ -190,6 +190,21 @@ fi
 cp "$SCRIPT_DIR/gate0-callback/liblibrary_call_stub.so" "$LINDFS/lib/liblibrary_call_stub.so"
 echo ""
 
+# destbuf-ptr-callback/liblibrary_call_ptr_stub.c: preloaded fallback for
+# the destination-buffer pointer-bearing callback tests below -- same
+# fail-closed-stub role as the others above.
+echo "Building shared fixture: liblibrary_call_ptr_stub.so"
+if ! "$LIND_COMPILE" --compile-library \
+        "$SCRIPT_DIR/destbuf-ptr-callback/liblibrary_call_ptr_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build destbuf-ptr-callback/liblibrary_call_ptr_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/destbuf-ptr-callback/liblibrary_call_ptr_stub.so" \
+    "$LINDFS/lib/liblibrary_call_ptr_stub.so"
+echo ""
+
 # auto-v2wide/v2wide_adapters.c is generated fresh here with
 # tools/marshal-gen/gen_v2_adapter.py from the checked-in
 # auto-v2wide/v2wide.spec.json) -- same "compiled fresh from source each
@@ -2069,6 +2084,83 @@ run_test "gate0-callback-scalar-result" \
     "/callback_cage_scalar_result.cwasm" \
     -- "[gate0-callback-grate-scalar-result] registered 1/1 handlers" \
        "[Cage|gate0-callback-scalar-result] PASS: callback result forwarded, ret=43" \
+    --
+GRATE_NO_FPCAST_EMU=false
+GRATE_EXTRA=()
+
+# --------------------------------------------------------------------------
+# destbuf-ptr-callback: pointer-bearing cross-cage callbacks, backed by
+# the destination-buffer-allocation primitive (reserve_destination_buffer,
+# cage/src/memory/destination_arena.rs). The main grate adapter
+# (callback_grate_ptr.c) reserves storage inside the SOURCE cage, copies
+# its own local value in, invokes the real callback through it, and
+# copies the result back out -- reusing Gate 0-2's typed-proxy/re-entry
+# mechanism completely unmodified, since a pointer argument lowers to the
+# exact same i32 the existing proxy machinery already forwards. The two
+# copy_in_fails/copy_out_fails adapter variants are deliberately
+# misbehaving siblings that prove a rejected copy is actually checked,
+# not ignored.
+#
+# Same GRATE_NO_FPCAST_EMU/--growable-table requirements as gate0-callback
+# above, and for the same reason: a runtime-installed host Func proxy
+# never gets wrapped into Binaryen's fpcast-emulation shape.
+# --------------------------------------------------------------------------
+GRATE_EXTRA=(-Wl,--export-table -Wl,--growable-table)
+GRATE_NO_FPCAST_EMU=true
+
+# IN + INOUT case: the callback increments the int it receives through
+# the pointer. Requires the grate's own IN value (41) to have reached
+# this cage's real callback, and that callback's write (42) to have been
+# copied back out -- `ran` additionally proves this cage's own instance
+# executed the callback, not a fallback or an extra Store.
+run_test "destbuf-ptr-callback" \
+    "destbuf-ptr-callback/callback_cage_inout_ptr.c" \
+    "destbuf-ptr-callback/callback_grate_ptr.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/callback_cage_inout_ptr.cwasm" \
+    -- "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback] PASS: IN byte seen and INOUT update returned, ret=42" \
+    --
+
+# destbuf-ptr-callback-out: the SAME grate adapter, but this cage's
+# callback writes a value (1337) unrelated to whatever IN byte the grate
+# supplied (41) -- isolating the OUT copy-back path specifically. The
+# grate's own IN value never equals 1337, so this can only pass if the
+# post-call copy genuinely read this cage's memory after the callback ran.
+run_test "destbuf-ptr-callback-out" \
+    "destbuf-ptr-callback/callback_cage_out_ptr.c" \
+    "destbuf-ptr-callback/callback_grate_ptr.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/callback_cage_out_ptr.cwasm" \
+    -- "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback-out] PASS: OUT write copied back, ret=1337" \
+    --
+
+# destbuf-ptr-callback-copy-in-fails: a deliberately misbehaving adapter
+# (callback_grate_ptr_copy_in_fails.c) requests an oversized copy-in.
+# copy_data_between_cages must reject it, and the adapter must report
+# that rejection (GRATE_ERR) rather than invoking the callback anyway.
+run_test "destbuf-ptr-callback-copy-in-fails" \
+    "destbuf-ptr-callback/callback_cage_copy_in_fails.c" \
+    "destbuf-ptr-callback/callback_grate_ptr_copy_in_fails.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/callback_cage_copy_in_fails.cwasm" \
+    -- "[gate-destbuf-ptr-callback-copy-in-fails-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback-copy-in-fails] PASS: copy-in rejected, callback never ran" \
+    -- \
+    -- "[Cage|destbuf-ptr-callback-copy-in-fails] FAIL: callback invoked despite copy-in failure"
+
+# destbuf-ptr-callback-copy-out-fails: the callback runs normally, but
+# the adapter's copy-out is deliberately oversized. The adapter must
+# report the rejection rather than returning its own stale local_value
+# (41) as if it were the callback's real result.
+run_test "destbuf-ptr-callback-copy-out-fails" \
+    "destbuf-ptr-callback/callback_cage_copy_out_fails.c" \
+    "destbuf-ptr-callback/callback_grate_ptr_copy_out_fails.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/callback_cage_copy_out_fails.cwasm" \
+    -- "[gate-destbuf-ptr-callback-copy-out-fails-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback-copy-out-fails] PASS: copy-out rejected instead of returning a stale value" \
     --
 GRATE_NO_FPCAST_EMU=false
 GRATE_EXTRA=()

@@ -230,6 +230,33 @@ int copy_data_between_cages(uint64_t thiscage, uint64_t targetcage, uint64_t src
     );
 }
 
+// 3i function call to reserve a block of readable/writable, non-
+// executable storage inside another cage's own destination arena, for a
+// stub that needs to copy pointer-bearing data into that cage before
+// invoking a function there with pointers valid in it.
+// target_cage: the cage whose destination arena receives the reservation
+// bytes: size of the block to reserve
+// alignment: required alignment of the returned address (a power of two,
+//            at most the host page size)
+// Returns the reserved wasm32 address inside target_cage's own address
+// space, or 0 on any failure (unknown cage, invalid alignment, overflow,
+// exhaustion, or a first-time mapping failure).
+uint32_t reserve_destination_buffer(uint64_t target_cage, uint64_t bytes, uint64_t alignment)
+{
+    uint64_t self_cageid = (uint64_t)getpid();
+    return (uint32_t)make_threei_call(
+        RESERVE_DESTINATION_BUFFER_SYSCALL,
+        NOTUSED, // callname is not used in the trampoline
+        self_cageid,
+        self_cageid, // self_cageid and target_cageid are the same to adapt with regular make_syscall lookup logic in 3i
+        target_cage, NOTUSED,
+        bytes, NOTUSED,
+        alignment, NOTUSED,
+        NOTUSED, NOTUSED, NOTUSED, NOTUSED, NOTUSED, NOTUSED,
+        TRANSLATE_ERRNO_OFF /* do not translate errno: return the raw result */
+    );
+}
+
 // 3i function call to copy handler table to a target cage
 // typically used when a new cage is created and we need to copy the syscall handler 
 // table from another cage (has the handlers different than default rawposix registration) 

@@ -15,9 +15,10 @@ use sysdefs::constants::{
 };
 use threei::{
     copy_data_between_cages, copy_handler_table_to_cage, register_handler, register_lib_handler,
-    register_lib_handler_v2, COPY_DATA_BETWEEN_CAGES_SYSCALL, COPY_HANDLER_TABLE_TO_CAGE_SYSCALL,
-    EXITING_TABLE, REGISTER_HANDLER_SYSCALL, REGISTER_LIB_HANDLER_SYSCALL,
-    REGISTER_LIB_HANDLER_V2_SYSCALL, RUNTIME_TYPE_WASMTIME,
+    register_lib_handler_v2, reserve_destination_buffer, COPY_DATA_BETWEEN_CAGES_SYSCALL,
+    COPY_HANDLER_TABLE_TO_CAGE_SYSCALL, EXITING_TABLE, REGISTER_HANDLER_SYSCALL,
+    REGISTER_LIB_HANDLER_SYSCALL, REGISTER_LIB_HANDLER_V2_SYSCALL,
+    RESERVE_DESTINATION_BUFFER_SYSCALL, RUNTIME_TYPE_WASMTIME,
 };
 
 /// Function signature for a RawPOSIX syscall handler.
@@ -209,16 +210,36 @@ pub fn register_threei_syscall(self_cageid: u64) -> i32 {
         UNUSED_ID,
     );
 
+    // Register `reserve_destination_buffer` syscall for this cage
+    let fp_reserve_destination_buffer = reserve_destination_buffer as *const () as usize as u64;
+    let reserve_destination_buffer_ret = register_handler(
+        UNUSED_ID,
+        THREEI_CAGEID,
+        self_cageid,
+        RESERVE_DESTINATION_BUFFER_SYSCALL,
+        RUNTIME_TYPE_WASMTIME,
+        THREEI_CAGEID,
+        fp_reserve_destination_buffer,
+        UNUSED_ID,
+        UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
+        UNUSED_ID,
+    );
+
     // Check registration results and panic if any fail
     if register_ret != 0
         || copy_data_ret != 0
         || copy_handler_table_ret != 0
         || register_lib_ret != 0
         || register_lib_v2_ret != 0
+        || reserve_destination_buffer_ret != 0
     {
         panic!(
-            "register_threei_syscall: failed to register 3i syscalls, register_ret {}, copy_data_ret {}, copy_handler_table_ret {}, register_lib_ret {}, register_lib_v2_ret {}",
-            register_ret, copy_data_ret, copy_handler_table_ret, register_lib_ret, register_lib_v2_ret
+            "register_threei_syscall: failed to register 3i syscalls, register_ret {}, copy_data_ret {}, copy_handler_table_ret {}, register_lib_ret {}, register_lib_v2_ret {}, reserve_destination_buffer_ret {}",
+            register_ret, copy_data_ret, copy_handler_table_ret, register_lib_ret, register_lib_v2_ret, reserve_destination_buffer_ret
         );
     }
     0

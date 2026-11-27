@@ -63,4 +63,15 @@ int register_lib_handler_v2(uint64_t target_cage,
     const char *adapter_export,
     const char *signature_desc);
 
+// Reserves `bytes` (aligned to `alignment`) of readable/writable, non-
+// executable storage inside `target_cage`'s own destination arena, for a
+// stub that needs to copy pointer-bearing data into that cage before
+// invoking a function there with pointers valid in it. `alignment` must
+// be a power of two, at most the host page size. Returns the reserved
+// wasm32 address inside `target_cage`'s own address space, or 0 on any
+// failure.
+uint32_t reserve_destination_buffer(uint64_t target_cage,
+    uint64_t bytes,
+    uint64_t alignment);
+
 #endif // _LIND_SYSCALL_H

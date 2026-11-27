@@ -1032,6 +1032,61 @@ pub fn copy_data_between_cages(
     destaddr
 }
 
+/***************************** reserve_destination_buffer *****************************/
+
+/// Reserves `bytes` (aligned to `alignment`) of readable/writable,
+/// non-executable storage inside `target_cage`'s own destination arena,
+/// for a stub running elsewhere that needs to copy pointer-bearing data
+/// into `target_cage` before invoking a function there with pointers
+/// valid in it. See `cage::reserve_destination`'s own doc for the
+/// underlying primitive and its exact failure conditions.
+///
+/// Arguments (following the make_syscall convention):
+///   arg1 = target_cage — the cage whose destination arena receives the
+///          reservation
+///   arg2 = bytes       — size of the block to reserve
+///   arg3 = alignment   — required alignment: a power of two, at most the
+///          host page size
+///
+/// Returns the reserved wasm32 address inside `target_cage`'s own address
+/// space, or 0 on any rejection (unknown cage, invalid alignment,
+/// overflow, exhaustion, or a first-time mapping failure).
+/// `cage::reserve_destination` itself never returns 0 on success, so 0 is
+/// an unambiguous failure sentinel here -- the caller-side wrapper treats
+/// it the same way (see `reserve_destination_buffer` in `lind_syscall.c`).
+pub fn reserve_destination_buffer(
+    _self_cageid: u64,
+    _target_cageid: u64,
+    target_cage: u64,
+    _arg1cage: u64,
+    bytes: u64,
+    _arg2cage: u64,
+    alignment: u64,
+    _arg3cage: u64,
+    _arg4: u64,
+    _arg4cage: u64,
+    _arg5: u64,
+    _arg5cage: u64,
+    _arg6: u64,
+    _arg6cage: u64,
+) -> u64 {
+    let Ok(bytes) = u32::try_from(bytes) else {
+        eprintln!("[3i|reserve_destination_buffer] bytes {bytes} exceeds a u32");
+        return 0;
+    };
+    let Ok(alignment) = u32::try_from(alignment) else {
+        eprintln!("[3i|reserve_destination_buffer] alignment {alignment} exceeds a u32");
+        return 0;
+    };
+    match cage::reserve_destination(target_cage, bytes, alignment) {
+        Ok(addr) => addr as u64,
+        Err(reason) => {
+            eprintln!("[3i|reserve_destination_buffer] rejected: {reason:?}");
+            0
+        }
+    }
+}
+
 /***************************** register_lib_handler *****************************/
 
 /// Register a library-level 3i handler for a specific (lib_name, symbol_name) in target_cage.
