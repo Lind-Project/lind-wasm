@@ -20,8 +20,6 @@ docker run \
   --cap-add=SYS_PTRACE \
   -v $(pwd):/home/lind/lind-wasm \
   -v $(pwd)/../lind-wasm-example-grates:/home/lind/lind-wasm-example-grates \
-  -v $(pwd)/../scratch:/home/lind/scratch \
-  -v $(pwd)/../glibc-new:/home/lind/glibc-new \
   -v $(pwd)/../glibc-2.35:/home/lind/glibc-2.35 \
   -v $(pwd)/../gsfork-prototype/rewriter-v2:/home/lind/rewriter \
   lind-mnt-dev \
