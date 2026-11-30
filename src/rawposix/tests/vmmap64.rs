@@ -13,12 +13,11 @@ fn memory_syscalls_use_the_guest_base_of_a_relocated_cage() {
     let guest = 0x2_0000_0000usize;
     cagetable_init();
     add_cage(ID, Cage::new(ID, ID, "/".into()));
-    init_vmmap(ID, host, Some(1), VmmapBitWidth::Vmmap64Bit);
+    init_vmmap(ID, host, guest, Some(1), VmmapBitWidth::Vmmap64Bit);
     let cage = get_cage(ID).unwrap();
     {
         let mut map = cage.vmmap.write();
         map.end_address = 4;
-        map.set_logical_offset(host.wrapping_sub(guest));
     }
 
     let addr = (guest + 3 * page) as u64;

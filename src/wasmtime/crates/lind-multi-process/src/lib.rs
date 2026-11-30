@@ -469,6 +469,7 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                     cage::init_vmmap(
                         child_cageid,
                         child_memory_base.unwrap() as usize,
+                        0,
                         None,
                         VmmapBitWidth::Vmmap32Bit,
                     );
@@ -2548,6 +2549,7 @@ pub fn attach_shared_memory<
         cage::init_vmmap(
             cageid as u64,
             memory_base as usize,
+            0,
             None,
             VmmapBitWidth::Vmmap32Bit,
         );

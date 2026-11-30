@@ -42,7 +42,7 @@ fn make_cage(cageid: u64) -> Cage {
 fn setup(cageid: u64, entries: &[(usize, usize, i32)]) -> u64 {
     add_cage(cageid, make_cage(cageid));
     let base = unsafe { alloc_zeroed(Layout::from_size_align(8 * PG as usize, 1 << 16).unwrap()) };
-    init_vmmap(cageid, base as usize, None, cage::VmmapBitWidth::Vmmap32Bit);
+    init_vmmap(cageid, base as usize, 0, None, cage::VmmapBitWidth::Vmmap32Bit);
     let cage = cage::get_cage(cageid).unwrap();
     let mut vmmap = cage.vmmap.write();
     for &(page, npages, prot) in entries {

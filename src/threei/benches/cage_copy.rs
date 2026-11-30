@@ -68,7 +68,7 @@ fn setup_cage(cageid: u64) -> u64 {
     let layout = Layout::from_size_align(size, 1 << 16).unwrap();
     let base = unsafe { alloc_zeroed(layout) } as usize;
     assert!(base != 0);
-    init_vmmap(cageid, base, None, cage::VmmapBitWidth::Vmmap32Bit);
+    init_vmmap(cageid, base, 0, None, cage::VmmapBitWidth::Vmmap32Bit);
 
     let cage = cage::get_cage(cageid).unwrap();
     let mut vmmap = cage.vmmap.write();

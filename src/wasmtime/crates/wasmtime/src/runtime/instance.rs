@@ -570,6 +570,7 @@ impl Instance {
                 init_vmmap(
                     cageid,
                     memory_base,
+                    0,
                     Some(required_memory_page as usize),
                     cage::VmmapBitWidth::Vmmap32Bit,
                 );

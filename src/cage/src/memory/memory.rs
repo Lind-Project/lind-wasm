@@ -162,16 +162,17 @@ pub fn fork_vmmap(parent_cageid: u64, child_cageid: u64) {
     child_vmmap.set_heap_start(parent_vmmap.heap_start);
 }
 
-/// Initialize the host base and address model for this cage.
+/// Initialize the host and guest addresses of page zero and the guest address width.
 pub fn init_vmmap(
     cageid: u64,
-    base_address: usize,
+    host_base: usize,
+    guest_base: usize,
     heap_start: Option<usize>,
     user_addr_bit_width: VmmapBitWidth,
 ) {
     let cage = get_cage(cageid).unwrap();
     let mut vmmap = cage.vmmap.write();
-    vmmap.set_base_address(base_address);
+    vmmap.set_bases(host_base, guest_base);
     if heap_start.is_some() {
         vmmap.set_heap_start(heap_start.unwrap());
     }
