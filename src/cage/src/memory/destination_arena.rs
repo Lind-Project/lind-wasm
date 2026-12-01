@@ -87,10 +87,12 @@ pub struct DestinationArena {
     base: u32,
     /// Total bytes reserved for this arena's one backing mapping.
     capacity: u32,
-    /// Bytes already handed out, including alignment padding. Monotonic;
-    /// nothing currently resets it, including cage teardown or `exec` --
-    /// a cage's destination arena outlives its own image until the whole
-    /// `Cage` is dropped.
+    /// Bytes already handed out, including alignment padding. Monotonic
+    /// within one image: nothing resets it while the image that created it
+    /// is still running, including a successful fork (the child gets an
+    /// independent copy of this same value). `exec_syscall` discards the
+    /// whole record, since the new image's vmmap no longer has any entry
+    /// for it.
     used: u32,
 }
 

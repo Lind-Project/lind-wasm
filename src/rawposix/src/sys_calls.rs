@@ -148,13 +148,16 @@ pub extern "C" fn fork_syscall(
             exit_group_initiated: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
             grate_inflight: AtomicU64::new(0),
-            // A forked child starts with no destination arena of its own,
-            // even though `new_vmmap` above (cloned from the parent) may
-            // still carry a vmmap entry for the parent's arena mapping if
-            // one existed. That inherited entry is simply never reused;
-            // fork does not yet transfer destination-arena ownership to
-            // the child.
-            destination_arena: Mutex::new(None),
+            // If the parent already had a destination arena, the child
+            // inherits an independent copy of its bookkeeping (base,
+            // capacity, used) -- the real bytes behind that mapping are
+            // already duplicated into the child's own memory generically,
+            // the same way as any other mapped vmmap region, by
+            // `fork_vmmap` (called separately once the child cage exists).
+            // From this point on the parent and child bump-allocate from
+            // their own independent `used` cursors into their own,
+            // already-independent copies of that memory.
+            destination_arena: Mutex::new(*selfcage.destination_arena.lock()),
         };
 
         // increment child counter for parent
@@ -301,6 +304,13 @@ pub extern "C" fn exec_syscall(
         // to avoid extra allocations.
         let mut vmmap = selfcage.vmmap.write();
         vmmap.clear(); //todo: this just clean the vmmap in the cage, still need some modify for wasmtime and call to kernal
+
+        // The old image's destination arena record, if any, no longer
+        // corresponds to anything in the vmmap just cleared above; discard
+        // it so a post-exec reservation creates a fresh mapping instead of
+        // reusing a stale base/cursor the new image's vmmap knows nothing
+        // about.
+        *selfcage.destination_arena.lock() = None;
 
         // perform signal related clean up
         // all the signal handler becomes default after exec

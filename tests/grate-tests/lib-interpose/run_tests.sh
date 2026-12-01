@@ -219,6 +219,21 @@ cp "$SCRIPT_DIR/destbuf-nested-reservations/liblibrary_call_ptr_multi_stub.so" \
     "$LINDFS/lib/liblibrary_call_ptr_multi_stub.so"
 echo ""
 
+# destbuf-lifecycle/liblifecycle_stub.c: preloaded fallback for the Stage 4
+# lifecycle tests below (both the pointer-bearing and scalar-only imports
+# they exercise).
+echo "Building shared fixture: liblifecycle_stub.so"
+if ! "$LIND_COMPILE" --compile-library \
+        "$SCRIPT_DIR/destbuf-lifecycle/liblifecycle_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build destbuf-lifecycle/liblifecycle_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/destbuf-lifecycle/liblifecycle_stub.so" \
+    "$LINDFS/lib/liblifecycle_stub.so"
+echo ""
+
 # auto-v2wide/v2wide_adapters.c is generated fresh here with
 # tools/marshal-gen/gen_v2_adapter.py from the checked-in
 # auto-v2wide/v2wide.spec.json) -- same "compiled fresh from source each
@@ -2282,7 +2297,162 @@ run_test "destbuf-library-dest" \
 GRATE_NO_FPCAST_EMU=false
 GRATE_EXTRA=()
 GRATE_NO_FPCAST_EMU=false
+
+# --------------------------------------------------------------------------
+# destbuf-lifecycle: Stage 4's lifecycle acceptance items -- many repeated
+# reservations stay monotonic, a trapping callback doesn't corrupt an
+# earlier successful reservation, a scalar-only callback never touches the
+# arena, and exec leaves the arena in the state section 8 describes (fork's
+# own equivalent is destbuf-lifecycle-fork below, a separate static probe).
+# Chains callback_grate_ptr.c (G1, reused unmodified) and
+# gate0-callback/callback_grate_scalar_result.c (G2, reused unmodified)
+# ahead of one multi-mode destination cage, the same positional-argv
+# chaining destbuf-nested-reservations uses. Compiled once and run once per
+# mode below, since only the trailing mode argument (and, for "scalar"/
+# "exec", the configured arena capacity) differs between runs.
+# --------------------------------------------------------------------------
+run_destbuf_lifecycle() {
+    GRATE_NO_FPCAST_EMU=true
+    if ! compile_grate "$SCRIPT_DIR/destbuf-ptr-callback/callback_grate_ptr.c" \
+            -Wl,--export-table -Wl,--growable-table; then
+        GRATE_NO_FPCAST_EMU=false
+        fail_test "destbuf-lifecycle" build "COMPILE_STEP_FAILED (first grate)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    if ! compile_grate "$SCRIPT_DIR/gate0-callback/callback_grate_scalar_result.c" \
+            -Wl,--export-table -Wl,--growable-table; then
+        GRATE_NO_FPCAST_EMU=false
+        fail_test "destbuf-lifecycle" build "COMPILE_STEP_FAILED (second grate)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    GRATE_NO_FPCAST_EMU=false
+    if ! compile_src "$SCRIPT_DIR/destbuf-lifecycle/lifecycle_cage.c"; then
+        fail_test "destbuf-lifecycle" build "COMPILE_STEP_FAILED (cage)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+
+    cp "$SCRIPT_DIR/destbuf-ptr-callback/callback_grate_ptr.cwasm" "$GRATES_DIR/"
+    cp "$SCRIPT_DIR/gate0-callback/callback_grate_scalar_result.cwasm" \
+        "$LINDFS/callback_grate_scalar_result.cwasm"
+    cp "$SCRIPT_DIR/destbuf-lifecycle/lifecycle_cage.cwasm" "$LINDFS/lifecycle_cage.cwasm"
+
+    # mode:capacity_env (capacity_env empty -> default capacity):test_name
+    local mode_desc
+    for mode_desc in \
+        "repeated:20:destbuf-lifecycle-repeated" \
+        "scalar:4:destbuf-lifecycle-scalar" \
+        "trap:12:destbuf-lifecycle-trap" \
+        "exec:8:destbuf-lifecycle-exec"
+    do
+        local mode="${mode_desc%%:*}" rest="${mode_desc#*:}"
+        local capacity="${rest%%:*}" name="${rest#*:}"
+
+        local output exit_code
+        output=$(cd "$LINDFS" && \
+            LIND_DESTINATION_ARENA_CAPACITY="$capacity" \
+            timeout 30 "$LIND_RUN" \
+            --preload "env=/lib/liblifecycle_stub.so:interposed" \
+            "grates/callback_grate_ptr.cwasm" \
+            "/callback_grate_scalar_result.cwasm" "/lifecycle_cage.cwasm" "$mode" 2>&1)
+        exit_code=$?
+
+        local expect=(
+            "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers"
+            "[gate0-callback-grate-scalar-result] registered 1/1 handlers"
+        )
+        case "$mode" in
+            exec)
+                expect+=(
+                    "[Cage|destbuf-lifecycle] about to exec self"
+                    "[Cage|destbuf-lifecycle] PASS: exec"
+                )
+                ;;
+            *)
+                expect+=("[Cage|destbuf-lifecycle] PASS: $mode")
+                ;;
+        esac
+
+        local missing=() m line
+        if ! m="$(match_ordered_lines "$output" "${expect[@]}")"; then
+            while IFS= read -r line; do missing+=("$line"); done <<<"$m"
+        fi
+
+        if [[ "$exit_code" -ne 0 || ${#missing[@]} -gt 0 ]]; then
+            if [[ "$exit_code" -ne 0 ]]; then
+                fail_test "$name" "$(category_for "$output" "$exit_code")" "$output"
+            else
+                fail_test "$name" "$(category_for "$output" 0)" \
+                    "validation failed:
+$(printf '  - %s\n' "${missing[@]}")
+--- actual output ---
+$output"
+            fi
+        else
+            pass_test "$name"
+        fi
+        DECLARED_TESTS+=("$name")
+    done
+
+    rm -f "$GRATES_DIR/callback_grate_ptr.cwasm" \
+        "$LINDFS/callback_grate_scalar_result.cwasm" "$LINDFS/lifecycle_cage.cwasm"
+}
+run_destbuf_lifecycle
 GRATE_EXTRA=()
+
+# --------------------------------------------------------------------------
+# destbuf-lifecycle-fork: a dedicated, plain STATIC application (no grate
+# chain, no callback transport) -- see fork_probe.c's own doc for why: it
+# calls reserve_destination_buffer directly, self-targeting its own cage
+# id, which (like register_lib_handler) only resolves in a static build,
+# and needs no callback-proxy table at all, sidestepping a freshly-forked
+# child cage's separate, pre-existing lack of one. Proves the fix itself --
+# cursor and capacity inherited, not just bytes -- not only inherited
+# bytes.
+# --------------------------------------------------------------------------
+run_destbuf_lifecycle_fork_probe() {
+    if ! "$LIND_COMPILE" -s "$SCRIPT_DIR/destbuf-lifecycle/fork_probe.c" \
+            > /tmp/lib-interpose-compile.log 2>&1; then
+        fail_test "destbuf-lifecycle-fork" build "COMPILE_STEP_FAILED
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    cp "$SCRIPT_DIR/destbuf-lifecycle/fork_probe.cwasm" "$LINDFS/fork_probe.cwasm"
+
+    local output exit_code
+    output=$(cd "$LINDFS" && \
+        LIND_DESTINATION_ARENA_CAPACITY=12 \
+        timeout 30 "$LIND_RUN" "fork_probe.cwasm" 2>&1)
+    exit_code=$?
+
+    local expect=(
+        "[Cage|destbuf-lifecycle-fork-probe] PASS: child"
+        "[Cage|destbuf-lifecycle-fork-probe] PASS: fork"
+    )
+    local missing=() m line
+    if ! m="$(match_ordered_lines "$output" "${expect[@]}")"; then
+        while IFS= read -r line; do missing+=("$line"); done <<<"$m"
+    fi
+
+    if [[ "$exit_code" -ne 0 || ${#missing[@]} -gt 0 ]]; then
+        if [[ "$exit_code" -ne 0 ]]; then
+            fail_test "destbuf-lifecycle-fork" "$(category_for "$output" "$exit_code")" "$output"
+        else
+            fail_test "destbuf-lifecycle-fork" "$(category_for "$output" 0)" \
+                "validation failed:
+$(printf '  - %s\n' "${missing[@]}")
+--- actual output ---
+$output"
+        fi
+    else
+        pass_test "destbuf-lifecycle-fork"
+    fi
+    DECLARED_TESTS+=("destbuf-lifecycle-fork")
+    rm -f "$LINDFS/fork_probe.cwasm"
+}
+run_destbuf_lifecycle_fork_probe
 
 # --------------------------------------------------------------------------
 # Completeness check: every directory with a *_grate.c must be declared
