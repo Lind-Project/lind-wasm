@@ -10,15 +10,13 @@
 //! `threei::copy_data_between_cages`) so the same file can be run against
 //! different implementations of those functions.
 use cage::memory::{check_addr_read, init_vmmap, MemoryBackingType, VmmapOps};
-use cage::timer::IntervalTimer;
-use cage::{
-    add_cage, cagetable_init, AtomicBool, AtomicU64, Cage, Condvar, Mutex, PathBuf, RwLock,
-};
+use cage::{add_cage, cagetable_init, Cage};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use std::alloc::{alloc_zeroed, Layout};
-use std::sync::{Arc, Barrier, OnceLock};
+use std::sync::{Barrier, OnceLock};
 use std::time::{Duration, Instant};
 use sysdefs::constants::fs_const::{MAP_ANONYMOUS, MAP_PRIVATE, PAGESIZE, PROT_READ, PROT_WRITE};
+use sysdefs::constants::lind_platform_const::RUNTIME_TYPE_WASMTIME;
 
 const SRC_CAGE: u64 = 1;
 const DST_CAGE: u64 = 2;
@@ -35,28 +33,7 @@ const DATA_FIRST_PAGE: usize = 256;
 static BASES: OnceLock<(u64, u64)> = OnceLock::new();
 
 fn make_cage(cageid: u64) -> Cage {
-    Cage {
-        cageid,
-        parent: 1,
-        cwd: RwLock::new(Arc::new(PathBuf::from("/"))),
-        umask: std::sync::atomic::AtomicU32::new(0o022),
-        rev_shm: Mutex::new(Vec::new()),
-        signalhandler: Default::default(),
-        sigset: AtomicU64::new(0),
-        pending_signals: RwLock::new(vec![]),
-        epoch_handler: Default::default(),
-        os_tid_map: Default::default(),
-        main_threadid: RwLock::new(0),
-        interval_timer: IntervalTimer::new(cageid),
-        zombies: Mutex::new(vec![]),
-        wait_cond: Condvar::new(),
-        child_num: AtomicU64::new(0),
-        vmmap: RwLock::new(cage::Vmmap::new()),
-        final_exit_status: RwLock::new(None),
-        exit_group_initiated: AtomicBool::new(false),
-        is_dead: AtomicBool::new(false),
-        grate_inflight: AtomicU64::new(0),
-    }
+    Cage::new(cageid, 1, "/".into(), RUNTIME_TYPE_WASMTIME)
 }
 
 /// Register a cage backed by a fresh page-aligned buffer and a vmmap that

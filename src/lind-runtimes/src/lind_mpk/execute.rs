@@ -980,6 +980,7 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
     cage::init_vmmap(
         cage_id,
         memory_base as usize,
+        memory_base as usize,
         Some(heap_start_page),
         VmmapBitWidth::Vmmap64Bit,
     );
@@ -1126,6 +1127,7 @@ pub fn execute_mpk(launch: MpkLaunch, cage_id: u64) -> anyhow::Result<i32> {
     let heap_start_page = MPK_HEAP_START_OFFSET >> PAGESHIFT;
     cage::init_vmmap(
         cage_id,
+        memory_base as usize,
         memory_base as usize,
         Some(heap_start_page),
         VmmapBitWidth::Vmmap64Bit,

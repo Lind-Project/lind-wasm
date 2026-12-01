@@ -1,12 +1,8 @@
 //! Edge cases for `copy_data_between_cages` in Strncpy mode around page
 //! boundaries and the `max_len` bound.
-use cage::memory::{init_vmmap, MemoryBackingType, VmmapBitWidth, VmmapOps};
-use cage::timer::IntervalTimer;
-use cage::{
-    add_cage, cagetable_init, AtomicBool, AtomicU64, Cage, Condvar, Mutex, PathBuf, RwLock,
-};
+use cage::memory::{init_vmmap, MemoryBackingType, VmmapOps};
+use cage::{add_cage, cagetable_init, Cage};
 use std::alloc::{alloc_zeroed, Layout};
-use std::sync::Arc;
 use sysdefs::constants::fs_const::{PAGESIZE, PROT_NONE, PROT_READ, PROT_WRITE};
 use sysdefs::constants::lind_platform_const::RUNTIME_TYPE_WASMTIME;
 use threei::{copy_data_between_cages, ELINDAPIABORTED};
@@ -16,30 +12,7 @@ const DST: u64 = 6;
 const PG: u64 = PAGESIZE as u64;
 
 fn make_cage(cageid: u64) -> Cage {
-    Cage {
-        cageid,
-        parent: 1,
-        cwd: RwLock::new(Arc::new(PathBuf::from("/"))),
-        umask: std::sync::atomic::AtomicU32::new(0o022),
-        rev_shm: Mutex::new(Vec::new()),
-        signalhandler: Default::default(),
-        sigset: AtomicU64::new(0),
-        pending_signals: RwLock::new(vec![]),
-        epoch_handler: Default::default(),
-        os_tid_map: Default::default(),
-        main_threadid: RwLock::new(0),
-        interval_timer: IntervalTimer::new(cageid),
-        zombies: Mutex::new(vec![]),
-        wait_cond: Condvar::new(),
-        child_num: AtomicU64::new(0),
-        vmmap: RwLock::new(cage::Vmmap::new()),
-        final_exit_status: RwLock::new(None),
-        exit_group_initiated: AtomicBool::new(false),
-        last_thread_id: std::sync::atomic::AtomicI32::new(cage::MAIN_THREAD_ID),
-        is_dead: AtomicBool::new(false),
-        grate_inflight: AtomicU64::new(0),
-        runtime_type: AtomicU64::new(RUNTIME_TYPE_WASMTIME),
-    }
+    Cage::new(cageid, 1, "/".into(), RUNTIME_TYPE_WASMTIME)
 }
 
 /// 8 pages of backing memory; `entries` are (first page, npages, prot).

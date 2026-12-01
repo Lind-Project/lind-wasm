@@ -280,7 +280,8 @@ pub fn rawposix_start(verbosity: isize) {
     }
 
     //init cage is its own parent
-    let initcage = Cage::new(INIT_CAGEID, INIT_CAGEID, PathBuf::from("/"));
+    let mut initcage = Cage::new(INIT_CAGEID, INIT_CAGEID, PathBuf::from("/"), RUNTIME_TYPE_WASMTIME);
+    *initcage.umask.get_mut() = host_umask();
 
     // Add cage to cagetable
     add_cage(

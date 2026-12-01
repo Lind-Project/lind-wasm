@@ -1,6 +1,7 @@
 use cage::{add_cage, cagetable_init, get_cage, init_vmmap, Cage, VmmapBitWidth, VmmapOps};
 use rawposix::fs_calls::{brk_syscall, mmap_syscall, mprotect_syscall, munmap_syscall};
 use std::ptr;
+use sysdefs::constants::lind_platform_const::RUNTIME_TYPE_WASMTIME;
 
 #[test]
 fn memory_syscalls_use_the_guest_base_of_a_relocated_cage() {
@@ -12,7 +13,7 @@ fn memory_syscalls_use_the_guest_base_of_a_relocated_cage() {
     let host = region as usize;
     let guest = 0x2_0000_0000usize;
     cagetable_init();
-    add_cage(ID, Cage::new(ID, ID, "/".into()));
+    add_cage(ID, Cage::new(ID, ID, "/".into(), RUNTIME_TYPE_WASMTIME));
     init_vmmap(ID, host, guest, Some(1), VmmapBitWidth::Vmmap64Bit);
     let cage = get_cage(ID).unwrap();
     {

@@ -1057,42 +1057,16 @@ pub fn copy_data_between_cages(
 #[cfg(test)]
 mod grate_dispatch_tests {
     use super::*;
-    use cage::memory::vmmap::Vmmap;
-    use cage::timer::IntervalTimer;
     use cage::{add_cage, cagetable_init, get_cage, remove_cage, Cage};
-    use parking_lot::{Mutex, RwLock};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use sysdefs::constants::lind_platform_const::RUNTIME_TYPE_MPK;
 
     const GRATE: u64 = 7;
 
     fn grate_cage(inflight: u64) -> Cage {
-        Cage {
-            cageid: GRATE,
-            parent: GRATE,
-            cwd: RwLock::new(Arc::new(PathBuf::from("/"))),
-            umask: std::sync::atomic::AtomicU32::new(0o022),
-            rev_shm: Mutex::new(Vec::new()),
-            signalhandler: Default::default(),
-            sigset: AtomicU64::new(0),
-            pending_signals: RwLock::new(vec![]),
-            epoch_handler: Default::default(),
-            os_tid_map: Default::default(),
-            main_threadid: RwLock::new(0),
-            interval_timer: IntervalTimer::new(GRATE),
-            zombies: Mutex::new(vec![]),
-            wait_cond: parking_lot::Condvar::new(),
-            child_num: AtomicU64::new(0),
-            vmmap: RwLock::new(Vmmap::new()),
-            final_exit_status: RwLock::new(None),
-            exit_group_initiated: AtomicBool::new(false),
-            last_thread_id: std::sync::atomic::AtomicI32::new(cage::MAIN_THREAD_ID),
-            is_dead: AtomicBool::new(false),
-            grate_inflight: AtomicU64::new(inflight),
-            runtime_type: AtomicU64::new(RUNTIME_TYPE_MPK),
-        }
+        let mut cage = Cage::new(GRATE, GRATE, "/".into(), RUNTIME_TYPE_MPK);
+        *cage.grate_inflight.get_mut() = inflight;
+        cage
     }
 
     #[test]

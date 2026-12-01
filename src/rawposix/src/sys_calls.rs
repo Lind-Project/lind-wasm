@@ -187,9 +187,13 @@ pub extern "C" fn fork_syscall(
         let parent_vmmap = selfcage.vmmap.read();
         let new_vmmap = parent_vmmap.clone();
 
-        // Create the child cage. Fork inherits the parent's signal handlers
-        // and address space; every other field starts empty.
-        let mut cageobj = Cage::new(child_cageid, parent_cageid, (**selfcage.cwd.read()).clone());
+        let mut cageobj = Cage::new(
+            child_cageid,
+            parent_cageid,
+            (**selfcage.cwd.read()).clone(),
+            selfcage.runtime_type.load(SeqCst),
+        );
+        *cageobj.umask.get_mut() = selfcage.umask.load(Relaxed);
         cageobj.signalhandler = selfcage.signalhandler.clone();
         cageobj.vmmap = RwLock::new(new_vmmap);
 

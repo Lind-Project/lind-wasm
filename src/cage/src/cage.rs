@@ -278,16 +278,14 @@ pub struct Cage {
 }
 
 impl Cage {
-    /// Creates a cage with the given identity and cwd. Every other field
-    /// starts empty or zeroed. The interval timer is bound to `cageid`.
-    ///
-    /// Fork starts from this value, then overwrites the public fields it
-    /// must inherit: the parent's signal handlers and virtual memory map.
-    pub fn new(cageid: u64, parent: u64, cwd: PathBuf) -> Self {
+    /// Creates a cage for the given runtime with umask 0o022 and the main
+    /// thread ID reserved. The interval timer is bound to `cageid`.
+    pub fn new(cageid: u64, parent: u64, cwd: PathBuf, runtime_type: u64) -> Self {
         Self {
             cageid,
             parent,
             cwd: RwLock::new(Arc::new(cwd)),
+            umask: AtomicU32::new(0o022),
             rev_shm: Mutex::new(Vec::new()),
             signalhandler: DashMap::new(),
             sigset: AtomicU64::new(0),
@@ -295,6 +293,7 @@ impl Cage {
             epoch_handler: DashMap::new(),
             os_tid_map: DashMap::new(),
             main_threadid: RwLock::new(0),
+            last_thread_id: AtomicI32::new(MAIN_THREAD_ID),
             interval_timer: IntervalTimer::new(cageid),
             zombies: Mutex::new(Vec::new()),
             wait_cond: Condvar::new(),
@@ -304,6 +303,7 @@ impl Cage {
             exit_group_initiated: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
             grate_inflight: AtomicU64::new(0),
+            runtime_type: AtomicU64::new(runtime_type),
         }
     }
 }
@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn test_get_cage_valid() {
         cagetable_init();
-        let test_cage = Cage::new(2, 1, PathBuf::from("/"));
+        let test_cage = Cage::new(2, 1, PathBuf::from("/"), RUNTIME_TYPE_WASMTIME);
 
         add_cage(2, test_cage);
 
