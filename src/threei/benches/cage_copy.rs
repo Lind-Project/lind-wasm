@@ -30,7 +30,7 @@ const MAX_LEN: u64 = 1 << 20;
 // Strings start at this offset inside their first page.
 const STR_PAGE_OFFSET: u64 = 0x100;
 // Data region (RW) where strings and destination buffers live.
-const DATA_FIRST_PAGE: u32 = 256;
+const DATA_FIRST_PAGE: usize = 256;
 
 static BASES: OnceLock<(u64, u64)> = OnceLock::new();
 
@@ -69,14 +69,14 @@ fn setup_cage(cageid: u64) -> u64 {
     let layout = Layout::from_size_align(size, 1 << 16).unwrap();
     let base = unsafe { alloc_zeroed(layout) } as usize;
     assert!(base != 0);
-    init_vmmap(cageid, base, None);
+    init_vmmap(cageid, base, 0, None, cage::VmmapBitWidth::Vmmap32Bit);
 
     let cage = cage::get_cage(cageid).unwrap();
     let mut vmmap = cage.vmmap.write();
     let flags = (MAP_PRIVATE | MAP_ANONYMOUS) as i32;
     let rw = PROT_READ | PROT_WRITE;
     // (first page, npages, prot)
-    let layout_entries: &[(u32, u32, i32)] = &[
+    let layout_entries: &[(usize, usize, i32)] = &[
         (0, 64, PROT_READ),
         (64, 192, rw),
         (DATA_FIRST_PAGE, 512, rw),
@@ -112,7 +112,7 @@ fn init() -> (u64, u64) {
     })
 }
 
-fn data_addr(base: u64, page: u32) -> u64 {
+fn data_addr(base: u64, page: usize) -> u64 {
     base + ((DATA_FIRST_PAGE + page) as u64) * PAGESIZE as u64
 }
 
@@ -203,7 +203,7 @@ fn bench_strncpy(c: &mut Criterion) {
             b.iter_custom(|iters| {
                 run_concurrent(n, iters, |t| {
                     // separate destination page per thread
-                    let dst = data_addr(dst_base, 16 + t as u32) + STR_PAGE_OFFSET;
+                    let dst = data_addr(dst_base, 16 + t) + STR_PAGE_OFFSET;
                     let _ = black_box(strncpy(black_box(src), dst));
                 })
             })
