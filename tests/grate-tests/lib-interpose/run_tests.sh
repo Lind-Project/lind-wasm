@@ -205,6 +205,20 @@ cp "$SCRIPT_DIR/destbuf-ptr-callback/liblibrary_call_ptr_stub.so" \
     "$LINDFS/lib/liblibrary_call_ptr_stub.so"
 echo ""
 
+# destbuf-nested-reservations/liblibrary_call_ptr_multi_stub.c: preloaded
+# fallback for the Stage 3 nested/sequential-reservation test below.
+echo "Building shared fixture: liblibrary_call_ptr_multi_stub.so"
+if ! "$LIND_COMPILE" --compile-library \
+        "$SCRIPT_DIR/destbuf-nested-reservations/liblibrary_call_ptr_multi_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build destbuf-nested-reservations/liblibrary_call_ptr_multi_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/destbuf-nested-reservations/liblibrary_call_ptr_multi_stub.so" \
+    "$LINDFS/lib/liblibrary_call_ptr_multi_stub.so"
+echo ""
+
 # auto-v2wide/v2wide_adapters.c is generated fresh here with
 # tools/marshal-gen/gen_v2_adapter.py from the checked-in
 # auto-v2wide/v2wide.spec.json) -- same "compiled fresh from source each
@@ -2162,6 +2176,111 @@ run_test "destbuf-ptr-callback-copy-out-fails" \
     -- "[gate-destbuf-ptr-callback-copy-out-fails-grate] registered 1/1 handlers" \
        "[Cage|destbuf-ptr-callback-copy-out-fails] PASS: copy-out rejected instead of returning a stale value" \
     --
+
+# destbuf-nested-reservations: Stage 3's requirement that multiple
+# requesters reserving in the same destination cage, including a
+# reservation made from inside a still-open callback (a destination
+# reservation nested inside another), never alias each other's bytes.
+#
+# Two SEPARATE requester grates (callback_grate_ptr.c, reused unmodified,
+# and callback_grate_ptr_second.c) each register their own handler against
+# the one destination cage below, both through the exact shared adapter
+# body the destbuf-ptr-callback tests use. Kept as two grate processes
+# rather than one grate registering both handlers so the nested call this
+# test makes dispatches into a second, independent cage rather than
+# re-entering the first requester's own grate instance mid-call (see
+# callback_grate_ptr_second.c's own doc for why that distinction matters).
+# Chained by positional argv exactly the way an ordinary single grate
+# execv's into its cage: the first grate's forked child execv's into the
+# second grate's binary with the destination cage's path still in argv,
+# and the second grate's own fork/execv consumes that the same way.
+run_destbuf_nested_reservations() {
+    # Both grates install a runtime callback proxy table entry -- same
+    # --fpcast-emu/--export-table requirement as the destbuf-ptr-callback
+    # block above, for the same reason (see compile_grate's own doc).
+    GRATE_NO_FPCAST_EMU=true
+    if ! compile_grate "$SCRIPT_DIR/destbuf-ptr-callback/callback_grate_ptr.c" \
+            -Wl,--export-table -Wl,--growable-table; then
+        GRATE_NO_FPCAST_EMU=false
+        fail_test "destbuf-nested-reservations" build "COMPILE_STEP_FAILED (first grate)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    if ! compile_grate "$SCRIPT_DIR/destbuf-nested-reservations/callback_grate_ptr_second.c" \
+            -Wl,--export-table -Wl,--growable-table; then
+        GRATE_NO_FPCAST_EMU=false
+        fail_test "destbuf-nested-reservations" build "COMPILE_STEP_FAILED (second grate)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    GRATE_NO_FPCAST_EMU=false
+    if ! compile_src "$SCRIPT_DIR/destbuf-nested-reservations/callback_cage_nested.c"; then
+        fail_test "destbuf-nested-reservations" build "COMPILE_STEP_FAILED (cage)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+
+    cp "$SCRIPT_DIR/destbuf-ptr-callback/callback_grate_ptr.cwasm" "$GRATES_DIR/"
+    cp "$SCRIPT_DIR/destbuf-nested-reservations/callback_grate_ptr_second.cwasm" \
+        "$LINDFS/callback_grate_ptr_second.cwasm"
+    cp "$SCRIPT_DIR/destbuf-nested-reservations/callback_cage_nested.cwasm" \
+        "$LINDFS/callback_cage_nested.cwasm"
+
+    local output exit_code
+    output=$(cd "$LINDFS" && timeout 30 "$LIND_RUN" \
+        --preload "env=/lib/liblibrary_call_ptr_multi_stub.so:interposed" \
+        "grates/callback_grate_ptr.cwasm" \
+        "/callback_grate_ptr_second.cwasm" "/callback_cage_nested.cwasm" 2>&1)
+    exit_code=$?
+
+    rm -f "$GRATES_DIR/callback_grate_ptr.cwasm" \
+        "$LINDFS/callback_grate_ptr_second.cwasm" "$LINDFS/callback_cage_nested.cwasm"
+
+    local expect=(
+        "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers"
+        "[gate-destbuf-nested-reservations-second-grate] registered 1/1 handlers"
+        "[Cage|destbuf-nested-reservations] PASS: sequential and nested reservations stayed disjoint"
+    )
+    local missing=() m line
+    if ! m="$(match_ordered_lines "$output" "${expect[@]}")"; then
+        while IFS= read -r line; do missing+=("$line"); done <<<"$m"
+    fi
+
+    if [[ "$exit_code" -ne 0 || ${#missing[@]} -gt 0 ]]; then
+        if [[ "$exit_code" -ne 0 ]]; then
+            fail_test "destbuf-nested-reservations" "$(category_for "$output" "$exit_code")" "$output"
+        else
+            fail_test "destbuf-nested-reservations" "$(category_for "$output" 0)" \
+                "validation failed:
+$(printf '  - %s\n' "${missing[@]}")
+--- actual output ---
+$output"
+        fi
+    else
+        pass_test "destbuf-nested-reservations"
+    fi
+}
+run_destbuf_nested_reservations
+DECLARED_TESTS+=("destbuf-nested-reservations")
+
+# destbuf-library-dest: Stage 3's requirement to prove this cage's own
+# pre-existing local lind_marshal.h stub arena and the new destination
+# arena stay disjoint. Reuses callback_grate_ptr.c unmodified as the
+# requester; library_dest_cage.c is the destination, and directly
+# exercises the local arena's own primitives (see that file's own doc for
+# why directly, rather than through a full dispatched handler).
+GRATE_EXTRA=(-Wl,--export-table -Wl,--growable-table)
+GRATE_NO_FPCAST_EMU=true
+run_test "destbuf-library-dest" \
+    "destbuf-library-dest/library_dest_cage.c" \
+    "destbuf-ptr-callback/callback_grate_ptr.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/library_dest_cage.cwasm" \
+    -- "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-library-dest] PASS: destination arena and local stub arena stayed disjoint" \
+    --
+GRATE_NO_FPCAST_EMU=false
+GRATE_EXTRA=()
 GRATE_NO_FPCAST_EMU=false
 GRATE_EXTRA=()
 

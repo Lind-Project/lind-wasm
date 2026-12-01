@@ -45,7 +45,7 @@ __attribute__((export_name("__lind_v2_adapter_library_call_ptr_callback")))
 int32_t __lind_v2_adapter_library_call_ptr_callback(uint64_t source_cage, uint64_t grate_cage,
                                                      int32_t callback_tableidx) {
     return destbuf_ptr_callback_adapter(source_cage, grate_cage, callback_tableidx,
-                                         sizeof(int), sizeof(int));
+                                         sizeof(int), sizeof(int), 41);
 }
 
 __attribute__((export_name("__lind_v2_manifest_version")))

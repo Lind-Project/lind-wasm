@@ -24,19 +24,21 @@
 #define LIND_COPY_FAILED ((int32_t)0xE0010001)
 
 // Reserves `sizeof(int)` bytes inside the source cage's destination
-// arena, copies this grate's own local value (41) into it using
+// arena, copies this grate's own `local_value` into it using
 // `copy_in_len` bytes, invokes the real callback through the reserved
 // pointer, copies the (possibly callback-modified) value back out using
 // `copy_out_len` bytes, and returns it. The production adapter passes
-// `sizeof(int)` for both lengths; the copy-in-fails/copy-out-fails
-// probes pass a deliberately oversized length for one of the two, to
-// force a genuine rejection through this same logic rather than
-// simulating one.
+// `sizeof(int)` for both lengths and 41 for `local_value`; the
+// copy-in-fails/copy-out-fails probes pass a deliberately oversized
+// length for one of the two, to force a genuine rejection through this
+// same logic rather than simulating one. A distinct `local_value` lets
+// several grates share this one adapter body while still reserving into
+// the same destination cage with values that stay distinguishable if a
+// reservation ever aliases another's.
 static inline int32_t destbuf_ptr_callback_adapter(uint64_t source_cage, uint64_t grate_cage,
                                                      int32_t callback_tableidx,
-                                                     uint64_t copy_in_len, uint64_t copy_out_len) {
-    int32_t local_value = 41;
-
+                                                     uint64_t copy_in_len, uint64_t copy_out_len,
+                                                     int32_t local_value) {
     uint32_t dest_addr = reserve_destination_buffer(source_cage, sizeof(local_value),
                                                       sizeof(local_value));
     if (dest_addr == 0) {
