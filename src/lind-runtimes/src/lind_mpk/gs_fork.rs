@@ -836,10 +836,9 @@ fn gs_fork_inner(
     duplicate_cage_memory(&parent_vmmap, region_delta)?;
     let child_vmmap = {
         let mut vmmap = parent_vmmap.clone();
-        vmmap.set_base_address(child_base);
         // The child's guest addresses are those of the root, so mmap/brk and
         // pointer arguments must be shifted onto the child's memory.
-        vmmap.set_logical_offset(gs_offset);
+        vmmap.set_bases(child_base, root_base);
         vmmap
     };
     drop(parent_vmmap);

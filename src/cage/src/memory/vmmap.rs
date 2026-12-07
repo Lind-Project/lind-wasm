@@ -377,32 +377,6 @@ impl Vmmap {
         ptr.wrapping_add(self.host_base.unwrap().wrapping_sub(self.guest_base))
     }
 
-    /// Sets the offset that is added to user addresses to get system
-    /// addresses (and subtracted on the way back), on top of the base address.
-    ///
-    /// A cage forked in-process by the MPK runtime keeps the addresses of the
-    /// cage it was forked from, while its memory lives at a copy that is
-    /// `offset` bytes away (wrapping). Setting the offset lets mmap/brk hand
-    /// out addresses the guest can use directly.
-    ///
-    /// Arguments:
-    /// - offset: `sys - user`, computed with wrapping arithmetic
-    pub fn set_logical_offset(&mut self, offset: usize) {
-        self.logical_offset = offset;
-    }
-
-    /// Converts a pointer the guest passed as a syscall argument to the host
-    /// address it refers to. Unlike `user_to_sys`, the base address is not
-    /// added: pointer arguments already carry it (wasm glibc translates them,
-    /// native MPK code uses host addresses); only the logical offset of a
-    /// gs-forked cage is applied. NULL stays NULL.
-    pub fn guest_ptr_to_sys(&self, ptr: usize) -> usize {
-        if ptr == 0 {
-            return 0;
-        }
-        ptr.wrapping_add(self.logical_offset)
-    }
-
     /// Sets the heap start page number for the memory
     ///
     /// Arguments:
@@ -603,7 +577,7 @@ impl Vmmap {
             return true;
         }
 
-        let Some((page_num, npages)) = self.calculate_page_range(addr, length) else {
+        let Some((page_num, npages)) = self.calculate_page_range(addr as u64, length) else {
             return false; // Overflow occurred
         };
 
@@ -630,7 +604,7 @@ impl Vmmap {
             return true;
         }
 
-        let Some((page_num, npages)) = self.calculate_page_range(addr, length) else {
+        let Some((page_num, npages)) = self.calculate_page_range(addr as u64, length) else {
             return false; // Overflow occurred
         };
 
@@ -657,7 +631,7 @@ impl Vmmap {
             return true;
         }
 
-        let Some((page_num, npages)) = self.calculate_page_range(addr, length) else {
+        let Some((page_num, npages)) = self.calculate_page_range(addr as u64, length) else {
             return false; // Overflow occurred
         };
 
@@ -2843,7 +2817,7 @@ mod tests {
         assert_eq!(result, Some((0, 1)), "Single page at start");
 
         // Test calculation spanning multiple pages
-        let addr = (10 << PAGESHIFT) as usize;
+        let addr = (10 << PAGESHIFT) as u64;
         let length = (5 << PAGESHIFT) as usize;
         let result = vmmap.calculate_page_range(addr, length);
         assert_eq!(result, Some((10, 5)), "5 pages starting at page 10");

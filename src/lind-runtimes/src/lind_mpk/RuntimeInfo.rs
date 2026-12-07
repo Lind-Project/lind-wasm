@@ -831,7 +831,7 @@ mod vmmap_region_tests {
             };
             assert_ne!(base, libc::MAP_FAILED);
             let mut vmmap = cage::Vmmap::new();
-            vmmap.set_base_address(base as usize);
+            vmmap.set_bases(base as usize, base as usize);
             vmmap.start_address = 0;
             vmmap.end_address = 3;
             Self { base, vmmap }
@@ -914,7 +914,7 @@ mod vmmap_region_tests {
     #[test]
     fn region_mmap_failure_rolls_back_vmmap() {
         let mut region = TestRegion::new();
-        region.vmmap.set_base_address(region.base as usize + 1);
+        region.vmmap.set_bases(region.base as usize + 1, region.base as usize + 1);
         let error = map_region_in_vmmap(&mut region.vmmap, 1, 2 * PAGE).unwrap_err();
         assert!(error.to_string().contains("mmap for cage 1 region failed"));
         assert!(region.vmmap.entries.is_empty());
@@ -952,7 +952,7 @@ mod vmmap_region_tests {
     #[test]
     fn stack_mmap_failure_rolls_back_vmmap() {
         let mut region = TestRegion::new();
-        region.vmmap.set_base_address(region.base as usize + 1);
+        region.vmmap.set_bases(region.base as usize + 1, region.base as usize + 1);
         let error = map_stack_in_vmmap(&mut region.vmmap, 1, PAGE, PAGE).unwrap_err();
         assert!(error.to_string().contains("mmap for cage 1 region failed"));
         assert!(region.vmmap.entries.is_empty());
