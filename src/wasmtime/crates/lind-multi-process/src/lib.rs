@@ -2443,7 +2443,9 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
             next_threadid: Arc::new(AtomicU32::new(1)), // thread id starts from 1
             lind_manager: self.lind_manager.clone(),
             lindboot_cli: self.lindboot_cli.clone(),
-            pending_clone_visible_retval: self.pending_clone_visible_retval.clone(),
+            // A new process gets its own slot: the value set by a fork of this process must not
+            // be taken (or overwritten) by a fork of another process that runs at the same time.
+            pending_clone_visible_retval: Arc::new(Mutex::new(None)),
             thread_stack_size: self.thread_stack_size,
             get_cx: self.get_cx.clone(),
             fork_host: self.fork_host.clone(),
