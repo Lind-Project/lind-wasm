@@ -809,4 +809,42 @@ mod tests {
         assert!(sc_convert_arg_nullity(0, CAGE, CAGE));
         assert!(!sc_convert_arg_nullity(0x1000, CAGE, CAGE));
     }
+
+    #[test]
+    fn pipearray_round_trip() {
+        // 1. 造一个 PipeArray
+        let mut pipe = PipeArray {
+            readfd: 1,
+            writefd: 2,
+        };
+
+        // 2. 拿到它的地址，转成 u64
+        let addr = &mut pipe as *mut PipeArray as u64;
+
+        // 3. 交给 typemap 翻译
+        let converted = sc_convert_addr_to_pipearray(addr, CAGE, CAGE).unwrap();
+
+        // 4. 检查两个字段
+        assert_eq!(converted.readfd, 1);
+        assert_eq!(converted.writefd, 2);
+
+        converted.readfd = 10;
+        assert_eq!(pipe.readfd, 10);
+    }
+
+    #[test]
+    fn rlimit_round_trip() {
+        let mut limit = Rlimit {
+            rlim_cur: 1024,
+            rlim_max: 4096,
+        };
+        let addr = &mut limit as *mut Rlimit as u64;
+
+        let converted = sc_convert_addr_to_rlimit(addr, CAGE, CAGE).unwrap();
+        assert_eq!(converted.rlim_cur, 1024);
+        assert_eq!(converted.rlim_max, 4096);
+
+        converted.rlim_cur = 2048;
+        assert_eq!(limit.rlim_cur, 2048);
+    }
 }
