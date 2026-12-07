@@ -458,6 +458,19 @@ pub extern "C" fn select_syscall(
         .unwrap_or((0, fdtables::_init_fd_set()));
 
     let realnewnfds = readnfd.max(writenfd).max(errornfd);
+    // No kernel descriptor in any set: the call is a timed wait (gnulib sleeps this way).
+    let no_kernel_fds = (0..=realnewnfds as i32).all(|fd| unsafe {
+        !libc::FD_ISSET(
+            fd,
+            &real_readfds as *const libc::fd_set as *mut libc::fd_set,
+        ) && !libc::FD_ISSET(
+            fd,
+            &real_writefds as *const libc::fd_set as *mut libc::fd_set,
+        ) && !libc::FD_ISSET(
+            fd,
+            &real_errorfds as *const libc::fd_set as *mut libc::fd_set,
+        )
+    });
 
     // Convert timeval pointer to milliseconds for consistency with poll/epoll_wait timeout handling
     // select takes a timeval* (tv_sec + tv_usec), but poll/epoll_wait use integer milliseconds
@@ -499,33 +512,54 @@ pub extern "C" fn select_syscall(
             tv_usec: (current_chunk_ms as i64) * 1000,
         };
 
-        // Call libc select with proper null handling
-        // nfds should be the highest-numbered file descriptor + 1
-        ret = unsafe {
-            libc::select(
-                (realnewnfds + 1) as i32,
-                if readfds_ptr.is_some() {
-                    &mut tmp_readfds as *mut _
-                } else {
-                    std::ptr::null_mut()
-                },
-                if writefds_ptr.is_some() {
-                    &mut tmp_writefds as *mut _
-                } else {
-                    std::ptr::null_mut()
-                },
-                if exceptfds_ptr.is_some() {
-                    &mut tmp_errorfds as *mut _
-                } else {
-                    std::ptr::null_mut()
-                },
-                if timeout_ptr.is_some() {
-                    &mut current_timeout as *mut _ // libc select requires timeval struct format
-                } else {
-                    std::ptr::null_mut()
-                },
-            )
-        };
+        // Nothing for the host to watch: sleep on the clock for this chunk. The host is not asked to
+        // select on nothing (a sealed keep refuses select and serves sleeps itself).
+        if no_kernel_fds {
+            if current_chunk_ms > 0 {
+                let ts = libc::timespec {
+                    tv_sec: (current_chunk_ms / 1000) as _,
+                    tv_nsec: ((current_chunk_ms % 1000) as i64 * 1_000_000) as _,
+                };
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_clock_nanosleep,
+                        libc::CLOCK_MONOTONIC,
+                        0,
+                        &ts as *const libc::timespec,
+                        std::ptr::null_mut::<libc::timespec>(),
+                    )
+                };
+            }
+            ret = 0;
+        } else {
+            // Call libc select with proper null handling
+            // nfds should be the highest-numbered file descriptor + 1
+            ret = unsafe {
+                libc::select(
+                    (realnewnfds + 1) as i32,
+                    if readfds_ptr.is_some() {
+                        &mut tmp_readfds as *mut _
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    if writefds_ptr.is_some() {
+                        &mut tmp_writefds as *mut _
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    if exceptfds_ptr.is_some() {
+                        &mut tmp_errorfds as *mut _
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    if timeout_ptr.is_some() {
+                        &mut current_timeout as *mut _ // libc select requires timeval struct format
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                )
+            };
+        }
 
         if ret < 0 {
             let errno = get_errno();
