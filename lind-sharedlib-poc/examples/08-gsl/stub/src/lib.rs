@@ -393,6 +393,11 @@ include!("integration_generated.rs");       // Stage B: GENERATED integration wr
 include!("deriv_generated.rs");             // Phase 3b: GENERATED numerical differentiation (central/forward/backward) — oneshot callback, no handle
 include!("root_fsolver_generated.rs");      // Phase 3b: GENERATED 1-D root finding — STORED callback (replaces hand solvers.rs root half)
 include!("min_fminimizer_generated.rs");    // Phase 3b: GENERATED 1-D minimization — STORED callback (replaces hand solvers.rs min half)
+include!("qaws_generated.rs");              // Phase 3d: GENERATED QAWS singularity integration (own qaws_table handle + shared workspace)
+include!("cquad_generated.rs");             // Phase 3d: GENERATED CQUAD integration (own cquad_workspace handle; size_t* nevals out)
+include!("romberg_generated.rs");           // Phase 3d: GENERATED Romberg integration (own romberg_workspace handle; size_t* neval out)
+include!("cheb_generated.rs");              // Phase 3d: GENERATED Chebyshev series (own cheb_series handle; gsl_cheb_init oneshot callback)
+include!("qawo_generated.rs");              // Phase 3e: GENERATED oscillatory (qawo) + Fourier (qawf); own qawo_table handle (sine/cosine enum->int)
 include!("fft.rs");                         // Stage C: FFT (in-place InOut transforms + mixed-radix handles)
 include!("fft_real.rs");                    // Stage C2: real/halfcomplex mixed-radix FFT (uses span_doubles from fft.rs)
 include!("blas_generated.rs");             // Stage D: BLAS over the Tier-2 vector/matrix handles

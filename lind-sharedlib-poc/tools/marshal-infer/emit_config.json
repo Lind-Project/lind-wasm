@@ -14,9 +14,14 @@
     "gsl_qrng": 32,
     "gsl_integration_workspace": 20,
     "gsl_root_fsolver": 21,
-    "gsl_min_fminimizer": 22
+    "gsl_min_fminimizer": 22,
+    "gsl_integration_qawo_table": 40,
+    "gsl_integration_qaws_table": 41,
+    "gsl_integration_cquad_workspace": 42,
+    "gsl_integration_romberg_workspace": 43,
+    "gsl_cheb_series": 44
   },
-  "next_class_id": 40,
+  "next_class_id": 45,
   "modules": {
     "rng": {
       "rs_out": "stub/src/rng_generated.rs",
@@ -70,17 +75,25 @@
       }
     },
     "integration": {
-      "_comment": "One-shot gsl_function callback family (Phase 2). Scoped via `only` to the five validated functions — the gsl_integration_ prefix otherwise spans cquad/romberg/qawo/qaws/fixed, which bring other handle classes and shapes not in this phase. The `callback` arg + carrier spec come from gsl.annotations.json; the workspace is the module's handle class. Diff against the hand integration.rs oracle.",
+      "_comment": "One-shot gsl_function callback family over gsl_integration_workspace (Phase 2 + 3c). `only` covers the variants that reuse this one workspace handle: finite (qng/qag/qags), semi-infinite (qagi/qagiu/qagil), Cauchy principal value (qawc), and break-point subdivision (qagp, whose pts array is sized via buf_len). The table/extra-workspace integrators (qawo/qawf/qaws/cquad/romberg) bring their own handle classes and land in a later batch. The `callback` arg + carrier spec come from gsl.annotations.json; the workspace is the module's handle class.",
       "rs_out": "stub/src/integration_generated.rs",
       "shim_out": "generated/integration_shim.inc.c",
       "include_prefix": "gsl_integration_",
       "handle_class": "gsl_integration_workspace",
+      "buf_len": {
+        "gsl_integration_qagp": { "1": 2 }
+      },
       "only": [
         "gsl_integration_workspace_alloc",
         "gsl_integration_workspace_free",
         "gsl_integration_qng",
         "gsl_integration_qag",
-        "gsl_integration_qags"
+        "gsl_integration_qags",
+        "gsl_integration_qagi",
+        "gsl_integration_qagiu",
+        "gsl_integration_qagil",
+        "gsl_integration_qawc",
+        "gsl_integration_qagp"
       ]
     },
     "deriv": {
@@ -117,6 +130,68 @@
         "gsl_root_test_interval",
         "gsl_root_test_delta",
         "gsl_root_test_residual"
+      ]
+    },
+    "qawo": {
+      "_comment": "Phase 3e: oscillatory integration (qawo) + Fourier (qawf). Own gsl_integration_qawo_table handle; its alloc takes a sine/cosine ENUM (gsl_integration_qawo_enum, size 4) marshalled as int. qawo reuses one shared gsl_integration_workspace; qawf reuses TWO (workspace + cycle_workspace) + the table. Oneshot gsl_function.",
+      "rs_out": "stub/src/qawo_generated.rs",
+      "shim_out": "generated/qawo_shim.inc.c",
+      "include_prefix": "gsl_integration_qaw",
+      "handle_class": "gsl_integration_qawo_table",
+      "only": [
+        "gsl_integration_qawo_table_alloc",
+        "gsl_integration_qawo_table_free",
+        "gsl_integration_qawo",
+        "gsl_integration_qawf"
+      ]
+    },
+    "qaws": {
+      "_comment": "Phase 3d: QAWS algebraic-logarithmic singularity integration. Oneshot gsl_function + its own gsl_integration_qaws_table handle (alloc takes 4 doubles alpha/beta/mu/nu) + the shared gsl_integration_workspace (foreign). Plain alloc (not type-pointer).",
+      "rs_out": "stub/src/qaws_generated.rs",
+      "shim_out": "generated/qaws_shim.inc.c",
+      "include_prefix": "gsl_integration_qaws",
+      "handle_class": "gsl_integration_qaws_table",
+      "only": [
+        "gsl_integration_qaws_table_alloc",
+        "gsl_integration_qaws_table_free",
+        "gsl_integration_qaws"
+      ]
+    },
+    "cquad": {
+      "_comment": "Phase 3d: CQUAD doubly-adaptive integration. Oneshot gsl_function + its own gsl_integration_cquad_workspace handle; a size_t* nevals out (OUT_ELEM unsigned long).",
+      "rs_out": "stub/src/cquad_generated.rs",
+      "shim_out": "generated/cquad_shim.inc.c",
+      "include_prefix": "gsl_integration_cquad",
+      "handle_class": "gsl_integration_cquad_workspace",
+      "only": [
+        "gsl_integration_cquad_workspace_alloc",
+        "gsl_integration_cquad_workspace_free",
+        "gsl_integration_cquad"
+      ]
+    },
+    "romberg": {
+      "_comment": "Phase 3d: Romberg integration. Oneshot gsl_function + its own gsl_integration_romberg_workspace handle; a size_t* neval out.",
+      "rs_out": "stub/src/romberg_generated.rs",
+      "shim_out": "generated/romberg_shim.inc.c",
+      "include_prefix": "gsl_integration_romberg",
+      "handle_class": "gsl_integration_romberg_workspace",
+      "only": [
+        "gsl_integration_romberg_alloc",
+        "gsl_integration_romberg_free",
+        "gsl_integration_romberg"
+      ]
+    },
+    "cheb": {
+      "_comment": "Phase 3d: Chebyshev series. gsl_cheb_alloc(order) -> gsl_cheb_series handle; gsl_cheb_init is a ONESHOT gsl_function callback (evaluates f at the Chebyshev nodes during init); gsl_cheb_eval(cs, x) -> double. Own handle class gsl_cheb_series.",
+      "rs_out": "stub/src/cheb_generated.rs",
+      "shim_out": "generated/cheb_shim.inc.c",
+      "include_prefix": "gsl_cheb_",
+      "handle_class": "gsl_cheb_series",
+      "only": [
+        "gsl_cheb_alloc",
+        "gsl_cheb_free",
+        "gsl_cheb_init",
+        "gsl_cheb_eval"
       ]
     },
     "min_fminimizer": {

@@ -16,6 +16,51 @@ pub extern "C" fn gsl_integration_qag(a0: *const GslFunction, a1: f64, a2: f64, 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gsl_integration_qagi(a0: *const GslFunction, a1: f64, a2: f64, a3: c_ulong, a4: *mut c_void, a5: *mut f64, a6: *mut f64) -> c_int {
+    let _g = GslFunctionGuard::new(a0);
+    let mut a5_o = [0u8; 8];
+    let mut a6_o = [0u8; 8];
+    let _r = call("lind_gsl_integration_qagi", &mut [Arg::F64(a1), Arg::F64(a2), Arg::I32(a3 as u32 as i32), Arg::Handle { class: CLASS_INTEGRATION_WORKSPACE, token: a4 as u64, release: false }, Arg::Out { dst: &mut a5_o, len: OutLen::Cap }, Arg::Out { dst: &mut a6_o, len: OutLen::Cap }]);
+    if !a5.is_null() { unsafe { *a5 = f64::from_le_bytes(a5_o); } }
+    if !a6.is_null() { unsafe { *a6 = f64::from_le_bytes(a6_o); } }
+    _r as c_int
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gsl_integration_qagil(a0: *const GslFunction, a1: f64, a2: f64, a3: f64, a4: c_ulong, a5: *mut c_void, a6: *mut f64, a7: *mut f64) -> c_int {
+    let _g = GslFunctionGuard::new(a0);
+    let mut a6_o = [0u8; 8];
+    let mut a7_o = [0u8; 8];
+    let _r = call("lind_gsl_integration_qagil", &mut [Arg::F64(a1), Arg::F64(a2), Arg::F64(a3), Arg::I32(a4 as u32 as i32), Arg::Handle { class: CLASS_INTEGRATION_WORKSPACE, token: a5 as u64, release: false }, Arg::Out { dst: &mut a6_o, len: OutLen::Cap }, Arg::Out { dst: &mut a7_o, len: OutLen::Cap }]);
+    if !a6.is_null() { unsafe { *a6 = f64::from_le_bytes(a6_o); } }
+    if !a7.is_null() { unsafe { *a7 = f64::from_le_bytes(a7_o); } }
+    _r as c_int
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gsl_integration_qagiu(a0: *const GslFunction, a1: f64, a2: f64, a3: f64, a4: c_ulong, a5: *mut c_void, a6: *mut f64, a7: *mut f64) -> c_int {
+    let _g = GslFunctionGuard::new(a0);
+    let mut a6_o = [0u8; 8];
+    let mut a7_o = [0u8; 8];
+    let _r = call("lind_gsl_integration_qagiu", &mut [Arg::F64(a1), Arg::F64(a2), Arg::F64(a3), Arg::I32(a4 as u32 as i32), Arg::Handle { class: CLASS_INTEGRATION_WORKSPACE, token: a5 as u64, release: false }, Arg::Out { dst: &mut a6_o, len: OutLen::Cap }, Arg::Out { dst: &mut a7_o, len: OutLen::Cap }]);
+    if !a6.is_null() { unsafe { *a6 = f64::from_le_bytes(a6_o); } }
+    if !a7.is_null() { unsafe { *a7 = f64::from_le_bytes(a7_o); } }
+    _r as c_int
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gsl_integration_qagp(a0: *const GslFunction, a1: *const f64, a2: c_ulong, a3: f64, a4: f64, a5: c_ulong, a6: *mut c_void, a7: *mut f64, a8: *mut f64) -> c_int {
+    let _g = GslFunctionGuard::new(a0);
+    let a1_b = unsafe { core::slice::from_raw_parts(a1 as *const u8, (a2 as usize) * 8) };
+    let mut a7_o = [0u8; 8];
+    let mut a8_o = [0u8; 8];
+    let _r = call("lind_gsl_integration_qagp", &mut [Arg::Buf(a1_b), Arg::I32(a2 as u32 as i32), Arg::F64(a3), Arg::F64(a4), Arg::I32(a5 as u32 as i32), Arg::Handle { class: CLASS_INTEGRATION_WORKSPACE, token: a6 as u64, release: false }, Arg::Out { dst: &mut a7_o, len: OutLen::Cap }, Arg::Out { dst: &mut a8_o, len: OutLen::Cap }]);
+    if !a7.is_null() { unsafe { *a7 = f64::from_le_bytes(a7_o); } }
+    if !a8.is_null() { unsafe { *a8 = f64::from_le_bytes(a8_o); } }
+    _r as c_int
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gsl_integration_qags(a0: *const GslFunction, a1: f64, a2: f64, a3: f64, a4: f64, a5: c_ulong, a6: *mut c_void, a7: *mut f64, a8: *mut f64) -> c_int {
     let _g = GslFunctionGuard::new(a0);
     let mut a7_o = [0u8; 8];
@@ -23,6 +68,17 @@ pub extern "C" fn gsl_integration_qags(a0: *const GslFunction, a1: f64, a2: f64,
     let _r = call("lind_gsl_integration_qags", &mut [Arg::F64(a1), Arg::F64(a2), Arg::F64(a3), Arg::F64(a4), Arg::I32(a5 as u32 as i32), Arg::Handle { class: CLASS_INTEGRATION_WORKSPACE, token: a6 as u64, release: false }, Arg::Out { dst: &mut a7_o, len: OutLen::Cap }, Arg::Out { dst: &mut a8_o, len: OutLen::Cap }]);
     if !a7.is_null() { unsafe { *a7 = f64::from_le_bytes(a7_o); } }
     if !a8.is_null() { unsafe { *a8 = f64::from_le_bytes(a8_o); } }
+    _r as c_int
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gsl_integration_qawc(a0: *const GslFunction, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: c_ulong, a7: *mut c_void, a8: *mut f64, a9: *mut f64) -> c_int {
+    let _g = GslFunctionGuard::new(a0);
+    let mut a8_o = [0u8; 8];
+    let mut a9_o = [0u8; 8];
+    let _r = call("lind_gsl_integration_qawc", &mut [Arg::F64(a1), Arg::F64(a2), Arg::F64(a3), Arg::F64(a4), Arg::F64(a5), Arg::I32(a6 as u32 as i32), Arg::Handle { class: CLASS_INTEGRATION_WORKSPACE, token: a7 as u64, release: false }, Arg::Out { dst: &mut a8_o, len: OutLen::Cap }, Arg::Out { dst: &mut a9_o, len: OutLen::Cap }]);
+    if !a8.is_null() { unsafe { *a8 = f64::from_le_bytes(a8_o); } }
+    if !a9.is_null() { unsafe { *a9 = f64::from_le_bytes(a9_o); } }
     _r as c_int
 }
 

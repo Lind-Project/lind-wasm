@@ -10,11 +10,46 @@ int lind_gsl_integration_qag(double a1, double a2, double a3, double a4, unsigne
     return gsl_integration_qag(&F, a1, a2, a3, a4, a5, a6, a7, a8, a9);
 }
 
+extern int gsl_integration_qagi(const gsl_function * a0, double a1, double a2, unsigned long a3, struct gsl_integration_workspace * a4, double * a5, double * a6);
+__attribute__((export_name("lind_gsl_integration_qagi")))
+int lind_gsl_integration_qagi(double a1, double a2, unsigned long a3, struct gsl_integration_workspace * a4, double * a5, double * a6) {
+    gsl_function F = { lind_gsl_integrand, 0 };
+    return gsl_integration_qagi(&F, a1, a2, a3, a4, a5, a6);
+}
+
+extern int gsl_integration_qagil(const gsl_function * a0, double a1, double a2, double a3, unsigned long a4, struct gsl_integration_workspace * a5, double * a6, double * a7);
+__attribute__((export_name("lind_gsl_integration_qagil")))
+int lind_gsl_integration_qagil(double a1, double a2, double a3, unsigned long a4, struct gsl_integration_workspace * a5, double * a6, double * a7) {
+    gsl_function F = { lind_gsl_integrand, 0 };
+    return gsl_integration_qagil(&F, a1, a2, a3, a4, a5, a6, a7);
+}
+
+extern int gsl_integration_qagiu(const gsl_function * a0, double a1, double a2, double a3, unsigned long a4, struct gsl_integration_workspace * a5, double * a6, double * a7);
+__attribute__((export_name("lind_gsl_integration_qagiu")))
+int lind_gsl_integration_qagiu(double a1, double a2, double a3, unsigned long a4, struct gsl_integration_workspace * a5, double * a6, double * a7) {
+    gsl_function F = { lind_gsl_integrand, 0 };
+    return gsl_integration_qagiu(&F, a1, a2, a3, a4, a5, a6, a7);
+}
+
+extern int gsl_integration_qagp(const gsl_function * a0, const double * a1, unsigned long a2, double a3, double a4, unsigned long a5, struct gsl_integration_workspace * a6, double * a7, double * a8);
+__attribute__((export_name("lind_gsl_integration_qagp")))
+int lind_gsl_integration_qagp(const double * a1, unsigned long a2, double a3, double a4, unsigned long a5, struct gsl_integration_workspace * a6, double * a7, double * a8) {
+    gsl_function F = { lind_gsl_integrand, 0 };
+    return gsl_integration_qagp(&F, a1, a2, a3, a4, a5, a6, a7, a8);
+}
+
 extern int gsl_integration_qags(const gsl_function * a0, double a1, double a2, double a3, double a4, unsigned long a5, struct gsl_integration_workspace * a6, double * a7, double * a8);
 __attribute__((export_name("lind_gsl_integration_qags")))
 int lind_gsl_integration_qags(double a1, double a2, double a3, double a4, unsigned long a5, struct gsl_integration_workspace * a6, double * a7, double * a8) {
     gsl_function F = { lind_gsl_integrand, 0 };
     return gsl_integration_qags(&F, a1, a2, a3, a4, a5, a6, a7, a8);
+}
+
+extern int gsl_integration_qawc(const gsl_function * a0, double a1, double a2, double a3, double a4, double a5, unsigned long a6, struct gsl_integration_workspace * a7, double * a8, double * a9);
+__attribute__((export_name("lind_gsl_integration_qawc")))
+int lind_gsl_integration_qawc(double a1, double a2, double a3, double a4, double a5, unsigned long a6, struct gsl_integration_workspace * a7, double * a8, double * a9) {
+    gsl_function F = { lind_gsl_integrand, 0 };
+    return gsl_integration_qawc(&F, a1, a2, a3, a4, a5, a6, a7, a8, a9);
 }
 
 extern int gsl_integration_qng(const gsl_function * a0, double a1, double a2, double a3, double a4, double * a5, double * a6, unsigned long * a7);

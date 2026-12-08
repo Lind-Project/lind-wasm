@@ -139,6 +139,11 @@ def encode_arg(node, pname, is_free, len_override=None):
         t = node.get("type", "")
         if t == "double": return Enc(f"{pname}: f64", f"double {pname}", [], f"Arg::F64({pname})", [])
         if t == "float":  return Enc(f"{pname}: f32", f"float {pname}", [], f"Arg::F32({pname})", [])
+        # An unmapped by-value scalar of size 4 is a C enum (DWARF names it by its enum tag, e.g.
+        # gsl_integration_qawo_enum). C enums have int semantics and pass as int, so marshal it as a
+        # signed int; declare the shim param `int` (ABI-compatible with the real `enum` parameter).
+        if t not in DWARF2RUST and node.get("size") == 4:
+            return Enc(f"{pname}: c_int", f"int {pname}", [], f"Arg::I32({pname} as i32)", [])
         rty, cty = rust_ty(t), c_ty(t)
         if t in SIGNED:   enc = f"Arg::I32({pname} as i32)"
         elif t in UNSIGNED: enc = f"Arg::I32({pname} as u32 as i32)"
@@ -314,10 +319,13 @@ double {tramp}(double x, void *params) {{
 }}
 '''
 
-def emit_callback_fn(name, rec, cb_list):
+def emit_callback_fn(name, rec, cb_list, blen=None):
     """Per-function callback wrapper: Rust stub (reads the carrier, pushes it active via the
     RAII guard, calls the guest export WITHOUT the carrier) + C forwarder (builds the carrier
-    around the trampoline and calls the real gsl fn WITH it)."""
+    around the trampoline and calls the real gsl fn WITH it). `blen` carries config buf_len
+    overrides (buffer arg index -> count arg index) for buffers the inference couldn't size
+    (e.g. qagp's break-point array)."""
+    blen = blen or {}
     if len(cb_list) != 1:
         raise Skip("multiple callback args unsupported in this phase")
     ci, ca = cb_list[0]
@@ -355,7 +363,7 @@ def emit_callback_fn(name, rec, cb_list):
                 call_real.append("&F")
             c_real_params.append(f"const {carrier} * {pn}")
             continue
-        e = encode_arg(a, pn, name.endswith("_free"))
+        e = encode_arg(a, pn, name.endswith("_free"), len_override=blen.get(str(i)))
         rust_params.append(e.rust_param); c_real_params.append(e.c_param)
         preludes += e.prelude; postludes += e.postlude; exprs.append(e.expr)
         call_real.append(pn)
@@ -412,13 +420,13 @@ def emit_stored_iterate(name, rec):
     return rust_fn, shim_fn
 
 def emit_fn(name, rec, blen=None):
+    blen = blen if blen is not None else {}   # {arg_index(str): count_arg_index(int)}
     cb = [(i, a) for i, a in enumerate(rec.get("args", []) or []) if a.get("kind") == "callback"]
     if cb:
-        return emit_callback_fn(name, rec, cb)
+        return emit_callback_fn(name, rec, cb, blen)
     if name in STORED_ITER:
         return emit_stored_iterate(name, rec)
     is_free = name.endswith("_free")
-    blen = blen if blen is not None else {}   # {arg_index(str): count_arg_index(int)}
     rust_params, c_params, preludes, exprs, postludes = [], [], [], [], []
     for i, a in enumerate(rec.get("args", []) or []):
         e = encode_arg(a, f"a{i}", is_free, len_override=blen.get(str(i)))

@@ -113,6 +113,14 @@ void lind_gsl_sort_vector(struct gsl_vector *v) { gsl_sort_vector(v); }
 #include "generated/root_fsolver_shim.inc.c"
 #include "generated/min_fminimizer_shim.inc.c"
 
+// Phase 3d: more one-shot gsl_function integrators, each with its own workspace/table handle,
+// plus Chebyshev series init. All reuse the shared trampoline + slot 777 from callbacks_shim.inc.c.
+#include "generated/qaws_shim.inc.c"
+#include "generated/cquad_shim.inc.c"
+#include "generated/romberg_shim.inc.c"
+#include "generated/cheb_shim.inc.c"
+#include "generated/qawo_shim.inc.c"      // Phase 3e: oscillatory/Fourier (sine/cosine enum arg)
+
 // ---------------------------------------------------------------------------
 // Stage C: FFT (hand-written). Radix-2 transforms are IN-PLACE over the caller's array
 // (Arg::InOut on the stub side): data is copied into the guest, transformed, copied back.
