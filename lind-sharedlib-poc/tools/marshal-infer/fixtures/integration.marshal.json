@@ -1,0 +1,74 @@
+{
+  "_comment": "HAND-AUTHORED FIXTURE — the records marshal-infer SHOULD emit for the integration family once Phase 1 classifies gsl_function* as a callback arg. Used to validate the Phase 2 emitter locally (diff generated integration_generated.rs vs the hand integration.rs). NOT engine output.",
+  "module": "libgsl",
+  "function_count": 5,
+  "functions": [
+    {
+      "name": "gsl_integration_workspace_alloc",
+      "decision": "marshal",
+      "ret": { "kind": "handle", "handle_class": "gsl_integration_workspace" },
+      "args": [ { "kind": "scalar", "type": "unsigned long", "size": 8 } ]
+    },
+    {
+      "name": "gsl_integration_workspace_free",
+      "decision": "marshal",
+      "ret": { "kind": "void" },
+      "args": [ { "kind": "handle", "handle_class": "gsl_integration_workspace" } ]
+    },
+    {
+      "name": "gsl_integration_qng",
+      "decision": "marshal",
+      "ret": { "kind": "scalar", "type": "int", "size": 4 },
+      "args": [
+        { "kind": "callback", "carrier": "gsl_function" },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "ptr", "type": "double *", "size": 8, "dir": "out", "size_kind": "const", "const_size": 8,
+          "pointee": [ { "kind": "scalar", "type": "double", "size": 8 } ] },
+        { "kind": "ptr", "type": "double *", "size": 8, "dir": "out", "size_kind": "const", "const_size": 8,
+          "pointee": [ { "kind": "scalar", "type": "double", "size": 8 } ] },
+        { "kind": "ptr", "type": "unsigned long *", "size": 8, "dir": "out", "size_kind": "const", "const_size": 8,
+          "pointee": [ { "kind": "scalar", "type": "unsigned long", "size": 8 } ] }
+      ]
+    },
+    {
+      "name": "gsl_integration_qag",
+      "decision": "marshal",
+      "ret": { "kind": "scalar", "type": "int", "size": 4 },
+      "args": [
+        { "kind": "callback", "carrier": "gsl_function" },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "unsigned long", "size": 8 },
+        { "kind": "scalar", "type": "int", "size": 4 },
+        { "kind": "handle", "handle_class": "gsl_integration_workspace" },
+        { "kind": "ptr", "type": "double *", "size": 8, "dir": "out", "size_kind": "const", "const_size": 8,
+          "pointee": [ { "kind": "scalar", "type": "double", "size": 8 } ] },
+        { "kind": "ptr", "type": "double *", "size": 8, "dir": "out", "size_kind": "const", "const_size": 8,
+          "pointee": [ { "kind": "scalar", "type": "double", "size": 8 } ] }
+      ]
+    },
+    {
+      "name": "gsl_integration_qags",
+      "decision": "marshal",
+      "ret": { "kind": "scalar", "type": "int", "size": 4 },
+      "args": [
+        { "kind": "callback", "carrier": "gsl_function" },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "double", "size": 8 },
+        { "kind": "scalar", "type": "unsigned long", "size": 8 },
+        { "kind": "handle", "handle_class": "gsl_integration_workspace" },
+        { "kind": "ptr", "type": "double *", "size": 8, "dir": "out", "size_kind": "const", "const_size": 8,
+          "pointee": [ { "kind": "scalar", "type": "double", "size": 8 } ] },
+        { "kind": "ptr", "type": "double *", "size": 8, "dir": "out", "size_kind": "const", "const_size": 8,
+          "pointee": [ { "kind": "scalar", "type": "double", "size": 8 } ] }
+      ]
+    }
+  ]
+}

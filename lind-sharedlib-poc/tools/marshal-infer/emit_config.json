@@ -1,0 +1,147 @@
+{
+  "_comment": "Config for emit_stub_shim.py. class_ids pins each handle class to the SAME numeric id the hand-written modules use (so regenerated modules stay wire-compatible with the engine registry and other modules); next_class_id is the pool for new classes. type_pointer describes constructors that take a library-owned descriptor pointer (gsl_rng_type*, gsl_interp_type*) which we replace with an int index into a shim-side table. modules lists what to emit.",
+  "class_ids": {
+    "gsl_vector": 1,
+    "gsl_matrix": 2,
+    "gsl_permutation": 3,
+    "gsl_combination": 4,
+    "gsl_histogram": 13,
+    "gsl_rng": 17,
+    "gsl_interp_accel": 18,
+    "gsl_spline": 19,
+    "gsl_wavelet": 29,
+    "gsl_rstat_workspace": 31,
+    "gsl_qrng": 32,
+    "gsl_integration_workspace": 20,
+    "gsl_root_fsolver": 21,
+    "gsl_min_fminimizer": 22
+  },
+  "next_class_id": 40,
+  "modules": {
+    "rng": {
+      "rs_out": "stub/src/rng_generated.rs",
+      "shim_out": "generated/rng_shim.inc.c",
+      "include_prefix": "gsl_rng_",
+      "handle_class": "gsl_rng",
+      "type_pointer": {
+        "ctor": "gsl_rng_alloc",
+        "enum_type": "gsl_rng_type",
+        "descriptors": [
+          "gsl_rng_mt19937", "gsl_rng_taus", "gsl_rng_taus2", "gsl_rng_gfsr4",
+          "gsl_rng_ranlxs0", "gsl_rng_ranlxd1", "gsl_rng_ranlux", "gsl_rng_ranlux389",
+          "gsl_rng_mrg", "gsl_rng_cmrg", "gsl_rng_minstd", "gsl_rng_rand"
+        ]
+      },
+      "exclude": [
+        "gsl_rng_types_setup", "gsl_rng_env_setup", "gsl_rng_print_state",
+        "gsl_rng_fread", "gsl_rng_fwrite", "gsl_rng_name", "gsl_rng_state",
+        "gsl_rng_clone", "gsl_rng_cpy"
+      ]
+    },
+    "interp_accel": {
+      "rs_out": "stub/src/interp_accel_generated.rs",
+      "shim_out": "generated/interp_accel_shim.inc.c",
+      "include_prefix": "gsl_interp_accel_",
+      "handle_class": "gsl_interp_accel",
+      "_buf_len_doc": "buffer args whose element-count the inference could not recover (size_kind fell back to const); value = the arg index holding the count. {func: {buf_arg_index: count_arg_index}}",
+      "buf_len": {
+        "gsl_interp_accel_find": { "1": 2 }
+      }
+    },
+    "spline": {
+      "rs_out": "stub/src/spline_generated.rs",
+      "shim_out": "generated/spline_shim.inc.c",
+      "include_prefix": "gsl_spline_",
+      "handle_class": "gsl_spline",
+      "type_pointer": {
+        "ctor": "gsl_spline_alloc",
+        "enum_type": "gsl_interp_type",
+        "descriptors": [
+          "gsl_interp_linear", "gsl_interp_polynomial", "gsl_interp_cspline",
+          "gsl_interp_cspline_periodic", "gsl_interp_akima", "gsl_interp_akima_periodic",
+          "gsl_interp_steffen"
+        ],
+        "trailing_args": [
+          { "name": "n", "c": "size_t", "rust": "usize", "wire": "USize" }
+        ]
+      },
+      "buf_len": {
+        "gsl_spline_init": { "1": 3, "2": 3 }
+      }
+    },
+    "integration": {
+      "_comment": "One-shot gsl_function callback family (Phase 2). Scoped via `only` to the five validated functions — the gsl_integration_ prefix otherwise spans cquad/romberg/qawo/qaws/fixed, which bring other handle classes and shapes not in this phase. The `callback` arg + carrier spec come from gsl.annotations.json; the workspace is the module's handle class. Diff against the hand integration.rs oracle.",
+      "rs_out": "stub/src/integration_generated.rs",
+      "shim_out": "generated/integration_shim.inc.c",
+      "include_prefix": "gsl_integration_",
+      "handle_class": "gsl_integration_workspace",
+      "only": [
+        "gsl_integration_workspace_alloc",
+        "gsl_integration_workspace_free",
+        "gsl_integration_qng",
+        "gsl_integration_qag",
+        "gsl_integration_qags"
+      ]
+    },
+    "deriv": {
+      "_comment": "One-shot gsl_function callback, NO handle (Phase 3b). Numerical differentiation: central/forward/backward each take a gsl_function + x + h and two scalar-out doubles (result, abserr). Reuses the oneshot emit_callback_fn + the single-scalar-out path; references the shared callbacks_generated infra.",
+      "rs_out": "stub/src/deriv_generated.rs",
+      "shim_out": "generated/deriv_shim.inc.c",
+      "include_prefix": "gsl_deriv_",
+      "only": [
+        "gsl_deriv_central",
+        "gsl_deriv_forward",
+        "gsl_deriv_backward"
+      ]
+    },
+    "root_fsolver": {
+      "_comment": "STORED gsl_function callback family (Phase 3b): 1-D root finding. The solver keeps the gsl_function across iterate()s, so the integrand is bound to the handle at set() and replayed around each iterate (see gsl.annotations.json callback_stored). type-pointer alloc picks the method. Scoped via `only`; replaces the hand solvers.rs root half. Diff against that oracle.",
+      "rs_out": "stub/src/root_fsolver_generated.rs",
+      "shim_out": "generated/root_fsolver_shim.inc.c",
+      "include_prefix": "gsl_root_",
+      "handle_class": "gsl_root_fsolver",
+      "type_pointer": {
+        "ctor": "gsl_root_fsolver_alloc",
+        "enum_type": "gsl_root_fsolver_type",
+        "descriptors": [
+          "gsl_root_fsolver_bisection", "gsl_root_fsolver_brent", "gsl_root_fsolver_falsepos"
+        ]
+      },
+      "only": [
+        "gsl_root_fsolver_set",
+        "gsl_root_fsolver_iterate",
+        "gsl_root_fsolver_root",
+        "gsl_root_fsolver_x_lower",
+        "gsl_root_fsolver_x_upper",
+        "gsl_root_fsolver_free",
+        "gsl_root_test_interval",
+        "gsl_root_test_delta",
+        "gsl_root_test_residual"
+      ]
+    },
+    "min_fminimizer": {
+      "_comment": "STORED gsl_function callback family (Phase 3b): 1-D minimization. Same stored pattern as root_fsolver. Replaces the hand solvers.rs min half. Diff against that oracle.",
+      "rs_out": "stub/src/min_fminimizer_generated.rs",
+      "shim_out": "generated/min_fminimizer_shim.inc.c",
+      "include_prefix": "gsl_min_",
+      "handle_class": "gsl_min_fminimizer",
+      "type_pointer": {
+        "ctor": "gsl_min_fminimizer_alloc",
+        "enum_type": "gsl_min_fminimizer_type",
+        "descriptors": [
+          "gsl_min_fminimizer_goldensection", "gsl_min_fminimizer_brent", "gsl_min_fminimizer_quad_golden"
+        ]
+      },
+      "only": [
+        "gsl_min_fminimizer_set",
+        "gsl_min_fminimizer_iterate",
+        "gsl_min_fminimizer_x_minimum",
+        "gsl_min_fminimizer_x_lower",
+        "gsl_min_fminimizer_x_upper",
+        "gsl_min_fminimizer_f_minimum",
+        "gsl_min_fminimizer_free",
+        "gsl_min_test_interval"
+      ]
+    }
+  }
+}

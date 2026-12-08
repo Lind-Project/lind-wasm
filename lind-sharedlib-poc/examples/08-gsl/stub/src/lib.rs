@@ -7,12 +7,36 @@
 // int return. (gsl_poly_eval is INLINE in GSL's headers, so it compiles into the caller and
 // can't be sandboxed — nothing to forward.)
 
-use std::collections::HashMap; // used by the include!-d qrng.rs (per-handle dimension map)
+use std::collections::HashMap; // shared by the include!-d solvers.rs / ode.rs / qrng.rs
 use std::sync::{Mutex, OnceLock};
 
-use core::ffi::{c_int, c_uint, c_ulong, c_void};
+use core::ffi::{
+    c_char, c_uchar, c_short, c_ushort, c_int, c_uint, c_long, c_ulong,
+    c_longlong, c_ulonglong, c_void,
+};
 
-use lind_boot::{Arg, CliOptions, OutLen, SandboxedLib, init_sandboxed_lib};
+use lind_boot::{Arg, CliOptions, OutLen, SandboxedLib, UpcallCtx, init_sandboxed_lib, register_upcall};
+
+// ---------------------------------------------------------------------------
+// Test-harness shims. Nearly every GSL <mod>/test.c calls these in main() before any
+// real work (gsl_ieee_env_setup = FPU rounding/error mode, the error-handler plumbing,
+// gsl_strerror). They touch no library data, so HOST-side no-ops satisfy the linker and
+// let a module's REAL test run; numeric assertions (gsl_test_rel on computed values) are
+// unaffected. Error-injection assertions that depend on a custom handler firing may not
+// pass — acceptable for a first coverage number. These do NOT enter the sandbox.
+// ---------------------------------------------------------------------------
+#[unsafe(no_mangle)] pub extern "C" fn gsl_ieee_env_setup() {}
+#[unsafe(no_mangle)] pub extern "C" fn gsl_set_error_handler(_h: *mut c_void) -> *mut c_void { core::ptr::null_mut() }
+#[unsafe(no_mangle)] pub extern "C" fn gsl_set_error_handler_off() -> *mut c_void { core::ptr::null_mut() }
+#[unsafe(no_mangle)] pub extern "C" fn gsl_strerror(_errno: c_int) -> *const c_char {
+    b"gsl error (sandboxed)\0".as_ptr() as *const c_char
+}
+// gsl_error is the reporter behind the GSL_ERROR macros. The real one invokes the
+// installed handler (default: abort). We run with the handler off, so a host-side
+// no-op matches that contract: control returns to the caller, which then propagates
+// the error code via its normal return path. Infra glue, not a marshalled call.
+#[unsafe(no_mangle)] pub extern "C" fn gsl_error(
+    _reason: *const c_char, _file: *const c_char, _line: c_int, _gsl_errno: c_int) {}
 
 static LIB: OnceLock<Mutex<SandboxedLib>> = OnceLock::new();
 
@@ -20,8 +44,51 @@ fn module_path() -> String {
     std::env::var("LIND_MODULE").unwrap_or_else(|_| "gsl_lind_shim.cwasm".to_string())
 }
 
+// Stage E callback state: the ODE right-hand-side (func addr, params addr) currently being
+// integrated. Stage B's ACTIVE_FN + gsl_function_upcall + slot-777 registration now live in
+// the generated integration_generated.rs (shared with the 1-D solvers); ODE stays here.
+thread_local! {
+    static ACTIVE_ODE: core::cell::RefCell<Vec<(usize, usize)>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// slot 778: the ODE right-hand side. The guest trampoline packs `[t | y[0..dim)]` at a[0] and
+/// passes dim in a[1]; we read t and y, run the app's RHS NATIVELY to fill a dydt vector, and
+/// write it back into the scratch's second half. Returns the RHS status to the guest.
+fn ode_func_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let addr = a[0];
+    let dim = a[1] as usize;
+    let total = ((1 + 2 * dim) * 8) as i32;
+    let bytes = match ctx.read_bytes(addr, total) {
+        Some(b) if b.len() == total as usize => b,
+        _ => return -1,
+    };
+    let t = f64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let mut y = vec![0f64; dim];
+    for i in 0..dim {
+        y[i] = f64::from_le_bytes(bytes[8 + 8 * i..16 + 8 * i].try_into().unwrap());
+    }
+    let (fp, pp) = ACTIVE_ODE.with(|s| s.borrow().last().copied().unwrap_or((0, 0)));
+    if fp == 0 {
+        return -1;
+    }
+    let mut dydt = vec![0f64; dim];
+    // SAFETY: fp is the app's RHS; C ABI int(double, const double*, double*, void*).
+    let f: extern "C" fn(f64, *const f64, *mut f64, *mut c_void) -> c_int = unsafe { core::mem::transmute(fp) };
+    let status = f(t, y.as_ptr(), dydt.as_mut_ptr(), pp as *mut c_void);
+    let mut out = Vec::with_capacity(dim * 8);
+    for v in &dydt {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    ctx.write_bytes(addr + ((1 + dim) * 8) as i32, &out); // write dydt into the scratch's 2nd half
+    status as i32
+}
+
 fn lib() -> &'static Mutex<SandboxedLib> {
     LIB.get_or_init(|| {
+        // Register the guest->host callbacks BEFORE init — the runtime consults the global
+        // upcall registry whenever the guest calls __lind_upcall(slot, ...).
+        register_callback_upcalls();                     // Stage B: gsl_function slot 777 (generated)
+        register_upcall(778, Box::new(ode_func_upcall)); // Stage E: ODE RHS
         let cli = CliOptions::for_sandboxed_lib(module_path());
         let sandboxed_lib = init_sandboxed_lib(cli)
             .unwrap_or_else(|e| panic!("lind sandboxed-lib init failed: {e:?}"));
@@ -321,9 +388,15 @@ include!("rng_generated.rs");             // random-number generators (opaque ha
 include!("ran_generated.rs");             // distribution samplers over a rng handle
 include!("interp_accel_generated.rs");    // interpolation accelerator (defines CLASS_INTERP_ACCEL)
 include!("spline_generated.rs");          // cubic/akima/... splines (TYPE pointer + handle + accel)
+include!("callbacks_generated.rs");        // shared gsl_function callback infra: ACTIVE_FN, GslFunction, gsl_function_upcall, callback_stored_fns, register_callback_upcalls (used by all callback modules below)
+include!("integration_generated.rs");       // Stage B: GENERATED integration wrappers (qng/qag/qags + workspace alloc/free) — oneshot callback
+include!("deriv_generated.rs");             // Phase 3b: GENERATED numerical differentiation (central/forward/backward) — oneshot callback, no handle
+include!("root_fsolver_generated.rs");      // Phase 3b: GENERATED 1-D root finding — STORED callback (replaces hand solvers.rs root half)
+include!("min_fminimizer_generated.rs");    // Phase 3b: GENERATED 1-D minimization — STORED callback (replaces hand solvers.rs min half)
 include!("fft.rs");                         // Stage C: FFT (in-place InOut transforms + mixed-radix handles)
 include!("fft_real.rs");                    // Stage C2: real/halfcomplex mixed-radix FFT (uses span_doubles from fft.rs)
 include!("blas_generated.rs");             // Stage D: BLAS over the Tier-2 vector/matrix handles
+include!("ode.rs");                         // Stage E: ODE (gsl_odeiv2) via vector-valued callbacks
 include!("blas_float_generated.rs");       // Stage D2: single-precision BLAS over the float handles
 include!("wavelet.rs");                     // Stage F: wavelet transforms (type ptr + workspace + InOut)
 include!("rstat.rs");                       // Stage G: running statistics (single workspace handle)
