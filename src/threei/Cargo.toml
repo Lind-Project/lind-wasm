@@ -10,6 +10,7 @@ sysdefs = { path = "../sysdefs" }
 typemap = { path = "../typemap" }
 cage = { path = "../cage" }
 dashmap = { version = "6" }
+arc-swap = "1"
 once_cell = "1.18" 
 lazy_static = "1.4"
 parking_lot = "0.12"

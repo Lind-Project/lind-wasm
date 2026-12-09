@@ -5,7 +5,7 @@ use threei::{copy_handler_table_to_cage, register_handler, EXITING_TABLE};
 pub fn clear_globals() {
     #[cfg(feature = "hashmap")]
     {
-        HANDLERTABLE.lock().unwrap().clear();
+        threei::handler_table::clear_handler_table();
     }
     #[cfg(feature = "dashmap")]
     {

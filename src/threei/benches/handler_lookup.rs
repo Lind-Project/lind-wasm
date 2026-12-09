@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use threei::handler_table::{
     _check_cage_handler_exists, _get_handler, _rm_cage_from_handler,
-    copy_handler_table_to_cage_impl, register_handler_impl, HANDLERTABLE,
+    copy_handler_table_to_cage_impl, register_handler_impl,
 };
 use threei::threei_const::THREEI_DEREGISTER;
 use threei::{
@@ -44,12 +44,12 @@ extern "C" fn noop_trampoline(
 fn clear_globals() {
     #[cfg(feature = "hashmap")]
     {
-        HANDLERTABLE.lock().unwrap().clear();
+        threei::handler_table::clear_handler_table();
     }
 
     #[cfg(feature = "dashmap")]
     {
-        HANDLERTABLE.clear();
+        threei::handler_table::HANDLERTABLE.clear();
     }
 
     EXITING_TABLE.clear();
