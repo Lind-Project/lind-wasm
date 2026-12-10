@@ -1,6 +1,9 @@
 use crate::threei_const;
+use arc_swap::ArcSwap;
+use std::cell::RefCell;
 use std::collections::{hash_map::Entry, HashMap};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use sysdefs::constants::lind_platform_const;
 use sysdefs::lind_log;
 
@@ -18,6 +21,121 @@ type CageHandlerTable = HashMap<u64, CallnumMap>; // Maps self_cageid to Callnum
 lazy_static::lazy_static! {
     // <self_cageid, <callnum, <dest_grateid, in_grate_addr>>>
     pub static ref HANDLERTABLE: Mutex<CageHandlerTable> = Mutex::new(HashMap::new());
+}
+
+/// Lookup result for one callnum: `None` = not registered, `Some(None)` = registered
+/// with no handler left, `Some(Some((dest_grateid, in_grate_addr)))` = the handler.
+type CallEntry = Option<Option<(u64, u64)>>;
+
+/// Callnums below this are stored in a flat array, so dispatch does no hashing.
+const DIRECT_CALLNUMS: u64 = 1024;
+
+/// Immutable per-cage view of HANDLERTABLE.
+struct CallSnapshot {
+    direct: Vec<CallEntry>,
+    other: HashMap<u64, Option<(u64, u64)>>,
+}
+
+impl CallSnapshot {
+    fn build(call_map: &CallnumMap) -> Self {
+        let len = call_map
+            .keys()
+            .filter(|n| **n < DIRECT_CALLNUMS)
+            .max()
+            .map_or(0, |n| *n as usize + 1);
+        let mut direct = vec![None; len];
+        let mut other = HashMap::new();
+        for (callnum, targets) in call_map {
+            let handler = targets.iter().next().map(|(g, a)| (*g, *a));
+            if *callnum < DIRECT_CALLNUMS {
+                direct[*callnum as usize] = Some(handler);
+            } else {
+                other.insert(*callnum, handler);
+            }
+        }
+        Self { direct, other }
+    }
+
+    #[inline]
+    fn get(&self, callnum: u64) -> CallEntry {
+        match self.direct.get(callnum as usize) {
+            Some(entry) => *entry,
+            None => self.other.get(&callnum).copied(),
+        }
+    }
+}
+
+type TableSnapshot = HashMap<u64, Arc<CallSnapshot>>;
+
+lazy_static::lazy_static! {
+    // Syscall dispatch reads this without taking the HANDLERTABLE mutex.
+    static ref SNAPSHOT: ArcSwap<TableSnapshot> = ArcSwap::from_pointee(HashMap::new());
+}
+
+/// Bumped after every snapshot change; per-thread caches older than this are refreshed.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// (generation, cageid, table). A few entries so a thread alternating between a cage
+/// and the grates it calls into does not thrash.
+type CacheEntry = Option<(u64, u64, Arc<CallSnapshot>)>;
+const CACHE_ENTRIES: usize = 4;
+
+thread_local! {
+    static CACHE: RefCell<([CacheEntry; CACHE_ENTRIES], usize)> =
+        const { RefCell::new(([None, None, None, None], 0)) };
+}
+
+/// Republishes the read snapshot for `cages`. The caller must hold the HANDLERTABLE lock.
+fn publish_cages(table: &CageHandlerTable, cages: &[u64]) {
+    let mut next: TableSnapshot = (**SNAPSHOT.load()).clone();
+    for cage in cages {
+        match table.get(cage) {
+            Some(call_map) => {
+                next.insert(*cage, Arc::new(CallSnapshot::build(call_map)));
+            }
+            None => {
+                next.remove(cage);
+            }
+        }
+    }
+    SNAPSHOT.store(Arc::new(next));
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Empties the handler table and its read snapshot. Used by tests and benchmarks.
+pub fn clear_handler_table() {
+    let mut table = HANDLERTABLE.lock().unwrap();
+    table.clear();
+    SNAPSHOT.store(Arc::new(HashMap::new()));
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Looks up (self_cageid, syscall_num) in this thread's cache, refreshing it from SNAPSHOT
+/// on a miss. Panics if the cage has no handler table.
+#[inline]
+fn lookup_entry(self_cageid: u64, syscall_num: u64, target_cageid: u64) -> CallEntry {
+    let generation = GENERATION.load(Ordering::Acquire);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for (g, cage, calls) in cache.0.iter().flatten() {
+            if *g == generation && *cage == self_cageid {
+                return calls.get(syscall_num);
+            }
+        }
+
+        let snapshot = SNAPSHOT.load();
+        let calls = snapshot.get(&self_cageid).cloned().unwrap_or_else(|| {
+            panic!(
+                "[3i|_get_handler] no handler table for self_cageid: {} (syscall_num={}, target_cageid={})",
+                self_cageid, syscall_num, target_cageid
+            )
+        });
+        let entry = calls.get(syscall_num);
+        let idx = cache.1;
+        cache.0[idx] = Some((generation, self_cageid, calls));
+        cache.1 = (idx + 1) % CACHE_ENTRIES;
+        entry
+    })
 }
 
 /// Helper function for debugging.
@@ -78,26 +196,14 @@ pub fn _check_cage_handler_exists(cageid: u64) -> bool {
 ///     - If no entry exists for `self_cageid`.
 ///     - If no entry exists for `syscall_num`.
 pub fn _get_handler(self_cageid: u64, syscall_num: u64, target_cageid: u64) -> Option<(u64, u64)> {
-    let handler_table = HANDLERTABLE.lock().unwrap();
-
-    let call_map = handler_table.get(&self_cageid).unwrap_or_else(|| {
-        panic!(
-            "[3i|_get_handler] no handler table for self_cageid: {} (syscall_num={}, target_cageid={})",
-            self_cageid, syscall_num, target_cageid
-        )
-    });
-    let target_map = call_map.get(&syscall_num).unwrap_or_else(|| {
+    // Registration keeps a single handler per (self_cageid, syscall_num) pair,
+    // which is the one the snapshot stores.
+    lookup_entry(self_cageid, syscall_num, target_cageid).unwrap_or_else(|| {
         panic!(
             "[3i|_get_handler] no handler for syscall_num: {} in self_cageid: {} (target_cageid={})",
             syscall_num, self_cageid, target_cageid
         )
-    });
-
-    // Registration keeps a single handler per (self_cageid, syscall_num) pair,
-    // so the first entry is the only one.
-    let grateid = target_map.keys().next().copied()?;
-    let addr = target_map.values().next().copied()?;
-    return Some((grateid, addr));
+    })
 }
 
 /// Removes **ALL** handler entries across all cages that point to a specific grateid.
@@ -114,10 +220,20 @@ pub fn _get_handler(self_cageid: u64, syscall_num: u64, target_cageid: u64) -> O
 /// todo: a more efficient way to do clean up
 pub fn _rm_grate_from_handler(grateid: u64) {
     let mut table = HANDLERTABLE.lock().unwrap();
-    for (_, callmap) in table.iter_mut() {
+    let mut changed = Vec::new();
+    for (cageid, callmap) in table.iter_mut() {
+        let mut touched = false;
         for (_, target_map) in callmap.iter_mut() {
+            let before = target_map.len();
             target_map.retain(|dest_grateid, _| *dest_grateid != grateid);
+            touched |= target_map.len() != before;
         }
+        if touched {
+            changed.push(*cageid);
+        }
+    }
+    if !changed.is_empty() {
+        publish_cages(&table, &changed);
     }
 }
 
@@ -135,7 +251,9 @@ pub fn _rm_grate_from_handler(grateid: u64) {
 pub fn _rm_cage_from_handler(cageid: u64) {
     // Remove cage's own handler table if it exists
     let mut handler_table = HANDLERTABLE.lock().unwrap();
-    handler_table.remove(&cageid);
+    if handler_table.remove(&cageid).is_some() {
+        publish_cages(&handler_table, &[cageid]);
+    }
 }
 
 /// Actual implementation of register_handler.
@@ -208,6 +326,7 @@ pub fn register_handler_impl(
             if call_map.is_empty() {
                 table.remove(&targetcage);
             }
+            publish_cages(&table, &[targetcage]);
         }
         return 0;
     }
@@ -221,6 +340,8 @@ pub fn register_handler_impl(
     target_map.clear();
 
     target_map.insert(handlefunccage, in_grate_fn_ptr_u64);
+
+    publish_cages(&table, &[targetcage]);
 
     0
 }
@@ -244,6 +365,7 @@ pub fn copy_handler_table_to_cage_impl(srccage: u64, targetcage: u64) -> u64 {
                     .or_insert(in_grate_addr);
             }
         }
+        publish_cages(&handler_table, &[targetcage]);
         0
     } else {
         lind_log!(
