@@ -23,12 +23,14 @@ use std::{
     ffi::{CStr, CString},
     ptr::NonNull,
     sync::{
-        Arc, Barrier, Mutex,
+        Arc, Barrier, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
 };
 use sysdefs::constants::fs_const::MAP_RUNTIME;
-use sysdefs::constants::lind_platform_const::RUNTIME_TYPE_LFI;
+use sysdefs::constants::lind_platform_const::{
+    RAWPOSIX_CAGEID, RUNTIME_TYPE_LFI, UNUSED_ARG, UNUSED_ID,
+};
 use sysdefs::data::sys_struct::CloneArgStruct;
 
 const STACK_SIZE: usize = 2 * 1024 * 1024;
@@ -41,8 +43,8 @@ const STACK_SIZE: usize = 2 * 1024 * 1024;
 /// `create_thread` starts its initial thread without waiting for execution.
 pub struct LfiRuntime {
     cages: CageTable<Mutex<LindLfiCage>>,
-    lifecycle: Mutex<()>,
-    //FIXME: Why is this Mutex needed?
+    lifecycle: Mutex<()>, //FIXME: Why is this Mutex needed?
+    manager: OnceLock<Arc<::lind_if::LindCageManager>>,
 }
 
 impl LfiRuntime {
@@ -50,11 +52,11 @@ impl LfiRuntime {
         Self {
             cages: CageTable::new(),
             lifecycle: Mutex::new(()),
+            manager: OnceLock::new(),
         }
     }
 
     /// Register the runtime and Core's retirement service before any worker runs.
-    /// This does not select LFI for the existing Wasm/MPK launcher.
     pub fn register(&'static self) {
         cage::register_runtime(RUNTIME_TYPE_LFI, self);
         ::lind_if::register_core(&cage::CORE);
@@ -75,6 +77,7 @@ struct LindLfiCage {
     initialized: bool,
     main_thread: Option<ThreadId>, //FIXME: Is this really needed?
     threads: HashMap<ThreadId, Arc<LindLfiThread>>,
+    manager: Option<Arc<::lind_if::LindCageManager>>,
 }
 
 // After insertion, native handles are accessed under the cage mutex. Drop runs
@@ -96,7 +99,7 @@ struct LindLfiThread {
     running: AtomicBool,
     requested_exit_status: Mutex<Option<i32>>,
     epoch: AtomicU64,
-    clear_child_tid: Option<GuestAddress>,
+    clear_child_tid: AtomicU64,
 }
 
 impl LindLfiThread {
@@ -111,7 +114,7 @@ impl LindLfiThread {
             running: AtomicBool::new(true),
             requested_exit_status: Mutex::new(None),
             epoch: AtomicU64::new(0),
-            clear_child_tid,
+            clear_child_tid: AtomicU64::new(clear_child_tid.unwrap_or(0)),
         })
     }
 
@@ -213,6 +216,73 @@ enum SyscallOutcome {
     Exit(i32),
 }
 
+extern "C" fn arch_prctl(
+    cage_id: u64,
+    code: u64, _: u64, address: u64, _: u64,
+    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+) -> i64 {
+    ACTIVE.with(|active| {
+        let active = active.borrow();
+        let Some(active) = active.as_ref().filter(|active| active.cage_id == cage_id) else {
+            return -(libc::ESRCH as i64);
+        };
+        let ctx = active.thread.context.load(Ordering::Acquire);
+        if ctx.is_null() {
+            return -(libc::ESRCH as i64);
+        }
+        match code {
+            0x1002 => {
+                unsafe { lfi_ctx_set_tp(ctx, address) };
+                0
+            }
+            0x1003 => {
+                let tp = unsafe { lfi_ctx_get_tp(ctx) };
+                let copied = unsafe {
+                    lfi_box_copyto_checked(lfi_ctx_box(ctx), address as usize,
+                                           (&tp as *const u64).cast(), size_of::<u64>())
+                };
+                if copied { 0 } else { -(libc::EFAULT as i64) }
+            }
+            _ => -(libc::EINVAL as i64),
+        }
+    })
+}
+
+extern "C" fn set_tid_address(
+    cage_id: u64,
+    address: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+) -> i64 {
+    ACTIVE.with(|active| {
+        let active = active.borrow();
+        let Some(active) = active.as_ref().filter(|active| active.cage_id == cage_id) else {
+            return -(libc::ESRCH as i64);
+        };
+        active.thread.clear_child_tid.store(address, Ordering::Release);
+        i64::from(active.thread_id)
+    })
+}
+
+//FIXME: Should we really implement custom prctl handling through register_handler? 
+//Should we instead let RawPosix invoke arch_prctl on the runtime?
+fn register_thread_syscalls(cage_id: CageId) -> LindResult<()> {
+    for (number, handler) in [
+        (libc::SYS_arch_prctl, arch_prctl as *const () as u64),
+        (libc::SYS_set_tid_address, set_tid_address as *const () as u64),
+    ] {
+        let result = threei::register_handler(
+            UNUSED_ID, RAWPOSIX_CAGEID, cage_id, number as u64, RUNTIME_TYPE_LFI,
+            RAWPOSIX_CAGEID, handler, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG,
+            UNUSED_ID, UNUSED_ARG, UNUSED_ID,
+        );
+        if result != 0 {
+            eprintln!("[lind-lfi] registering syscall {number} for cage {cage_id} failed: {result}");
+            return Err(LindError::Other(Errno::EIO));
+        }
+    }
+    Ok(())
+}
+
 fn dispatch(ctx: *mut LFIContext) -> SyscallOutcome {
     ACTIVE.with(|active| {
         let active = active.borrow();
@@ -220,13 +290,17 @@ fn dispatch(ctx: *mut LFIContext) -> SyscallOutcome {
         if let Some(status) = *active.thread.requested_exit_status.lock().unwrap() {
             return SyscallOutcome::Exit(status);
         }
-        let (number, args) = unsafe {
+        let (number, mut args) = unsafe {
             let regs = &*lfi_ctx_regs(ctx);
             (
                 regs.rax,
                 [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
             )
         };
+        // Core's exit handlers require a Lind thread ID as their second argument.
+        if number == libc::SYS_exit as u64 || number == libc::SYS_exit_group as u64 {
+            args[1] = u64::from(active.thread_id);
+        }
         let id = active.cage_id;
         let result = threei::make_syscall(
             id, number, 0, id, args[0], id, args[1], id, args[2], id, args[3], id, args[4], id,
@@ -286,7 +360,8 @@ fn run_thread(
         assert_eq!(retired.thread_id, thread_id);
     });
     thread.running.store(false, Ordering::Release);
-    if let Some(address) = thread.clear_child_tid {
+    let address = thread.clear_child_tid.load(Ordering::Acquire);
+    if address != 0 {
         let cage = state.lock().unwrap();
         let sandbox = cage.sandbox.as_ptr();
         let zero = 0i32;
@@ -315,17 +390,28 @@ fn run_thread(
             }
         }
     }
-    {
+    let manager = {
         let mut cage = state.lock().unwrap();
         cage.threads.remove(&thread_id);
-    }
+        cage.manager.clone()
+    };
     if is_main_thread {
         cage::cage_record_exit_status(cage_id, cage::ExitStatus::Exited(status));
     }
+    let core_cage = cage::get_cage(cage_id).expect("LFI cage disappeared before retirement");
     drop(state);
     eprintln!("[lind-lfi] cage {cage_id} thread {thread_id} exited with status {status}");
     // Keep the thread state (including Core's epoch pointer) alive through retirement.
-    ::lind_if::core().thread_exited(cage_id, thread_id);
+    if ::lind_if::core().thread_exited(cage_id, thread_id) {
+        if let Some(manager) = manager {
+            let exit_code = match *core_cage.final_exit_status.read() {
+                Some(cage::ExitStatus::Exited(code)) => code,
+                Some(cage::ExitStatus::Signaled(signal, _)) => 128 + signal,
+                None => status,
+            };
+            manager.cage_exited(exit_code);
+        }
+    }
 }
 
 fn spawn_thread_worker(
@@ -350,6 +436,47 @@ fn spawn_thread_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_syscalls_use_the_active_lfi_context() {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        unsafe {
+            let engine = lfi_new(
+                LFIOptions {
+                    pagesize: page_size,
+                    boxsize: 1usize << 32,
+                    no_init_sigaltstack: true,
+                    ..Default::default()
+                },
+                1,
+            );
+            assert!(!engine.is_null());
+            let sandbox = lfi_box_new(engine);
+            assert!(!sandbox.is_null());
+            let context = NonNull::new(lfi_ctx_new(sandbox, std::ptr::null_mut())).unwrap();
+            let thread = LindLfiThread::new(context, 0, None);
+            ACTIVE.with(|active| {
+                *active.borrow_mut() = Some(ActiveThread {
+                    cage_id: 2200, thread_id: 23, thread: thread.clone(),
+                });
+            });
+            register_thread_syscalls(2200).unwrap();
+            let call = |number, a, b| threei::make_syscall(
+                2200, number, 0, 2200, a, 2200, b, 2200,
+                0, 2200, 0, 2200, 0, 2200, 0, 2200,
+            );
+            assert_eq!(call(libc::SYS_arch_prctl as u64, 0x1002, 0x1234), 0);
+            assert_eq!(lfi_ctx_get_tp(context.as_ptr()), 0x1234);
+            assert_eq!(call(libc::SYS_arch_prctl as u64, 0x1003, 0), -(libc::EFAULT as i64));
+            assert_eq!(call(libc::SYS_set_tid_address as u64, 0x4560, 0), 23);
+            assert_eq!(thread.clear_child_tid.load(Ordering::Acquire), 0x4560);
+            threei::handler_table::_rm_cage_from_handler(2200);
+            ACTIVE.with(|active| *active.borrow_mut() = None);
+            drop(thread);
+            lfi_box_free(sandbox);
+            lfi_free(engine);
+        }
+    }
 
     #[test]
     fn thread_context_is_freed_before_shared_state_and_on_unstarted_drop() {
@@ -406,8 +533,13 @@ mod tests {
 /* ############################# Lind-IF implementation ############################# */
 
 impl LindRuntime for LfiRuntime {
-    fn init_runtime(&self, _args: &::lind_if::LindInitRuntimeArgs) -> LindResult<()> {
-        Ok(())
+    fn init_runtime(&self, args: &::lind_if::LindInitRuntimeArgs) -> LindResult<()> {
+        let manager = self.manager.get_or_init(|| args.cage_manager.clone());
+        if Arc::ptr_eq(manager, &args.cage_manager) {
+            Ok(())
+        } else {
+            Err(LindError::Other(Errno::EBUSY))
+        }
     }
 
     fn belongs_to_runtime(&self, _exe_path: &str) -> LindResult<bool> {
@@ -527,7 +659,7 @@ impl LindRuntime for LfiRuntime {
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        register_thread_syscalls(cage_id)
     }
 
     fn create_thread(
@@ -876,6 +1008,7 @@ impl LindRuntime for LfiRuntime {
                         initialized: false,
                         main_thread: None,
                         threads: HashMap::new(),
+                        manager: self.manager.get().cloned(),
                     }),
                 );
                 return Ok(base as u64);

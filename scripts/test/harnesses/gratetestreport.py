@@ -122,9 +122,10 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     parser.add_argument("--testfiles", type=Path, nargs="+", help="Specific grate files (*_grate.c) to run")
     parser.add_argument("--clean-results", action="store_true", help="Delete output files and exit")
-    parser.add_argument("--target", choices=["wasm", "mpk"], default=TARGET_KIND, help="Compile target used for grate/cage modules. Use mpk for MPK/shared-library output.")
+    parser.add_argument("--target", choices=["wasm", "mpk", "lfi"], default=TARGET_KIND, help="Compile target used for grate/cage modules.")
     parser.add_argument("--wasm", action="store_const", dest="target", const="wasm", help="Force the default WASM target.")
     parser.add_argument("--mpk", action="store_const", dest="target", const="mpk", help="Force the MPK/shared-library target.")
+    parser.add_argument("--lfi", action="store_const", dest="target", const="lfi", help="Select the LFI target.")
     args = parser.parse_args(argv)
     TARGET_KIND = args.target
     return args
@@ -430,6 +431,10 @@ def run_report(argv: list[str] | None = None) -> dict[str, Any]:
 
     for idx, test in enumerate(tests_to_run, start=1):
         logger.info(f"[{idx}/{len(tests_to_run)}] {test.name}")
+        if TARGET_KIND == "lfi":
+            add_test_result(result, test.name, "Failure", "Unsupported_Target",
+                            "LFI grate invocation is not implemented.")
+            continue
         compile_ok, compile_output = compile_grate_test(test)
         if not compile_ok:
             add_test_result(result, test.name, "Failure", "Compile_Failure", compile_output)

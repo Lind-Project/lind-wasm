@@ -64,7 +64,7 @@ use lind_runtimes::lind_wasm::lind_if::WasmRuntime;
 /// The Wasm runtime used by the unified shims.
 pub(crate) static WASM_RUNTIME: WasmRuntime = WasmRuntime::new();
 #[cfg(feature = "lfi")]
-static LFI_RUNTIME: LfiRuntime = LfiRuntime::new();
+pub(crate) static LFI_RUNTIME: LfiRuntime = LfiRuntime::new();
 
 /// The Lind-IF runtime of `cage_id`.
 fn lind_runtime(cage_id: u64) -> &'static dyn LindRuntime {

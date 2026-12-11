@@ -655,6 +655,8 @@ def compile_c_to_wasm(source_file, allow_precompiled=False):
         else:
             if TARGET_KIND == "mpk":
                 wasm_file = Path(testcase)
+            elif TARGET_KIND == "lfi":
+                wasm_file = Path(testcase + ".lfi")
             else:
                 # Return the generated artifact: .cwasm when precompiled, otherwise .wasm
                 wasm_file = Path(testcase + (".cwasm" if allow_precompiled else ".wasm"))
@@ -770,6 +772,11 @@ def test_single_file_unified(source_file, result, timeout_sec=DEFAULT_TIMEOUT, t
             wasm_retcode, wasm_output, wasm_run_time = run_compiled_wasm(wasm_file, timeout_sec)
             wasm_timing["wasm_run_time_sec"] = wasm_run_time
             combined_timing = merge_timing_info(native_timing, wasm_timing)
+            if TARGET_KIND == "lfi" and isinstance(wasm_retcode, str):
+                error = "Lind_wasm_Timeout" if wasm_retcode == "timeout" else "Unknown_Failure"
+                add_test_result(result, str(source_file), "Failure", error, wasm_output,
+                                timing_info=combined_timing)
+                return
             
             # Normalize return codes for comparison
             native_failed = native_retcode != 0
@@ -976,20 +983,19 @@ def create_required_executables(executable_deps, allow_precompiled=False):
     
     for exec_path, source_file in executable_deps.items():
         try:
-            # Compile the source file to WASM or precompiled .cwasm depending on flag
-            wasm_file, compile_err, _ = compile_c_to_wasm(source_file, allow_precompiled=allow_precompiled)
-            
-            if wasm_file is None:
-                logger.error(f"Failed to compile {source_file}: {compile_err}")
-                continue
-            
-            # Create destination directory in LINDFS_ROOT
-            dest_path = LINDFS_ROOT / exec_path
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            # Copy the compiled WASM to the destination (preserves source for potential reuse)
-            shutil.copy2(str(wasm_file), str(dest_path))
-            logger.info(f"Created executable: {dest_path}")
+            temporary = tempfile.TemporaryDirectory(prefix="lfi_exec_") if TARGET_KIND == "lfi" else contextlib.nullcontext(None)
+            with temporary as temp_dir:
+                compile_source = source_file
+                if temp_dir is not None:
+                    compile_source = setup_test_file_in_artifacts(source_file, Path(temp_dir))
+                wasm_file, compile_err, _ = compile_c_to_wasm(compile_source, allow_precompiled=allow_precompiled)
+                if wasm_file is None:
+                    logger.error(f"Failed to compile {source_file}: {compile_err}")
+                    continue
+                dest_path = LINDFS_ROOT / exec_path
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(wasm_file), str(dest_path))
+                logger.info(f"Created executable: {dest_path}")
             
         except Exception as e:
             logger.error(f"Failed to create executable {exec_path}: {e}")
@@ -1405,9 +1411,10 @@ def parse_arguments(argv=None):
     parser.add_argument("--artifacts-dir", type=Path, help="Directory to store build artifacts (default: temp dir)")
     parser.add_argument("--keep-artifacts", action="store_true", help="Keep artifacts directory after run for troubleshooting")
     parser.add_argument("--compile-flags", nargs="*", default=compile_flags, help="Extra flags passed to both lind_compile and the native compiler; values may start with '-' (e.g. --compile-flags -pthread -lpthread -O2 -g)")
-    parser.add_argument("--target", choices=["wasm", "mpk"], default=TARGET_KIND, help="Compile target used by lind_compile. Use mpk to produce the MPK/shared-library variant.")
+    parser.add_argument("--target", choices=["wasm", "mpk", "lfi"], default=TARGET_KIND, help="Compile target used by lind_compile.")
     parser.add_argument("--wasm", action="store_const", dest="target", const="wasm", help="Force the default WASM target.")
     parser.add_argument("--mpk", action="store_const", dest="target", const="mpk", help="Force the MPK/shared-library target.")
+    parser.add_argument("--lfi", action="store_const", dest="target", const="lfi", help="Compile and run LFI static-PIE guests.")
     parser.add_argument("--static", action="store_true", dest="static_build", help="Pass --static before the source file in lind_compile invocations (static WASM build, no dynamic linking)")
     parser.add_argument("--dir-flags", type=Path, help="Path to JSON file mapping directories to lind/native flags")
     parser.add_argument("--grate", default=None, help="Path (resolved inside lindfs) to a single grate cwasm/wasm to chain before each test, e.g. grates/ipc-grate.cwasm")
@@ -1757,13 +1764,16 @@ def main():
     global TARGET_KIND
     TARGET_KIND = getattr(args, "target", TARGET_KIND)
     LIND_PRE_FLAGS = []
-    if TARGET_KIND == "mpk":
-        LIND_PRE_FLAGS = ["--target", "mpk"]
+    if TARGET_KIND in ("mpk", "lfi"):
+        LIND_PRE_FLAGS = ["--target", TARGET_KIND]
     elif args.static_build:
         LIND_PRE_FLAGS = ["--static"]
     GRATE_PREFIX = args.grate
     GRATE_ARGS = shlex.split(args.grate_args) if args.grate_args else []
     GRATE_CHAIN = shlex.split(args.grate_prefix) if args.grate_prefix else []
+
+    if TARGET_KIND == "lfi" and running_under_grate():
+        raise ValueError("LFI grate invocation is not implemented")
 
     if GRATE_CHAIN and (GRATE_PREFIX or args.grate_args):
         logger.error("--grate-prefix is mutually exclusive with --grate / --grate-args")
@@ -1884,12 +1894,17 @@ def main():
             return
 
         # Pre-compile dylink shared libraries (wasm + native) before any tests run
-        compile_dylink_libraries()
+        if TARGET_KIND == "lfi":
+            logger.warning("LFI does not support shared libraries; dylink tests may fail.")
+        else:
+            compile_dylink_libraries()
 
         # Run all tests
         run_tests(config, artifacts_root, results, timeout_sec)
 
-        if not args.skip_libcpp:
+        if not args.skip_libcpp and TARGET_KIND == "lfi":
+            logger.warning("LFI C++ compilation is not supported; skipping libc++ smoke tests.")
+        elif not args.skip_libcpp:
             libcpptestreport.run_libcpp_integration(
                 results["libcpp"], None, args.libcpp_timeout, logger=logger
             )

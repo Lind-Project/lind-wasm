@@ -33,10 +33,13 @@ usage: $(basename "$0") [OPTIONS] <source> [-- <compiler args>]
   Target selection (defaults to wasm):
     --target wasm       : compile for the WASM runtime (default)
     --target mpk        : compile a native MPK/shared-library target
+    --target lfi        : compile an LFI static-PIE executable
     --wasm              : shorthand for --target wasm
     --mpk               : shorthand for --target mpk
+    --lfi               : shorthand for --target lfi
 
   MPK builds require gsfork-elf on PATH; set GSFORK_ELF_BIN to override its location.
+  LFI builds require x86_64_lfi-linux-musl-clang on PATH; set LFI_CC to override.
 
   Modes (at most one, defaults to full pipeline):
     (no mode flag)      : .c -> .wasm -> (wasm-opt) -> .cwasm
@@ -66,13 +69,15 @@ usage: $(basename "$0") [OPTIONS] <source> [-- <compiler args>]
 
   Additional compiler args:
     Any extra arguments after the source file are passed through to clang for
-    WASM builds and gcc for MPK builds. Use -- to separate lind_compile flags
+    WASM builds, gcc for MPK, and the LFI cross-compiler for LFI builds.
+    Use -- to separate lind_compile flags
     from compiler flags if needed.
 
   Examples:
     $(basename "$0") hello.c                              # dynamic wasm build (default)
     $(basename "$0") --target=wasm hello.c
     $(basename "$0") --target=mpk hello.c                 # native MPK/shared-library target
+    $(basename "$0") --target=lfi hello.c                 # LFI static-PIE target
     $(basename "$0") -s hello.c                           # static build
     $(basename "$0") --compile-library mylib.c            # shared library for dlopen
     $(basename "$0") --compile-only hello.c
@@ -89,7 +94,7 @@ EOF
 }
 
 MODE="full"          # full, compile-only, opt-only, precompile-only
-TARGET_KIND="wasm"   # wasm or mpk
+TARGET_KIND="wasm"   # wasm, mpk, or lfi
 PRINT_CMDS="false"
 SHARED_BUILD="true"
 WITH_FPCAST="false"
@@ -114,7 +119,7 @@ set_mode() {
 set_target() {
   local new_target="$1"
   case "${new_target}" in
-    wasm|mpk)
+    wasm|mpk|lfi)
       ;;
     *)
       echo "error: unknown target kind: ${new_target}" >&2
@@ -164,6 +169,9 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --mpk)
       set_target "mpk"
+      ;;
+    --lfi)
+      set_target "lfi"
       ;;
     -v|--print-cmd|--verbose)
       PRINT_CMDS="true"
@@ -278,6 +286,7 @@ EXT="${SRC##*.}"
 OUT_WASM=""
 OUT_CWASM=""
 OUT_MPK=""
+OUT_LFI=""
 
 case "${TARGET_KIND}" in
   wasm)
@@ -327,6 +336,17 @@ case "${TARGET_KIND}" in
     fi
     OUT_MPK="${SRC%.c}"
     ;;
+  lfi)
+    if [[ "${EXT}" != "c" || ( "${MODE}" != "full" && "${MODE}" != "compile-only" ) ]]; then
+      echo "error: target=lfi expects a .c file and supports only full and compile-only modes" >&2
+      exit 2
+    fi
+    if [[ "${COMPILE_LIBRARY}" == "true" || "${COMPILE_GRATE}" == "true" || "${WITH_FPCAST}" == "true" ]]; then
+      echo "error: target=lfi does not support shared libraries, grates, or fpcast emulation" >&2
+      exit 2
+    fi
+    OUT_LFI="${SRC%.c}.lfi"
+    ;;
   *)
     echo "error: internal: unknown target kind '${TARGET_KIND}'" >&2
     exit 2
@@ -345,7 +365,7 @@ GSFORK_ELF_BIN="${GSFORK_ELF_BIN:-gsfork-elf}"
 if [[ -n "${TARGET_DIR}" ]]; then
   LINDFS_ROOT="${REPO_ROOT}/lindfs/${TARGET_DIR}/"
 fi
-if [[ ! -x "${LINDBOOT_BIN}" ]]; then
+if [[ "${TARGET_KIND}" != "lfi" && ! -x "${LINDBOOT_BIN}" ]]; then
   echo "ERROR: lind-boot missing: ${LINDBOOT_BIN}" >&2
   exit 127 # Note: This is the traditional "command not found" exit code, can be changed as needed
 fi
@@ -374,9 +394,13 @@ if [[ "${TARGET_KIND}" == "mpk" ]]; then
   command -v "${CC:-gcc}" >/dev/null 2>&1 || { echo "error: gcc not found on PATH" >&2; exit 2; }
   command -v "${GSFORK_ELF_BIN}" >/dev/null 2>&1 || { echo "error: gsfork-elf not found (set GSFORK_ELF_BIN to its path)" >&2; exit 2; }
 fi
+if [[ "${TARGET_KIND}" == "lfi" ]]; then
+  LFI_CC="${LFI_CC:-x86_64_lfi-linux-musl-clang}"
+  command -v "${LFI_CC}" >/dev/null 2>&1 || { echo "error: LFI compiler not found: ${LFI_CC}" >&2; exit 2; }
+fi
 
 # --- debug output (post-normalization) ---
-if [[ "${PRINT_ARGS}" == "true" && ( "${MODE}" == "full" || "${MODE}" == "compile-only" ) ]]; then
+if [[ "${TARGET_KIND}" == "wasm" && "${PRINT_ARGS}" == "true" && ( "${MODE}" == "full" || "${MODE}" == "compile-only" ) ]]; then
   debug_mandatory_clang_flags=(
     "--sysroot=${SYSROOT}"
     --target=wasm32-unknown-wasi
@@ -405,7 +429,7 @@ if [[ "${PRINT_ARGS}" == "true" && ( "${MODE}" == "full" || "${MODE}" == "compil
 fi
 
 # --- debug output (post-normalization) ---
-if [[ "${PRINT_ARGS}" == "true" && ( "${MODE}" == "full" || "${MODE}" == "compile-only" ) ]]; then
+if [[ "${TARGET_KIND}" == "wasm" && "${PRINT_ARGS}" == "true" && ( "${MODE}" == "full" || "${MODE}" == "compile-only" ) ]]; then
   debug_mandatory_clang_flags=(
     "--sysroot=${SYSROOT}"
     --target=wasm32-unknown-wasi
@@ -550,6 +574,17 @@ do_compile() {
     do_mpk_compile
     return
   fi
+  if [[ "${TARGET_KIND}" == "lfi" ]]; then
+    local -a lfi_flags=(-static-pie)
+    if [[ "${NO_DEFAULT_CLANG_FLAGS}" != "true" ]]; then
+      lfi_flags+=(-g -O2)
+    fi
+    if [[ "${RDYNAMIC}" == "true" ]]; then
+      lfi_flags+=(-Wl,--export-dynamic)
+    fi
+    run_cmd "${LFI_CC}" "${lfi_flags[@]}" "${SRC}" "${EXTRA_CLANG_ARGS[@]}" -o "${OUT_LFI}"
+    return
+  fi
   if [[ "${COMPILE_LIBRARY}" == "true" ]]; then
     do_library_compile
   else
@@ -619,6 +654,10 @@ do_precompile() {
 
 cp_to_lindfs() {
   mkdir -p "${LINDFS_ROOT}"
+  if [[ "${TARGET_KIND}" == "lfi" ]]; then
+    cp "${OUT_LFI}" "${LINDFS_ROOT}"
+    return
+  fi
   if [[ "${TARGET_KIND}" == "mpk" ]]; then
     cp "${OUT_MPK}" "${LINDFS_ROOT}"
     return
@@ -659,6 +698,9 @@ esac
 
 # --- result summary ---
 case "${TARGET_KIND}" in
+  lfi)
+    echo "OK: ${OUT_LFI}"
+    ;;
   mpk)
     echo "OK: ${OUT_MPK}"
     ;;

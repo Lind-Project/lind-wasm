@@ -104,12 +104,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| format!("Wasm runtime initialization failed: {error:?}"))?;
     MpkRuntime.init_runtime(&runtime_args)
         .map_err(|error| format!("MPK runtime initialization failed: {error:?}"))?;
+    #[cfg(feature = "lfi")]
+    shims::LFI_RUNTIME.init_runtime(&runtime_args)
+        .map_err(|error| format!("LFI runtime initialization failed: {error:?}"))?;
 
     // Register the unified clone/exec/exit shims before creating any cage.
     shims::register_syscall_entries();
 
     // Detect the binary format from the file magic and route to the
     // appropriate runtime backend:
+    //   - .lfi static-PIE      → LFI execution
     //   - ELF  (.so / native)  → MPK-isolated dlmopen execution
     //   - Wasm (.wasm/.cwasm)  → Wasmtime execution
     //
@@ -118,14 +122,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let binary_path = std::path::Path::new(lindboot_cli.wasm_file());
     let file_type = detect_binary_type(binary_path);
 
-    let runtime_type = match file_type {
-        BinaryFileType::ElfSo => threei::threei_const::RUNTIME_TYPE_MPK,
-        BinaryFileType::Wasm | BinaryFileType::CWasm | BinaryFileType::Unknown => {
-            threei::threei_const::RUNTIME_TYPE_WASMTIME
+    let runtime_type = if binary_path.extension().is_some_and(|extension| extension == "lfi") {
+        #[cfg(feature = "lfi")]
+        {
+            threei::threei_const::RUNTIME_TYPE_LFI
         }
-        BinaryFileType::ElfExe => {
-            eprintln!("Error: Executable ELF binaries are not yet supported. Please use a shared object (.so) or Wasm binary (.wasm/.cwasm).");
+        #[cfg(not(feature = "lfi"))]
+        {
+            eprintln!("Error: LFI support is not enabled in this lind-boot build.");
             std::process::exit(sysdefs::constants::EX_SOFTWARE);
+        }
+    } else {
+        match file_type {
+            BinaryFileType::ElfSo => threei::threei_const::RUNTIME_TYPE_MPK,
+            BinaryFileType::Wasm | BinaryFileType::CWasm | BinaryFileType::Unknown => {
+                threei::threei_const::RUNTIME_TYPE_WASMTIME
+            }
+            BinaryFileType::ElfExe => {
+                eprintln!("Error: Executable ELF binaries are not yet supported. Please use a shared object (.so) or Wasm binary (.wasm/.cwasm).");
+                std::process::exit(sysdefs::constants::EX_SOFTWARE);
+            }
         }
     };
     //FIXME: This should be cleaner, probably by using a match statement

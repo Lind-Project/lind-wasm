@@ -70,9 +70,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--target",
-        choices=["wasm", "mpk"],
+        choices=["wasm", "mpk", "lfi"],
         default="wasm",
-        help="Target backend used by the report harnesses. Use mpk for MPK/shared-library builds.",
+        help="Target backend used by the report harnesses.",
     )
     parser.add_argument(
         "--export-report",
@@ -252,6 +252,12 @@ def run_harness(module_name: str, forward_args: list[str]) -> dict[str, Any]:
 
 def report_failure_count(report: dict[str, Any]) -> int:
     """Count failed test cases across all sections of a harness report."""
+    if isinstance(report.get("test_cases"), dict):
+        return sum(
+            1 for case in report["test_cases"].values()
+            if isinstance(case, dict)
+            and str(case.get("status", "")).lower() not in {"", "success", "skipped"}
+        )
     failure_count = 0
 
     for section in report.values():
@@ -488,6 +494,7 @@ def main() -> None:
 
     harness_outputs: list[dict[str, Any]] = []
     failed_category: str | None = None
+    failed_harnesses: list[str] = []
 
     for module_name in harness_modules:
         if module_name == "wasmtestreport":
@@ -530,6 +537,8 @@ def main() -> None:
 
         print(f"Running harness: {module_name}")
         result = run_harness(module_name, list(passthrough_args))
+        if cli_args.target == "lfi" and report_has_failures(result["report"]):
+            failed_harnesses.append(module_name)
 
         output_info = write_outputs(result, reports_dir)
         harness_outputs.append(output_info)
@@ -552,6 +561,8 @@ def main() -> None:
             f"Unit-test category '{failed_category}' failed; "
             "higher-level categories were skipped."
         )
+    if failed_harnesses:
+        raise SystemExit(f"LFI harness failures: {', '.join(failed_harnesses)}")
 
 
 if __name__ == "__main__":
