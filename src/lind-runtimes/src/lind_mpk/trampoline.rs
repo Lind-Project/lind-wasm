@@ -1,7 +1,7 @@
 use crate::lind_mpk::RuntimeInfo::{
-    mpk_runtime_info, MPKSupervisorContext, MPKSupervisorCtxStack, MpkCageThreadInfo,
-    LIND_MPK_MAX_CONTEXTS, CONTEXT_PAGE_SIZE, GUEST_TCB_SIZE,
-    current_ctx_stack, current_context_stack,
+    CONTEXT_PAGE_SIZE, GUEST_TCB_SIZE, LIND_MPK_MAX_CONTEXTS, MPKSupervisorContext,
+    MPKSupervisorCtxStack, MpkCageThreadInfo, current_context_stack, current_ctx_stack,
+    mpk_running_cage,
 };
 use crate::lind_mpk::gs_fork;
 use std::arch::naked_asm;
@@ -13,11 +13,14 @@ use threei::threei_const::{REGISTER_HANDLER_SYSCALL, RUNTIME_TYPE_MPK};
 const GS_CURRENT_CONTEXT_OFFSET: usize = offset_of!(MPKSupervisorCtxStack, current_context);
 pub const GS_OS_TID_OFFSET: usize = offset_of!(MPKSupervisorCtxStack, os_tid);
 const GS_CONTEXT_ARRAY_OFFSET: usize = offset_of!(MPKSupervisorCtxStack, contexts);
-const GS_CONTEXT_FS_OFFSET: usize = GS_CONTEXT_ARRAY_OFFSET + offset_of!(MPKSupervisorContext, fs_base);
-const GS_CONTEXT_PKRU_OFFSET: usize = GS_CONTEXT_ARRAY_OFFSET + offset_of!(MPKSupervisorContext, pkru_guest_fs_slot);
+const GS_CONTEXT_FS_OFFSET: usize =
+    GS_CONTEXT_ARRAY_OFFSET + offset_of!(MPKSupervisorContext, fs_base);
+const GS_CONTEXT_PKRU_OFFSET: usize =
+    GS_CONTEXT_ARRAY_OFFSET + offset_of!(MPKSupervisorContext, pkru_guest_fs_slot);
 const GS_CONTEXT_SIZE: usize = size_of::<MPKSupervisorContext>();
-const GS_CONTEXT_NEXT_SUP_RSP_OFFSET: usize = GS_CONTEXT_ARRAY_OFFSET + 2*GS_CONTEXT_SIZE;
-const GS_CONTEXT_NEXT_SUP_FS_OFFSET: usize = GS_CONTEXT_ARRAY_OFFSET + 2*GS_CONTEXT_SIZE + offset_of!(MPKSupervisorContext, fs_base);
+const GS_CONTEXT_NEXT_SUP_RSP_OFFSET: usize = GS_CONTEXT_ARRAY_OFFSET + 2 * GS_CONTEXT_SIZE;
+const GS_CONTEXT_NEXT_SUP_FS_OFFSET: usize =
+    GS_CONTEXT_ARRAY_OFFSET + 2 * GS_CONTEXT_SIZE + offset_of!(MPKSupervisorContext, fs_base);
 
 fn mpk_debug(message: impl AsRef<str>) {
     if std::env::var_os("LIND_MPK_DEBUG").is_some() {
@@ -26,7 +29,6 @@ fn mpk_debug(message: impl AsRef<str>) {
 }
 
 pub fn register_mpk_handler_for_cage(cageid: u64) -> anyhow::Result<()> {
-    
     let result = threei::register_handler(
         UNUSED_ID,
         THREEI_CAGEID,
@@ -74,17 +76,23 @@ extern "C" fn mpk_register_handler(
         target_cageid, target_call_num, handle_func_cage, runtime_id, handler_ptr
     ));
     let result = (|| -> anyhow::Result<i32> {
-        let cage_mpk_info = mpk_runtime_info(target_cageid)
+        let cage_mpk_info = mpk_running_cage(target_cageid)
             .ok_or_else(|| anyhow::anyhow!("cage {} not found or not using MPK", target_cageid))?;
-        let mut cage_threads = cage_mpk_info.threads.write();
-        
-        let grate_mpk_info = mpk_runtime_info(handle_func_cage)
-            .ok_or_else(|| anyhow::anyhow!("cage {} not found or not using MPK", handle_func_cage))?;
-        let mut grate_threads = grate_mpk_info.threads.write();
+        let (_, cage_thread_map) = cage_mpk_info.running()
+            .ok_or_else(|| anyhow::anyhow!("cage {target_cageid} is not running"))?;
+        let mut cage_threads = cage_thread_map.write();
+
+        let grate_mpk_info = mpk_running_cage(handle_func_cage).ok_or_else(|| {
+            anyhow::anyhow!("cage {} not found or not using MPK", handle_func_cage)
+        })?;
+        let (grate_image, grate_thread_map) = grate_mpk_info.running()
+            .ok_or_else(|| anyhow::anyhow!("grate cage {handle_func_cage} is not running"))?;
+        let mut grate_threads = grate_thread_map.write();
 
         mpk_debug(format!(
             "register_handler: target threads={}, existing grate threads={}",
-            cage_threads.len(), grate_threads.len()
+            cage_threads.len(),
+            grate_threads.len()
         ));
 
         // Give each target-cage OS thread a MpkCageThreadInfo owned by this GRATE
@@ -109,7 +117,7 @@ extern "C" fn mpk_register_handler(
                 dtv_size: 0,
             };
             new_thread.allocate_grate_stack()?;
-            new_thread.initialize_grate_tls(&grate_mpk_info)?;
+            new_thread.initialize_grate_tls(&grate_image)?;
             new_thread.thread_info.register_cage(handle_func_cage);
             grate_threads.insert(*tid, new_thread);
             added += 1;
@@ -179,56 +187,69 @@ pub extern "C" fn grate_callback_trampoline(
     let switch_to_context_index = current_context_index + 1;
     let os_tid = unsafe { (*gs_data).os_tid as libc::pid_t };
     let (grate_stack, grate_fs_base, thread_gs_data, grate_pkru) = {
-        let mpk_info = mpk_runtime_info(cageid)
+        let mpk_info = mpk_running_cage(cageid)
             .expect("inner_grate_callback_trampoline: cage not found or not using MPK");
-        let threads = mpk_info.threads.read();
+        let (image, thread_map) = mpk_info.running()
+            .expect("inner_grate_callback_trampoline: cage is not running");
+        let threads = thread_map.read();
         let cage_thread = threads
             .get(&os_tid)
             .expect("inner_grate_callback_trampoline: thread is not registered in cage");
         (
-            cage_thread.stack_addr.load(std::sync::atomic::Ordering::Relaxed),
+            cage_thread
+                .stack_addr
+                .load(std::sync::atomic::Ordering::Relaxed),
             cage_thread.fs_base,
             cage_thread.thread_info.gs_data,
-            mpk_info.pkru.load(std::sync::atomic::Ordering::Relaxed),
+            image.pkru,
         )
     };
-    assert!(!thread_gs_data.is_null(), "inner_grate_callback_trampoline: null GS context");
+    assert!(
+        !thread_gs_data.is_null(),
+        "inner_grate_callback_trampoline: null GS context"
+    );
     assert_eq!(
-        thread_gs_data,
-        gs_data,
+        thread_gs_data, gs_data,
         "inner_grate_callback_trampoline: thread context does not match current_ctx_stack"
     );
     current_ctx_stack.set(thread_gs_data);
 
-    //determine next stack. 
+    //determine next stack.
     //TODO: in case of reentry, a new frame on the grate stack needs to be used.
     let next_stack = grate_stack;
-    assert!(next_stack != 0, "inner_grate_callback_trampoline: grate stack is not initialized");
+    assert!(
+        next_stack != 0,
+        "inner_grate_callback_trampoline: grate stack is not initialized"
+    );
     unsafe {
         (*gs_data).contexts[switch_to_context_index].rsp = (next_stack & !0xf) as u64;
         (*gs_data).contexts[switch_to_context_index].cage_id = cageid;
         (*gs_data).contexts[switch_to_context_index].fs_base = grate_fs_base;
-        (*gs_data).contexts[switch_to_context_index].pkru_guest_fs_slot.pkru = grate_pkru as u64;
+        (*gs_data).contexts[switch_to_context_index]
+            .pkru_guest_fs_slot
+            .pkru = grate_pkru as u64;
     }
 
-    let return_value = gs_fork::call_with_cage_gs(cageid, || unsafe { inner_grate_callback_trampoline_asm(
-        cageid,
-        arg1,
-        arg1cageid,
-        arg2,
-        arg2cageid,
-        arg3,
-        arg3cageid,
-        arg4,
-        arg4cageid,
-        arg5,
-        arg5cageid,
-        arg6,
-        arg6cageid,
-        in_grate_fn_ptr_u64,
-        thread_gs_data,
-    ) });
-    
+    let return_value = gs_fork::call_with_cage_gs(cageid, || unsafe {
+        inner_grate_callback_trampoline_asm(
+            cageid,
+            arg1,
+            arg1cageid,
+            arg2,
+            arg2cageid,
+            arg3,
+            arg3cageid,
+            arg4,
+            arg4cageid,
+            arg5,
+            arg5cageid,
+            arg6,
+            arg6cageid,
+            in_grate_fn_ptr_u64,
+            thread_gs_data,
+        )
+    });
+
     return_value
 }
 
@@ -362,17 +383,17 @@ unsafe extern "sysv64" fn inner_grate_callback_trampoline_asm(
         context_page_size = const CONTEXT_PAGE_SIZE,
         options(att_syntax));
     }
-    
+
     //End ASM
 }
 
 #[unsafe(naked)]
 pub(super) unsafe extern "sysv64" fn _call_into_cage_asm(
-    arg1: u64, //rdi
-    arg2: u64, //rsi
-    arg3: u64, //rdx
-    arg4: u64, //rcx
-    arg5: u64, //r8
+    arg1: u64,                //rdi
+    arg2: u64,                //rsi
+    arg3: u64,                //rdx
+    arg4: u64,                //rcx
+    arg5: u64,                //r8
     in_grate_fn_ptr_u64: u64, //r9
     ctx_stack: *mut MPKSupervisorCtxStack,
 ) {
@@ -468,15 +489,12 @@ pub(super) unsafe extern "sysv64" fn _call_into_cage_asm(
         context_page_size = const CONTEXT_PAGE_SIZE,
         options(att_syntax));
     }
-    
+
     //End ASM
 }
 
-
 /// Enters contexts[0] from host TLS; contexts[1] must already contain the supervisor context.
-pub extern "sysv64" fn jmp_into_cage_prepared_gs_naked(
-    entry_point: u64,
-) -> ! {
+pub extern "sysv64" fn jmp_into_cage_prepared_gs_naked(entry_point: u64) -> ! {
     let context_stack = current_context_stack();
     unsafe { jmp_into_cage_asm(entry_point, context_stack) }
 }
@@ -501,7 +519,6 @@ unsafe extern "sysv64" fn jmp_into_cage_asm(
         gs_context_fs_offset = const GS_CONTEXT_FS_OFFSET,
         gs_context_pkru_offset = const GS_CONTEXT_PKRU_OFFSET,
         options(att_syntax));
-
     }
 }
 
@@ -535,21 +552,23 @@ mod context_stack_tests {
                 asm!("rdgsbase {}", out(reg) previous_gs, options(nostack, preserves_flags));
             }
             let previous_stack = current_ctx_stack.get();
-            let (pointer, mapping, mapping_size) =
-                crate::lind_mpk::execute::setup_gs_context(
-                    1,
-                    crate::lind_mpk::execute::current_tid(),
-                )
-                .unwrap();
+            let (pointer, mapping, mapping_size) = crate::lind_mpk::execute::setup_gs_context(
+                1,
+                crate::lind_mpk::execute::current_tid(),
+            )
+            .unwrap();
             let mut guest_stack = vec![0u128; 4096];
             unsafe {
                 (*pointer).current_context = 1;
-                (*pointer).contexts[2].rsp =
-                    guest_stack.as_mut_ptr().add(guest_stack.len()) as u64;
+                (*pointer).contexts[2].rsp = guest_stack.as_mut_ptr().add(guest_stack.len()) as u64;
                 (*pointer).contexts[2].fs_base = (*pointer).contexts[1].fs_base;
             }
             Self {
-                pointer, mapping, mapping_size, previous_gs, previous_stack,
+                pointer,
+                mapping,
+                mapping_size,
+                previous_gs,
+                previous_stack,
                 _guest_stack: guest_stack,
             }
         }
@@ -648,14 +667,17 @@ mod context_stack_tests {
         arg6cageid: u64,
     ) -> i64 {
         let args = [
-            cageid, arg1, arg1cageid, arg2, arg2cageid, arg3, arg3cageid,
-            arg4, arg4cageid, arg5, arg5cageid, arg6, arg6cageid,
+            cageid, arg1, arg1cageid, arg2, arg2cageid, arg3, arg3cageid, arg4, arg4cageid, arg5,
+            arg5cageid, arg6, arg6cageid,
         ];
         let depth = unsafe { (*current_context_stack()).current_context };
         if depth != 2 {
             return -1;
         }
-        args.iter().enumerate().map(|(i, arg)| (i as u64 + 1) * arg).sum::<u64>() as i64
+        args.iter()
+            .enumerate()
+            .map(|(i, arg)| (i as u64 + 1) * arg)
+            .sum::<u64>() as i64
     }
 
     thread_local! {
@@ -712,7 +734,19 @@ mod context_stack_tests {
         assert_eq!(current_context_stack(), stack.pointer);
         let result = unsafe {
             inner_grate_callback_trampoline_asm(
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
                 grate_stub as *const () as u64,
                 stack.pointer,
             )
@@ -727,7 +761,14 @@ mod context_stack_tests {
         static SIGNAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    extern "sysv64" fn signal_handler(arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64, arg6: u64) {
+    extern "sysv64" fn signal_handler(
+        arg1: u64,
+        arg2: u64,
+        arg3: u64,
+        arg4: u64,
+        arg5: u64,
+        arg6: u64,
+    ) {
         SIGNAL_ARGS.set([arg1, arg2, arg3, arg4, arg5, arg6]);
         SIGNAL_DEPTH.set(unsafe { (*current_context_stack()).current_context });
     }
@@ -754,9 +795,20 @@ mod context_stack_tests {
         }
         let stack = ContextStack::new();
         unsafe {
-            _call_into_cage_asm(1, 2, 3, 4, 5, signal_stub as *const () as u64, stack.pointer);
+            _call_into_cage_asm(
+                1,
+                2,
+                3,
+                4,
+                5,
+                signal_stub as *const () as u64,
+                stack.pointer,
+            );
         }
-        assert_eq!(SIGNAL_ARGS.get(), [1, 2, 3, 4, 5, signal_stub as *const () as u64]);
+        assert_eq!(
+            SIGNAL_ARGS.get(),
+            [1, 2, 3, 4, 5, signal_stub as *const () as u64]
+        );
         assert_eq!(SIGNAL_DEPTH.get(), 2);
         assert_eq!(unsafe { (*stack.pointer).current_context }, 1);
         assert_eq!(current_context_stack(), stack.pointer);
@@ -773,7 +825,19 @@ mod context_stack_tests {
         CHILD_STACK.set(child.pointer);
         let result = unsafe {
             inner_grate_callback_trampoline_asm(
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
                 grate_stub as *const () as u64,
                 parent.pointer,
             )
@@ -785,7 +849,6 @@ mod context_stack_tests {
         assert_eq!(unsafe { (*parent.pointer).current_context }, 2);
     }
 }
-
 
 // #[unsafe(naked)]
 // pub extern "sysv64" fn call_into_cage_prepared_gs_naked(
@@ -800,7 +863,6 @@ mod context_stack_tests {
 //         naked_asm!(
 //             //at this point, we assume that contexts[0] is the user context to switch to and that contexts[1] is an already prepared supervisor context
 //             ""
-
 
 //             ,
 //         gs_current_context_offset = const GS_CURRENT_CONTEXT_OFFSET,

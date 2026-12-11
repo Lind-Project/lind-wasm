@@ -34,7 +34,9 @@ pub const GRATE_ERR: i64 = -0x1FFF_0003;
 ///
 /// Defined in `sysdefs` so that `cage` can also reference these runtime IDs
 /// without depending on `threei` (which depends on `cage`).
-pub use sysdefs::constants::lind_platform_const::{RUNTIME_TYPE_MPK, RUNTIME_TYPE_WASMTIME};
+pub use sysdefs::constants::lind_platform_const::{
+    RUNTIME_TYPE_LFI, RUNTIME_TYPE_MPK, RUNTIME_TYPE_WASMTIME,
+};
 /// 3i-specific syscall number for `register_handler`.
 ///
 /// Match the definition in `glibc/lind_syscall_num.h`.

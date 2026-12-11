@@ -3,10 +3,14 @@
 //! Core drives clone (`duplicate_cage`/`duplicate_thread`), exec
 //! (`init_cage`, `create_thread`, `apply_staging_cage`) and exit
 //! (`terminate_thread`, `terminate_cage`) through this interface. The initial
-//! cage is still booted by lind-boot (`execute_mpk`).
+//! cage is prepared and started through the same Lind-IF operations.
 
-use super::execute::{exec_mpk_internal, prepare_mpk_exec, GuestPtrArray, PreparedMpkExec};
+use super::execute::{
+    GuestPtrArray, InitialMpkReservation, MpkLaunch, PreparedMpkExec, enter_initial_mpk,
+    exec_mpk_internal, prepare_initial_mpk, prepare_mpk_exec,
+};
 use super::pkeys;
+use super::RuntimeInfo::{InitialMpkState, MpkCage, insert_mpk_cage, mpk_cage, remove_mpk_cage};
 use super::syscalls::{defer_thread_exit, mpk_clone, release_cage_runtime};
 use crate::staging::StagingTable;
 use crate::{memory, signal, unsupported};
@@ -16,12 +20,60 @@ use lind_if::{
     LindIovecAccess, LindMmapArgs, LindMprotectArgs, LindMunmapArgs, LindResult, LindRuntime,
     LindThreadDuplicateArgs, LocalBuffer, ThreadDuplicateMode, ThreadId, UserPtr,
 };
+use std::sync::{Arc, mpsc};
+use sysdefs::constants::fs_const::MAP_RUNTIME;
+use sysdefs::constants::lind_platform_const::MAX_CAGEID;
 use typemap::datatype_conversion::sc_convert_ptr_to_host;
 use wasmtime_lind_multi_process::THREAD_START_ID;
 
 /// Exec images prepared by `init_cage` until `apply_staging_cage` replaces the
 /// target's image with them.
 static STAGED_EXECS: StagingTable<PreparedMpkExec> = StagingTable::new();
+fn remove_cage(cage_id: CageId, entry: &Arc<MpkCage>) -> LindResult<()> {
+    if remove_mpk_cage(cage_id, entry) {
+        Ok(())
+    } else {
+        eprintln!("[lind-mpk] cage {cage_id} changed during cleanup");
+        Err(LindError::Other(Errno::EIO))
+    }
+}
+
+fn wait_for_termination(entry: &MpkCage) {
+    let mut wait = entry.lifecycle_wait.lock().unwrap();
+    while matches!(
+        *entry.lifecycle.read().unwrap_or_else(|error| error.into_inner()),
+        InitialMpkState::Terminating
+    ) {
+        wait = entry.lifecycle_changed.wait(wait).unwrap();
+    }
+}
+
+fn terminate_entry(cage_id: CageId, entry: &Arc<MpkCage>) -> LindResult<()> {
+    let previous = {
+        let mut state = entry.lifecycle.write().unwrap_or_else(|error| {
+            eprintln!("[lind-mpk] cage {cage_id} lifecycle lock poisoned during teardown");
+            error.into_inner()
+        });
+        if matches!(*state, InitialMpkState::Terminating) {
+            drop(state);
+            wait_for_termination(entry);
+            return Ok(());
+        }
+        if matches!(*state, InitialMpkState::Terminated { .. }) {
+            return Ok(());
+        }
+        std::mem::replace(&mut *state, InitialMpkState::Terminating)
+    };
+    // A thread holding the thread-map lock can itself look up a cage.
+    let (terminated, image) = previous.into_terminated();
+    release_cage_runtime(cage_id, image);
+    let _wait = entry.lifecycle_wait.lock().unwrap();
+    let mut state = entry.lifecycle.write().unwrap_or_else(|error| error.into_inner());
+    *state = terminated;
+    let result = remove_cage(cage_id, entry);
+    entry.lifecycle_changed.notify_all();
+    result
+}
 
 /// A guest argv/envp array. The array and its strings are guest addresses of
 /// the owning cage; in a gs-forked cage they are shifted by its logical
@@ -45,7 +97,28 @@ fn exec_error(error: &anyhow::Error, default: Errno) -> LindError {
 #[derive(Debug, Default)]
 pub struct MpkRuntime;
 
+fn initial_strings(vector: &LindArgVec) -> LindResult<Vec<String>> {
+    let LindArgVec::Host(values) = vector else {
+        return Err(LindError::Other(Errno::EINVAL));
+    };
+    values
+        .iter()
+        .map(|value| {
+            if value.contains(&0) {
+                return Err(LindError::Other(Errno::EINVAL));
+            }
+            String::from_utf8(value.clone()).map_err(|_| LindError::Other(Errno::EINVAL))
+        })
+        .collect()
+}
+
 impl LindRuntime for MpkRuntime {
+    fn init_runtime(&self, args: &lind_if::LindInitRuntimeArgs) -> LindResult<()> {
+        super::execute::init_mpk(args.cage_manager.clone())?;
+        super::execute::configure_initial_mpk(args.no_interpose);
+        Ok(())
+    }
+
     fn belongs_to_runtime(&self, _exe_path: &str) -> LindResult<bool> {
         unsupported()
     }
@@ -70,6 +143,14 @@ impl LindRuntime for MpkRuntime {
         unsupported()
     }
 
+    fn reservation_size(&self) -> LindResult<u64> {
+        Ok(super::MPK_MEMORY_SIZE as u64)
+    }
+
+    fn guest_address_bits(&self) -> LindResult<u8> {
+        Ok(64)
+    }
+
     fn init_cage(
         &self,
         cage_id: CageId,
@@ -78,14 +159,40 @@ impl LindRuntime for MpkRuntime {
         is_staging: bool,
     ) -> LindResult<()> {
         if !is_staging {
-            // The initial cage is booted by lind-boot (`execute_mpk`), which
-            // loads the program and jumps into it on the calling thread.
-            // Implementation steps:
-            // 1. Reserve the cage memory through 3i and load ld.so and the
-            //    program into the cage vmmap (execute_mpk steps 2-3).
-            // 2. Keep the loaded image pending for `create_thread`, which sets
-            //    up a supervisor stack on a new OS thread and jumps into ld.so.
-            return unsupported();
+            let args = initial_strings(&init_args.argv)?;
+            if args.is_empty() {
+                return Err(LindError::Other(Errno::EINVAL));
+            }
+            let vars = initial_strings(&init_args.envp)?
+                .into_iter()
+                .map(|value| {
+                    let (key, value) = value
+                        .split_once('=')
+                        .ok_or(LindError::Other(Errno::EINVAL))?;
+                    Ok((key.to_owned(), Some(value.to_owned())))
+                })
+                .collect::<LindResult<Vec<_>>>()?;
+            let entry = mpk_cage(cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+            let mut initial = entry.lifecycle.write().unwrap();
+            let reservation = match &*initial {
+                InitialMpkState::Reserved(reservation) => reservation.clone(),
+                InitialMpkState::Terminated { .. } => return Err(LindError::Other(Errno::ENOENT)),
+                _ => return Err(LindError::Other(Errno::EBUSY)),
+            };
+            let mut launch = MpkLaunch {
+                args,
+                vars,
+                no_interpose: false,
+            };
+            // `exe_path` selects the image; argv[0] remains guest-controlled.
+            let argv0 = std::mem::replace(&mut launch.args[0], exe_path.to_owned());
+            let mut image = prepare_initial_mpk(launch, cage_id, reservation).map_err(|error| {
+                eprintln!("[lind-mpk] failed to prepare initial image: {error:#}");
+                exec_error(&error, Errno::ENOEXEC)
+            })?;
+            image.set_argv0(argv0);
+            *initial = InitialMpkState::Prepared(image);
+            return Ok(());
         }
         let (LindArgVec::Guest(argv), LindArgVec::Guest(envp)) = (&init_args.argv, &init_args.envp)
         else {
@@ -133,10 +240,10 @@ impl LindRuntime for MpkRuntime {
             return Err(LindError::Other(Errno::EINVAL));
         }
         // `gs_fork` still duplicates the cage-level state (address-space
-        // copy, child MPKRuntimeInfo, context stack) together with the thread
+        // copy, child MPK cage state, context stack) together with the thread
         // in `duplicate_thread`, because it copies memory at the selected
         // thread's capture point.
-        // TODO: split `gs_fork` so the reservation, MPKRuntimeInfo, and
+        // TODO: split `gs_fork` so the reservation, MPK cage state, and
         // registry entry for `new_cage_id` are created here and only the
         // capture and memory snapshot remain in `duplicate_thread`.
         Ok(())
@@ -147,19 +254,21 @@ impl LindRuntime for MpkRuntime {
         if STAGED_EXECS.take(cage_id).is_some() {
             return Ok(());
         }
+        let Some(entry) = mpk_cage(cage_id) else {
+            return Ok(());
+        };
         // Core calls this for the cage's last thread once it exited
         // (`LindCore::thread_exited`), so only the cage-level state
         // remains. Stopping threads that still run (exit_group's
         // epoch_kill_all) is done by RawPOSIX before they exit.
-        release_cage_runtime(cage_id);
-        Ok(())
+        terminate_entry(cage_id, &entry)
     }
 
     fn create_thread(
         &self,
         cage_id: CageId,
         thread_id: ThreadId,
-        _args: &LindCloneArgs,
+        args: &LindCloneArgs,
     ) -> LindResult<()> {
         // Only the initial thread of a staged exec image. It runs as
         // THREAD_START_ID on the execing OS thread, which jumps into ld.so in
@@ -170,12 +279,53 @@ impl LindRuntime for MpkRuntime {
         if STAGED_EXECS.set_main_thread(cage_id, thread_id)? {
             return Ok(());
         }
-        // Threads of running cages are created by `duplicate_thread`.
-        // Implementation steps for initial threads outside exec:
-        // 1. Take the image prepared by a non-staging `init_cage`.
-        // 2. Spawn an OS thread with a supervisor stack that registers the
-        //    thread with Core (`lind_signal_init`) and jumps into ld.so.
-        unsupported()
+        if args.flags != 0 || args.stack.is_some() || args.tls.is_some() {
+            return Err(LindError::Other(Errno::EINVAL));
+        }
+        let Some(entry) = mpk_cage(cage_id) else {
+            return unsupported();
+        };
+        let mut state = entry.lifecycle.write().unwrap();
+        match &*state {
+            InitialMpkState::Prepared(_) => {}
+            InitialMpkState::Reserved(_) => return Err(LindError::Other(Errno::EINVAL)),
+            InitialMpkState::Terminated { .. } => return Err(LindError::Other(Errno::ENOENT)),
+            _ => return Err(LindError::Other(Errno::EBUSY)),
+        }
+        let InitialMpkState::Prepared(image) =
+            std::mem::replace(&mut *state, InitialMpkState::Starting)
+        else {
+            unreachable!()
+        };
+        let (ready_sender, ready_receiver) = mpsc::channel();
+        let worker_entry = Arc::clone(&entry);
+        if let Err(error) = std::thread::Builder::new()
+            .name(format!("mpk-{cage_id}-{thread_id}"))
+            .spawn(move || {
+                let result = enter_initial_mpk(image, cage_id, worker_entry, &ready_sender);
+                if let Err(error) = &result {
+                    eprintln!("[lind-mpk] failed to enter initial image: {error:#}");
+                    if ready_sender.send(Err(exec_error(error, Errno::EIO))).is_err() {
+                        eprintln!("[lind-mpk] initial startup receiver disappeared");
+                    }
+                }
+            })
+        {
+            state.terminate();
+            remove_cage(cage_id, &entry)?;
+            eprintln!("[lind-mpk] cannot spawn initial thread: {error}");
+            return Err(LindError::Other(Errno::EAGAIN));
+        }
+        drop(state);
+        match ready_receiver.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(error) => {
+                eprintln!("[lind-mpk] initial thread disappeared during startup: {error}");
+                terminate_entry(cage_id, &entry)?;
+                Err(LindError::Other(Errno::EIO))
+            }
+        }
     }
 
     fn duplicate_thread(
@@ -239,7 +389,12 @@ impl LindRuntime for MpkRuntime {
         Ok(())
     }
 
-    fn terminate_thread(&self, cage_id: CageId, _thread_id: ThreadId, status: i32) -> LindResult<()> {
+    fn terminate_thread(
+        &self,
+        cage_id: CageId,
+        _thread_id: ThreadId,
+        status: i32,
+    ) -> LindResult<()> {
         // `thread_id` must be the calling thread, which is identified by its
         // OS thread instead. This only commits the thread to exit; it is
         // retired at its next scheduling point, once the syscall handler
@@ -269,7 +424,39 @@ impl LindRuntime for MpkRuntime {
         is_reservation: bool,
     ) -> LindResult<HostAddress> {
         if is_reservation {
-            return unsupported();
+            memory::validate_reservation(args, self.reservation_size()?)?;
+            if cage_id >= MAX_CAGEID as u64 {
+                return Err(LindError::Other(Errno::EINVAL));
+            }
+            loop {
+                let entry = Arc::new(MpkCage::new(InitialMpkState::Reserving));
+                let mut state = entry.lifecycle.write().unwrap();
+                if let Err(current) = insert_mpk_cage(cage_id, Arc::clone(&entry)) {
+                    drop(state);
+                    let current_state = current.lifecycle.read().unwrap();
+                    if matches!(*current_state, InitialMpkState::Terminating) {
+                        drop(current_state);
+                        wait_for_termination(&current);
+                        continue;
+                    }
+                    if matches!(*current_state, InitialMpkState::Terminated { .. }) {
+                        continue;
+                    }
+                    return Err(LindError::Other(Errno::EBUSY));
+                }
+                let reservation = match InitialMpkReservation::new() {
+                    Ok(reservation) => Arc::new(reservation),
+                    Err(error) => {
+                        eprintln!("[lind-mpk] failed to reserve initial memory: {error:#}");
+                        state.terminate();
+                        remove_cage(cage_id, &entry)?;
+                        return Err(exec_error(&error, Errno::ENOMEM));
+                    }
+                };
+                let base = reservation.base() as u64;
+                *state = InitialMpkState::Reserved(reservation);
+                return Ok(base);
+            }
         }
         memory::mmap_result(unsafe {
             pkeys::cage_mmap_hook(
@@ -277,7 +464,7 @@ impl LindRuntime for MpkRuntime {
                 args.address as usize,
                 args.length as usize,
                 args.prot,
-                args.flags,
+                args.flags & !(MAP_RUNTIME as i32),
                 args.fd,
                 args.offset,
             )
@@ -286,7 +473,7 @@ impl LindRuntime for MpkRuntime {
                     args.address as *mut libc::c_void,
                     args.length as usize,
                     args.prot,
-                    args.flags,
+                    args.flags & !(MAP_RUNTIME as i32),
                     args.fd,
                     args.offset,
                 ) as usize
@@ -343,5 +530,142 @@ impl LindIovecAccess for MpkRuntime {
         _new_guest_address: GuestAddress,
     ) -> LindResult<()> {
         unsupported()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::RuntimeInfo::{LindAllocateTlsResult, MpkImage, mpk_running_cage};
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" fn unused_allocate_tls(_: *mut LindAllocateTlsResult) -> libc::c_int {
+        0
+    }
+
+    #[test]
+    fn cage_lifecycle_is_independent_and_stale_handles_cannot_remove_replacements() {
+        let id = (MAX_CAGEID - 9) as CageId;
+        let other_id = (MAX_CAGEID - 10) as CageId;
+        let entry = Arc::new(MpkCage::new(InitialMpkState::Reserving));
+        let mut state = entry.lifecycle.write().unwrap();
+        assert!(insert_mpk_cage(id, Arc::clone(&entry)).is_ok());
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let args = LindInitArgs {
+                argv: LindArgVec::Host(vec![b"unused".to_vec()]),
+                envp: LindArgVec::Host(vec![]),
+                options: None,
+            };
+            ready_tx.send(()).unwrap();
+            done_tx
+                .send(MpkRuntime.init_cage(id, "unused", &args, false))
+                .unwrap();
+        });
+        ready_rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&entry) < 3 {
+            assert!(Instant::now() < deadline, "worker did not look up the cage");
+            std::thread::yield_now();
+        }
+        let args = LindInitArgs {
+            argv: LindArgVec::Host(vec![b"unused".to_vec()]),
+            envp: LindArgVec::Host(vec![]),
+            options: None,
+        };
+        assert_eq!(
+            MpkRuntime.init_cage(other_id, "unused", &args, false),
+            Err(LindError::Other(Errno::ENOENT))
+        );
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        state.terminate();
+        assert!(remove_mpk_cage(id, &entry));
+        let replacement = Arc::new(MpkCage::new(InitialMpkState::Reserving));
+        assert!(insert_mpk_cage(id, Arc::clone(&replacement)).is_ok());
+        assert!(!remove_mpk_cage(id, &entry));
+        drop(state);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(LindError::Other(Errno::ENOENT))
+        );
+        assert!(Arc::ptr_eq(&mpk_cage(id).unwrap(), &replacement));
+        assert!(remove_mpk_cage(id, &replacement));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn teardown_removes_cage_after_startup_worker_panics() {
+        let id = (MAX_CAGEID - 11) as CageId;
+        let entry = Arc::new(MpkCage::new(InitialMpkState::Starting));
+        assert!(insert_mpk_cage(id, Arc::clone(&entry)).is_ok());
+        let worker_entry = Arc::clone(&entry);
+        assert!(
+            std::thread::spawn(move || {
+                let _state = worker_entry.lifecycle.write().unwrap();
+                panic!("simulated startup panic");
+            })
+            .join()
+            .is_err()
+        );
+        MpkRuntime.terminate_cage(id).unwrap();
+        assert!(matches!(
+            *entry
+                .lifecycle
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+            InitialMpkState::Terminated { .. }
+        ));
+        let replacement = Arc::new(MpkCage::new(InitialMpkState::Reserving));
+        assert!(insert_mpk_cage(id, Arc::clone(&replacement)).is_ok());
+        assert!(!remove_mpk_cage(id, &entry));
+        assert!(remove_mpk_cage(id, &replacement));
+    }
+
+    #[test]
+    fn teardown_waits_for_threads_without_blocking_cage_lookups() {
+        let id = (MAX_CAGEID - 13) as CageId;
+        let threads = Arc::new(cage::RwLock::new(std::collections::HashMap::new()));
+        let entry = Arc::new(MpkCage::new(InitialMpkState::Running {
+            image: MpkImage {
+                loader_cage_handle: std::ptr::null_mut(),
+                loader_libc_handle: std::ptr::null_mut(),
+                dl_allocate_tls: unused_allocate_tls,
+                pid: 0,
+                memory_base: std::ptr::null_mut(),
+                memory_size: 0,
+                pkru: 0,
+            },
+            threads: Arc::clone(&threads),
+        }));
+        assert!(insert_mpk_cage(id, Arc::clone(&entry)).is_ok());
+        let thread_guard = threads.write();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done_tx.send(MpkRuntime.terminate_cage(id)).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(*entry.lifecycle.read().unwrap(), InitialMpkState::Terminating) {
+            assert!(Instant::now() < deadline, "teardown did not begin");
+            std::thread::yield_now();
+        }
+        assert!(mpk_running_cage(id).is_none());
+        let (other_tx, other_rx) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            other_tx.send(MpkRuntime.terminate_cage(id)).unwrap();
+        });
+        assert!(matches!(
+            other_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(thread_guard);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        assert_eq!(other_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        assert!(mpk_cage(id).is_none());
+        worker.join().unwrap();
+        other.join().unwrap();
     }
 }

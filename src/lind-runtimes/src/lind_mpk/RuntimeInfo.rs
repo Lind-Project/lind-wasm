@@ -1,11 +1,12 @@
+use crate::cage_table::CageTable;
+use crate::lind_mpk::execute::{InitialMpkReservation, PreparedMpkInitial};
+use crate::lind_mpk::gs_fork::{cage_gs_offset, with_gs_base};
+use cage::{MemoryBackingType, RwLock, VmmapOps, get_cage};
 use libc::{c_void, pid_t};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, AtomicU32};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use cage::{get_cage, MemoryBackingType, RwLock, VmmapOps};
-use crate::cage_table::CageTable;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock as LifecycleLock};
 use sysdefs::constants::fs_const::{PAGESHIFT, PROT_NONE, PROT_READ, PROT_WRITE};
-use crate::lind_mpk::gs_fork::{cage_gs_offset, with_gs_base};
 
 const MPK_GRATE_STACK_SIZE: usize = 8 * 1024 * 1024;
 const MPK_GRATE_STACK_GUARD: usize = 4096;
@@ -35,12 +36,15 @@ fn map_stack_in_vmmap(
     usable_size: usize,
 ) -> anyhow::Result<(usize, usize)> {
     let page_size = 1usize << PAGESHIFT;
-    if guard_size == 0 || usable_size == 0
-        || guard_size % page_size != 0 || usable_size % page_size != 0
+    if guard_size == 0
+        || usable_size == 0
+        || guard_size % page_size != 0
+        || usable_size % page_size != 0
     {
         anyhow::bail!("vmmap stack guard and usable sizes must be nonzero and page-aligned");
     }
-    let allocation_size = guard_size.checked_add(usable_size)
+    let allocation_size = guard_size
+        .checked_add(usable_size)
         .ok_or_else(|| anyhow::anyhow!("vmmap stack size overflow"))?;
     let (guard_start_sys, _) = map_region_in_vmmap(vmmap, cage_id, allocation_size)?;
     let guard_start = vmmap.sys_to_page_num(guard_start_sys);
@@ -56,7 +60,9 @@ fn map_stack_in_vmmap(
             0,
             cage_id,
         )?;
-        if unsafe { libc::mprotect(guard_start_sys as *mut c_void, guard_size, libc::PROT_NONE) } != 0 {
+        if unsafe { libc::mprotect(guard_start_sys as *mut c_void, guard_size, libc::PROT_NONE) }
+            != 0
+        {
             anyhow::bail!(
                 "mprotect for stack guard failed: {}",
                 std::io::Error::last_os_error()
@@ -65,11 +71,15 @@ fn map_stack_in_vmmap(
         Ok(())
     })();
     if let Err(error) = result {
-        vmmap.remove_entry(guard_start, allocation_size >> PAGESHIFT)
-            .map_err(|cleanup_error| anyhow::anyhow!(
-                "stack allocation failed: {}; vmmap rollback failed: {}",
-                error, cleanup_error
-            ))?;
+        vmmap
+            .remove_entry(guard_start, allocation_size >> PAGESHIFT)
+            .map_err(|cleanup_error| {
+                anyhow::anyhow!(
+                    "stack allocation failed: {}; vmmap rollback failed: {}",
+                    error,
+                    cleanup_error
+                )
+            })?;
         return Err(error);
     }
 
@@ -78,7 +88,12 @@ fn map_stack_in_vmmap(
 
 /// Releases a stack region previously allocated by `allocate_stack_in_vmmap`,
 /// removing its vmmap bookkeeping and restoring the guard page to read/write.
-pub fn free_stack_in_vmmap(cage_id: u64, guard_start_sys: usize, allocation_size: usize, guard_size: usize) {
+pub fn free_stack_in_vmmap(
+    cage_id: u64,
+    guard_start_sys: usize,
+    allocation_size: usize,
+    guard_size: usize,
+) {
     if let Some(cage) = get_cage(cage_id) {
         let mut vmmap = cage.vmmap.write();
         let start_page = vmmap.sys_to_page_num(guard_start_sys);
@@ -97,7 +112,10 @@ pub fn free_stack_in_vmmap(cage_id: u64, guard_start_sys: usize, allocation_size
 /// Allocates a writable region out of `cage_id`'s vmmap and returns
 /// `(region_base_sys_addr, region_size)`. Free vmmap ranges may have been
 /// unmapped or protected by guest syscalls, so replace their host backing.
-pub(super) fn allocate_region_in_vmmap(cage_id: u64, size: usize) -> anyhow::Result<(usize, usize)> {
+pub(super) fn allocate_region_in_vmmap(
+    cage_id: u64,
+    size: usize,
+) -> anyhow::Result<(usize, usize)> {
     if size == 0 {
         anyhow::bail!("cannot allocate zero-sized vmmap region");
     }
@@ -146,12 +164,16 @@ fn map_region_in_vmmap(
     };
     if mapping == libc::MAP_FAILED as usize {
         let error = std::io::Error::last_os_error();
-        vmmap.remove_entry(start_page, npages).map_err(|cleanup_error| {
-            anyhow::anyhow!(
-                "mmap for cage {} region failed: {}; vmmap rollback failed: {}",
-                cage_id, error, cleanup_error
-            )
-        })?;
+        vmmap
+            .remove_entry(start_page, npages)
+            .map_err(|cleanup_error| {
+                anyhow::anyhow!(
+                    "mmap for cage {} region failed: {}; vmmap rollback failed: {}",
+                    cage_id,
+                    error,
+                    cleanup_error
+                )
+            })?;
         anyhow::bail!("mmap for cage {} region failed: {}", cage_id, error);
     }
     Ok((region_base, allocation_size))
@@ -173,15 +195,26 @@ fn free_region_in_vmmap(cage_id: u64, base_sys: usize, allocation_size: usize) {
 /// Supervisor entry for intercepted guest syscalls:
 /// `(arg1..arg6, nargs, number, cageid) -> result`. `nargs`, `number` and
 /// `cageid` are passed on the stack by the glibc trampolines.
-pub type SyscallHandlerF =
-    unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, i32, i64, u64) -> i64;
+pub type SyscallHandlerF = unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, i32, i64, u64) -> i64;
 
 /// Supervisor entry for guest `__make_threei_call` (16 u64 arguments).
 pub type MakeThreeiCallF = unsafe extern "C" fn(
-    u64, u64, u64, u64,
-    u64, u64, u64, u64,
-    u64, u64, u64, u64,
-    u64, u64, u64, u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
 ) -> i64;
 
 /// Supervisor entry points the glibc trampolines call. They are stored in the
@@ -202,7 +235,10 @@ static INTERPOSE_MAKE_THREEI_CALL: AtomicUsize = AtomicUsize::new(0);
 /// Existing context stacks are not changed (see
 /// `MPKSupervisorCtxStack::set_interpose_handlers`).
 pub fn set_interpose_handlers(handlers: InterposeHandlers) {
-    INTERPOSE_HANDLER.store(handlers.handler.map_or(0, |f| f as usize), Ordering::Release);
+    INTERPOSE_HANDLER.store(
+        handlers.handler.map_or(0, |f| f as usize),
+        Ordering::Release,
+    );
     INTERPOSE_MAKE_THREEI_CALL.store(
         handlers.make_threei_call.map_or(0, |f| f as usize),
         Ordering::Release,
@@ -216,7 +252,9 @@ pub fn interpose_handlers() -> InterposeHandlers {
     unsafe {
         InterposeHandlers {
             handler: std::mem::transmute::<usize, Option<SyscallHandlerF>>(handler),
-            make_threei_call: std::mem::transmute::<usize, Option<MakeThreeiCallF>>(make_threei_call),
+            make_threei_call: std::mem::transmute::<usize, Option<MakeThreeiCallF>>(
+                make_threei_call,
+            ),
         }
     }
 }
@@ -284,7 +322,6 @@ const _: () = assert!(std::mem::offset_of!(MPKSupervisorContext, fs_base) == 8);
 const _: () = assert!(std::mem::offset_of!(MPKSupervisorContext, cage_id) == 16);
 const _: () = assert!(std::mem::offset_of!(MPKSupervisorContext, pkru_guest_fs_slot) == 24);
 
-
 /// Context stack shared with the guest syscall interposition assembly.
 ///
 /// Layout (mirrored by `lind_mpk_context_stack_t` in glibc's
@@ -330,7 +367,10 @@ impl MPKSupervisorCtxStack {
     }
 
     pub fn interpose_handlers(&self) -> InterposeHandlers {
-        InterposeHandlers { handler: self.handler, make_threei_call: self.make_threei_call }
+        InterposeHandlers {
+            handler: self.handler,
+            make_threei_call: self.make_threei_call,
+        }
     }
 
     /// Takes effect on the next guest syscall of this thread.
@@ -403,10 +443,20 @@ pub fn guest_tcb_size() -> anyhow::Result<usize> {
 static GUEST_SANDBOX_OFFSET: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 pub fn set_guest_sandbox_offset(offset: usize, tcb_size: usize) -> anyhow::Result<()> {
-    if offset.checked_add(std::mem::size_of::<usize>()).map_or(true, |end| end > tcb_size) {
-        anyhow::bail!("guest sandbox_offset field {offset:#x} lies outside struct pthread ({tcb_size:#x})");
+    if offset
+        .checked_add(std::mem::size_of::<usize>())
+        .map_or(true, |end| end > tcb_size)
+    {
+        anyhow::bail!(
+            "guest sandbox_offset field {offset:#x} lies outside struct pthread ({tcb_size:#x})"
+        );
     }
-    match GUEST_SANDBOX_OFFSET.compare_exchange(usize::MAX, offset, Ordering::AcqRel, Ordering::Acquire) {
+    match GUEST_SANDBOX_OFFSET.compare_exchange(
+        usize::MAX,
+        offset,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
         Ok(_) => Ok(()),
         Err(existing) if existing == offset => Ok(()),
         Err(existing) => anyhow::bail!(
@@ -417,9 +467,9 @@ pub fn set_guest_sandbox_offset(offset: usize, tcb_size: usize) -> anyhow::Resul
 
 pub fn guest_sandbox_offset() -> anyhow::Result<usize> {
     match GUEST_SANDBOX_OFFSET.load(Ordering::Acquire) {
-        usize::MAX => anyhow::bail!(
-            "ld.so does not export _lind_tls_sandbox_offset; rebuild native glibc"
-        ),
+        usize::MAX => {
+            anyhow::bail!("ld.so does not export _lind_tls_sandbox_offset; rebuild native glibc")
+        }
         offset => Ok(offset),
     }
 }
@@ -448,7 +498,8 @@ pub fn context_stack_page_for_fs(fs: usize, tcb_size: usize) -> Option<usize> {
 /// the shareable context-stack page. Until glibc installs its own TLS, the
 /// guest FS points into the bootstrap page (see `prepare_bootstrap_tcb`).
 /// Returns `(mapping_base, mapping_size, context_stack)`.
-pub(super) fn allocate_context_pages() -> anyhow::Result<(usize, usize, *mut MPKSupervisorCtxStack)> {
+pub(super) fn allocate_context_pages() -> anyhow::Result<(usize, usize, *mut MPKSupervisorCtxStack)>
+{
     let size = 2 * CONTEXT_PAGE_SIZE;
     let base = unsafe {
         libc::mmap(
@@ -461,7 +512,10 @@ pub(super) fn allocate_context_pages() -> anyhow::Result<(usize, usize, *mut MPK
         )
     };
     if base == libc::MAP_FAILED {
-        anyhow::bail!("mmap for MPK context pages failed: {}", std::io::Error::last_os_error());
+        anyhow::bail!(
+            "mmap for MPK context pages failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let stack_page = base as usize + CONTEXT_PAGE_SIZE;
     // The context-stack page must be a shared mapping so mremap can alias it.
@@ -482,7 +536,11 @@ pub(super) fn allocate_context_pages() -> anyhow::Result<(usize, usize, *mut MPK
         unsafe { libc::munmap(base, size) };
         anyhow::bail!("mmap for MPK context-stack page failed: {error}");
     }
-    Ok((base as usize, size, stack_page as *mut MPKSupervisorCtxStack))
+    Ok((
+        base as usize,
+        size,
+        stack_page as *mut MPKSupervisorCtxStack,
+    ))
 }
 
 /// Guest FS base used before glibc installs its TLS: the TCB ends exactly at
@@ -513,10 +571,13 @@ fn prepare_bootstrap_tcb_with_size(
     let prot = libc::PROT_READ | libc::PROT_WRITE;
     let ret = match pkey {
         Some(key) => crate::lind_mpk::pkeys::tag(bootstrap_page, CONTEXT_PAGE_SIZE, prot, key),
-        None => match unsafe { libc::mprotect(bootstrap_page as *mut c_void, CONTEXT_PAGE_SIZE, prot) } {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        },
+        None => {
+            match unsafe { libc::mprotect(bootstrap_page as *mut c_void, CONTEXT_PAGE_SIZE, prot) }
+            {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
     };
     if let Err(error) = ret {
         anyhow::bail!("mprotect for bootstrap TCB page {bootstrap_page:#x} failed: {error}");
@@ -548,7 +609,8 @@ fn alias_page(source_page: usize, target_page: usize) -> std::io::Result<()> {
 /// Current guest alias of each context stack, per cage, keyed by the
 /// supervisor address of the context stack. Needed to give a forked child a
 /// private context stack.
-static CONTEXT_STACK_ALIASES: OnceLock<Mutex<HashMap<usize, HashMap<u64, usize>>>> = OnceLock::new();
+static CONTEXT_STACK_ALIASES: OnceLock<Mutex<HashMap<usize, HashMap<u64, usize>>>> =
+    OnceLock::new();
 
 fn context_stack_aliases_map() -> &'static Mutex<HashMap<usize, HashMap<u64, usize>>> {
     CONTEXT_STACK_ALIASES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -565,7 +627,10 @@ pub fn context_stack_aliases(context_stack: *mut MPKSupervisorCtxStack) -> Vec<u
 }
 
 fn forget_context_stack_aliases(context_stack: *mut MPKSupervisorCtxStack) {
-    context_stack_aliases_map().lock().unwrap().remove(&(context_stack as usize));
+    context_stack_aliases_map()
+        .lock()
+        .unwrap()
+        .remove(&(context_stack as usize));
 }
 
 /// Maps `context_stack` onto the page guest glibc derives from thread pointer
@@ -606,14 +671,17 @@ fn map_context_stack_alias(
     let region_end = region_base.saturating_add(region_size);
     if region_base == 0
         || target < region_base
-        || target.checked_add(CONTEXT_PAGE_SIZE).is_none_or(|end| end > region_end)
+        || target
+            .checked_add(CONTEXT_PAGE_SIZE)
+            .is_none_or(|end| end > region_end)
     {
         anyhow::bail!(
             "context-stack page {target:#x} for guest FS {fs:#x} is outside cage memory {region_base:#x}..{region_end:#x}"
         );
     }
-    alias_page(context_stack as usize, target)
-        .map_err(|error| anyhow::anyhow!("aliasing context stack to {target:#x} failed: {error}"))?;
+    alias_page(context_stack as usize, target).map_err(|error| {
+        anyhow::anyhow!("aliasing context stack to {target:#x} failed: {error}")
+    })?;
     Ok(target)
 }
 
@@ -636,7 +704,10 @@ pub unsafe fn privatize_context_stack_after_fork(
         )
     };
     if page == libc::MAP_FAILED {
-        anyhow::bail!("mmap for private context stack failed: {}", std::io::Error::last_os_error());
+        anyhow::bail!(
+            "mmap for private context stack failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     unsafe {
         std::ptr::copy_nonoverlapping(contents, page as *mut MPKSupervisorCtxStack, 1);
@@ -645,7 +716,9 @@ pub unsafe fn privatize_context_stack_after_fork(
         .chain(aliases.iter().copied())
         .try_for_each(|target| {
             alias_page(page as usize, target).map_err(|error| {
-                anyhow::anyhow!("re-aliasing context stack at {target:#x} after fork failed: {error}")
+                anyhow::anyhow!(
+                    "re-aliasing context stack at {target:#x} after fork failed: {error}"
+                )
             })
         });
     unsafe { libc::munmap(page, CONTEXT_PAGE_SIZE) };
@@ -720,8 +793,14 @@ mod context_stack_tests {
     #[test]
     fn context_stack_page_is_first_page_after_tcb() {
         assert_eq!(context_stack_page_for_fs(0x10000 - TCB, TCB), Some(0x10000));
-        assert_eq!(context_stack_page_for_fs(0x10000 - TCB - 0x40, TCB), Some(0x10000));
-        assert_eq!(context_stack_page_for_fs(0x10000 - TCB + 1, TCB), Some(0x11000));
+        assert_eq!(
+            context_stack_page_for_fs(0x10000 - TCB - 0x40, TCB),
+            Some(0x10000)
+        );
+        assert_eq!(
+            context_stack_page_for_fs(0x10000 - TCB + 1, TCB),
+            Some(0x11000)
+        );
         assert_eq!(context_stack_page_for_fs(usize::MAX - 0x10, TCB), None);
     }
 
@@ -730,7 +809,10 @@ mod context_stack_tests {
         let (base, size, stack) = allocate_context_pages().unwrap();
         assert_eq!(size, 2 * PAGE);
         assert_eq!(stack as usize, base + PAGE);
-        assert_eq!(context_stack_page_for_fs(stack as usize - TCB, TCB), Some(stack as usize));
+        assert_eq!(
+            context_stack_page_for_fs(stack as usize - TCB, TCB),
+            Some(stack as usize)
+        );
         unsafe { libc::munmap(base as *mut c_void, size) };
     }
 
@@ -740,7 +822,10 @@ mod context_stack_tests {
         unsafe {
             std::ptr::write_bytes(base as *mut u8, 0xa5, PAGE);
             (*stack).os_tid = 0x1234;
-            assert_eq!(libc::mprotect(base as *mut c_void, PAGE, libc::PROT_READ), 0);
+            assert_eq!(
+                libc::mprotect(base as *mut c_void, PAGE, libc::PROT_READ),
+                0
+            );
         }
         let fs = prepare_bootstrap_tcb_with_size(stack, TCB, None).unwrap();
         assert_eq!(fs, stack as usize - TCB);
@@ -779,14 +864,16 @@ mod context_stack_tests {
     fn fork_child_gets_private_context_stack() {
         let (base, size, stack) = allocate_context_pages().unwrap();
         let region = map_region(2);
-        let alias = map_context_stack_alias(stack, region + PAGE - TCB, TCB, region, 2 * PAGE).unwrap();
+        let alias =
+            map_context_stack_alias(stack, region + PAGE - TCB, TCB, region, 2 * PAGE).unwrap();
         unsafe { (*stack).os_tid = 1 };
 
         let snapshot = unsafe { std::ptr::read(stack) };
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            let ok = unsafe { privatize_context_stack_after_fork(stack, &snapshot, &[alias]) }.is_ok()
+            let ok = unsafe { privatize_context_stack_after_fork(stack, &snapshot, &[alias]) }
+                .is_ok()
                 && unsafe { (*stack).os_tid } == 1;
             unsafe {
                 (*stack).os_tid = 2;
@@ -868,13 +955,16 @@ mod vmmap_region_tests {
             assert_eq!(stack.maxprot, PROT_READ | PROT_WRITE);
             assert_eq!(stack.npages, 1);
             let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-            assert!(maps.lines().any(|line| {
-                let mut fields = line.split_whitespace();
-                let (start, end) = fields.next().unwrap().split_once('-').unwrap();
-                usize::from_str_radix(start, 16).unwrap() <= base
-                    && usize::from_str_radix(end, 16).unwrap() >= base + PAGE
-                    && fields.next() == Some("---p")
-            }), "stack guard must be inaccessible in the host mapping");
+            assert!(
+                maps.lines().any(|line| {
+                    let mut fields = line.split_whitespace();
+                    let (start, end) = fields.next().unwrap().split_once('-').unwrap();
+                    usize::from_str_radix(start, 16).unwrap() <= base
+                        && usize::from_str_radix(end, 16).unwrap() >= base + PAGE
+                        && fields.next() == Some("---p")
+                }),
+                "stack guard must be inaccessible in the host mapping"
+            );
             unsafe {
                 let bytes = std::slice::from_raw_parts_mut((base + PAGE) as *mut u8, PAGE);
                 assert!(bytes.iter().all(|&byte| byte == 0));
@@ -892,7 +982,10 @@ mod vmmap_region_tests {
     #[test]
     fn region_replaces_prot_none_backing() {
         let mut region = TestRegion::new();
-        assert_eq!(unsafe { libc::mprotect(region.base, 2 * PAGE, libc::PROT_NONE) }, 0);
+        assert_eq!(
+            unsafe { libc::mprotect(region.base, 2 * PAGE, libc::PROT_NONE) },
+            0
+        );
         region.allocate();
     }
 
@@ -914,7 +1007,9 @@ mod vmmap_region_tests {
     #[test]
     fn region_mmap_failure_rolls_back_vmmap() {
         let mut region = TestRegion::new();
-        region.vmmap.set_bases(region.base as usize + 1, region.base as usize + 1);
+        region
+            .vmmap
+            .set_bases(region.base as usize + 1, region.base as usize + 1);
         let error = map_region_in_vmmap(&mut region.vmmap, 1, 2 * PAGE).unwrap_err();
         assert!(error.to_string().contains("mmap for cage 1 region failed"));
         assert!(region.vmmap.entries.is_empty());
@@ -930,7 +1025,10 @@ mod vmmap_region_tests {
     #[test]
     fn stack_replaces_prot_none_backing() {
         let mut region = TestRegion::new();
-        assert_eq!(unsafe { libc::mprotect(region.base, 2 * PAGE, libc::PROT_NONE) }, 0);
+        assert_eq!(
+            unsafe { libc::mprotect(region.base, 2 * PAGE, libc::PROT_NONE) },
+            0
+        );
         region.allocate_stack();
     }
 
@@ -952,7 +1050,9 @@ mod vmmap_region_tests {
     #[test]
     fn stack_mmap_failure_rolls_back_vmmap() {
         let mut region = TestRegion::new();
-        region.vmmap.set_bases(region.base as usize + 1, region.base as usize + 1);
+        region
+            .vmmap
+            .set_bases(region.base as usize + 1, region.base as usize + 1);
         let error = map_stack_in_vmmap(&mut region.vmmap, 1, PAGE, PAGE).unwrap_err();
         assert!(error.to_string().contains("mmap for cage 1 region failed"));
         assert!(region.vmmap.entries.is_empty());
@@ -962,7 +1062,10 @@ mod vmmap_region_tests {
     fn stack_rejects_invalid_sizes() {
         let mut region = TestRegion::new();
         for (guard, usable) in [
-            (0, PAGE), (PAGE, 0), (1, PAGE), (PAGE, PAGE + 1),
+            (0, PAGE),
+            (PAGE, 0),
+            (1, PAGE),
+            (PAGE, PAGE + 1),
             (PAGE, usize::MAX & !(PAGE - 1)),
         ] {
             assert!(map_stack_in_vmmap(&mut region.vmmap, 1, guard, usable).is_err());
@@ -971,17 +1074,16 @@ mod vmmap_region_tests {
     }
 }
 
-
 /// Per-thread supervisor stack state for MPK syscall interposition.
 ///
 /// Each in-process thread needs its own `MPKSupervisorCtxStack` and supervisor stack.
-/// Instances are stored in `MPKRuntimeInfo::threads`, keyed by OS thread ID
+/// Instances are stored in the cage's thread map, keyed by OS thread ID
 /// (`gettid()`), and are freed when removed from that map or when the cage exits.
 #[derive(Debug)]
 pub struct MpkThreadInfo {
     /// GS segment data for this thread, stored in the mapped context page and
     /// installed via arch_prctl(ARCH_SET_GS, ...).
-    /// The GS data is stable accross all cages for this thread and only accessible to 
+    /// The GS data is stable accross all cages for this thread and only accessible to
     /// the supervisor.
     pub gs_data: *mut MPKSupervisorCtxStack,
     /// Mapping containing the bootstrap TCB page followed by the GS segment
@@ -1041,7 +1143,6 @@ impl MpkThreadInfo {
     }
 }
 
-
 impl Drop for MpkThreadInfo {
     fn drop(&mut self) {
         unsafe {
@@ -1067,7 +1168,7 @@ impl Drop for MpkThreadInfo {
     }
 }
 
-// SAFETY: MpkThreadInfo is owned by MPKRuntimeInfo::threads, which is protected
+// SAFETY: MpkThreadInfo is owned by the cage thread map, which is protected
 // by a RwLock. Its pointers refer to mapped context/stack regions and are not
 // accessed through Rust references concurrently.
 unsafe impl Send for MpkThreadInfo {}
@@ -1088,7 +1189,10 @@ fn pending_thread_reap() -> &'static Mutex<Vec<(pid_t, Arc<MpkThreadInfo>)>> {
 
 /// Queues `thread_info` to be dropped once OS thread `tid` has exited.
 pub fn queue_thread_info_for_reap(tid: pid_t, thread_info: Arc<MpkThreadInfo>) {
-    pending_thread_reap().lock().unwrap().push((tid, thread_info));
+    pending_thread_reap()
+        .lock()
+        .unwrap()
+        .push((tid, thread_info));
 }
 
 /// Returns whether OS thread `tid` is still alive in this process.
@@ -1109,7 +1213,6 @@ pub fn run_thread_info_reaper() {
     }
 }
 
-
 #[derive(Debug)]
 pub struct MpkCageThreadInfo {
     pub thread_info: Arc<MpkThreadInfo>,
@@ -1123,6 +1226,12 @@ pub struct MpkCageThreadInfo {
     pub dtv: *mut c_void,
     pub dtv_size: usize,
 }
+
+// The DTV pointer identifies cage memory and is only dereferenced by the
+// corresponding guest thread; access to this record is synchronized by its
+// cage's thread-map lock.
+unsafe impl Send for MpkCageThreadInfo {}
+unsafe impl Sync for MpkCageThreadInfo {}
 
 impl MpkCageThreadInfo {
     const DTV_BUFFER_SIZE: usize = 4 * 1024;
@@ -1147,20 +1256,22 @@ impl MpkCageThreadInfo {
 
         self.stack_base = stack_base;
         self.stack_size = MPK_GRATE_STACK_GUARD + MPK_GRATE_STACK_SIZE + CONTEXT_PAGE_SIZE;
-        self.stack_addr.store(allocation_end - CONTEXT_PAGE_SIZE, Ordering::Relaxed);
+        self.stack_addr
+            .store(allocation_end - CONTEXT_PAGE_SIZE, Ordering::Relaxed);
         Ok(())
     }
 
     /// Allocates the grate TLS below the stack top with `_lind_dl_allocate_tls`
     /// and aliases this thread's context stack onto the reserved page after
     /// the new TCB. `grate` is the runtime info of `self.grate_cage_id`.
-    pub fn initialize_grate_tls(&mut self, grate: &MPKRuntimeInfo) -> anyhow::Result<()> {
+    pub(super) fn initialize_grate_tls(&mut self, grate: &MpkImage) -> anyhow::Result<()> {
         let stack_addr = self.stack_addr.load(Ordering::Relaxed);
         if stack_addr == 0 {
             anyhow::bail!("grate stack is not initialized");
         }
         if self.dtv.is_null() {
-            let (dtv_base, dtv_size) = allocate_region_in_vmmap(self.grate_cage_id, Self::DTV_BUFFER_SIZE)?;
+            let (dtv_base, dtv_size) =
+                allocate_region_in_vmmap(self.grate_cage_id, Self::DTV_BUFFER_SIZE)?;
             self.dtv = dtv_base as *mut c_void;
             self.dtv_size = dtv_size;
         }
@@ -1238,104 +1349,254 @@ impl Drop for MpkCageThreadInfo {
     }
 }
 
-/// Runtime-specific information for MPK (Memory Protection Keys) based cages.
-///
-/// This structure stores the dlmopen handles and function pointers needed
-/// to manage isolated native .so execution. Fields are set once during
-/// execute_mpk initialization and then only read (e.g., during fork/clone).
-/// Each cage's instance lives in the MPK runtime's own cage table (see
-/// [`mpk_runtime_info`]), not in Core's `Cage`; exec replaces it as a whole.
-#[derive(Debug)]
-pub struct MPKRuntimeInfo {
-    /// Handle to the guest .so loaded via dlmopen
+/// Copyable image metadata. The cage lifecycle owns the underlying resources;
+/// this snapshot does not extend their lifetime.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MpkImage {
     pub loader_cage_handle: *mut c_void,
-    /// Handle to the custom libc loaded in the isolated namespace
     pub loader_libc_handle: *mut c_void,
-    /// Function pointer to _lind_dl_allocate_tls in custom libc, needed for thread-local storage allocation.
     pub dl_allocate_tls: DlAllocateTlsF,
-    /// OS-level process ID of this cage's process.
-    /// 0 if the cage runs in the main lind process; non-zero for forked children.
     pub pid: libc::pid_t,
-    /// Base address of the 4 GB MAP_NORESERVE region backing this cage's vmmap.
-    /// Null if no mapping has been established yet.
-    pub memory_base: *mut c_void,
-    /// Size (in bytes) of the memory region at memory_base.
+    pub memory_base: *mut c_void, //FIXME: This also exists some of the other data structures like InitialMpkReservation
     pub memory_size: usize,
-    /// Per-thread supervisor stack state, keyed by OS thread ID (gettid()).
-    /// Each in-process thread that runs guest code registers its MpkThreadInfo here
-    /// so its supervisor stack and GS context data are tracked and freed on exit.
-    /// Empty for forked child cages (their resources live in their own address space).
-    pub threads: RwLock<HashMap<pid_t, MpkCageThreadInfo>>,
-    /// MPK cages do not have a Wasmtime epoch, so lifecycle transitions are
-    /// kept explicitly and observed at MPK entry points.
-    pub stopped: AtomicBool,
-    pub killed: AtomicBool,
-    pub state_lock: Mutex<()>,
-    pub state_cv: Condvar,
-    pub pkru: AtomicU32,
+    pub pkru: u32,
 }
 
-impl MPKRuntimeInfo {
-    /// Creates a new MPKRuntimeInfo.
-    ///
-    /// `initial_thread` is the `MpkThreadInfo` for the thread calling this constructor.
-    /// Pass `Some(thread_info)` for in-process cages (execute_mpk / exec_mpk_internal);
-    /// pass `None` for the parent-side record of a forked child cage (the child's thread
-    /// resources live in the child's address space and are managed there).
-    pub fn new(
-        cage_handle: *mut c_void,
-        libc_handle: *mut c_void,
-        dl_allocate_tls: DlAllocateTlsF,
-        pid: libc::pid_t,
-        memory_base: *mut c_void,
-        memory_size: usize,
-        initial_thread: Option<(pid_t, MpkCageThreadInfo)>,
-    ) -> Self {
-        let mut thread_map = HashMap::new();
-        if let Some((tid, info)) = initial_thread {
-            thread_map.insert(tid, info);
-        }
-        MPKRuntimeInfo {
-            loader_cage_handle: cage_handle,
-            loader_libc_handle: libc_handle,
-            dl_allocate_tls,
-            pid,
-            memory_base,
-            memory_size,
-            threads: RwLock::new(thread_map),
+// The pointers are opaque handles and mapped addresses; synchronization and
+// lifetime of the resources they identify are managed by the cage lifecycle.
+unsafe impl Send for MpkImage {}
+unsafe impl Sync for MpkImage {}
+
+pub(super) type MpkThreads = Arc<RwLock<HashMap<pid_t, MpkCageThreadInfo>>>;
+
+/// Startup ownership and teardown for an MPK cage.
+///
+/// Reservation and preparation own their resources until the prepared image
+/// moves to the worker. Running owns the loaded image and its thread map.
+/// Termination releases the image and retains the supervisor resources until
+/// handles needing them are gone. Fork starts in Running; exec replaces its
+/// image and transfers the surviving thread. The lock is not held while guest
+/// code executes. Terminating keeps the table slot reserved while the thread
+/// map and image are cleaned up without holding the lifecycle lock.
+pub(super) enum InitialMpkState {
+    Reserving,
+    Reserved(Arc<InitialMpkReservation>),
+    Prepared(PreparedMpkInitial),
+    Starting,
+    Running { image: MpkImage, threads: MpkThreads },
+    Terminating,
+    Terminated { supervisors: HashMap<pid_t, Arc<MpkThreadInfo>> },
+}
+
+pub(super) struct MpkCage {
+    pub(super) lifecycle: LifecycleLock<InitialMpkState>,
+    pub(super) lifecycle_wait: Mutex<()>,
+    pub(super) lifecycle_changed: Condvar,
+    pub(super) stopped: AtomicBool,
+    pub(super) killed: AtomicBool,
+    pub(super) state_lock: Mutex<()>,
+    pub(super) state_cv: Condvar,
+}
+
+impl MpkCage {
+    pub(super) fn new(state: InitialMpkState) -> Self {
+        Self {
+            lifecycle: LifecycleLock::new(state),
+            lifecycle_wait: Mutex::new(()),
+            lifecycle_changed: Condvar::new(),
             stopped: AtomicBool::new(false),
             killed: AtomicBool::new(false),
             state_lock: Mutex::new(()),
             state_cv: Condvar::new(),
-            pkru: AtomicU32::new(0),
         }
+    }
+
+    pub(super) fn running(&self) -> Option<(MpkImage, MpkThreads)> {
+        let state = self.lifecycle.read().unwrap();
+        match &*state {
+            InitialMpkState::Running { image, threads } => Some((*image, Arc::clone(threads))),
+            _ => None,
+        }
+    }
+
+    pub(super) fn threads(&self) -> Option<MpkThreads> {
+        let state = self.lifecycle.read().unwrap();
+        match &*state {
+            InitialMpkState::Running { threads, .. } => Some(Arc::clone(threads)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn supervisor(&self, tid: pid_t) -> Option<Arc<MpkThreadInfo>> {
+        let state = self.lifecycle.read().unwrap();
+        let threads = match &*state {
+            InitialMpkState::Running { threads, .. } => Arc::clone(threads),
+            InitialMpkState::Terminated { supervisors } => return supervisors.get(&tid).cloned(),
+            _ => return None,
+        };
+        drop(state);
+        let supervisor = threads.read().get(&tid).map(|thread| Arc::clone(&thread.thread_info));
+        supervisor
     }
 }
 
-// Safety: Raw pointers in MPKRuntimeInfo point to dlmopen handles and mmap'd regions
-// that remain valid for the cage's lifetime. They are written only before the
-// instance is installed in the cage table and are read-only afterwards. The handles are opaque library
-// objects and the function pointer is extern "C" and statically determined, making them
-// safe to share. The threads map is protected by its own RwLock.
-unsafe impl Send for MPKRuntimeInfo {}
-unsafe impl Sync for MPKRuntimeInfo {}
+impl InitialMpkState {
+    pub(super) fn into_terminated(self) -> (Self, Option<MpkImage>) {
+        match self {
+            Self::Running { image, threads } => {
+                let supervisors = threads.write().drain()
+                    .map(|(tid, thread)| (tid, Arc::clone(&thread.thread_info)))
+                    .collect();
+                (Self::Terminated { supervisors }, Some(image))
+            }
+            Self::Terminated { supervisors } => (Self::Terminated { supervisors }, None),
+            _ => (Self::Terminated { supervisors: HashMap::new() }, None),
+        }
+    }
 
-/// MPK runtime state of each cage running under this runtime.
-static MPK_CAGES: CageTable<MPKRuntimeInfo> = CageTable::new();
+    pub(super) fn terminate(&mut self) -> Option<MpkImage> {
+        let previous = std::mem::replace(self, Self::Terminating);
+        let (terminated, image) = previous.into_terminated();
+        *self = terminated;
+        image
+    }
+}
 
-/// Returns the MPK runtime state of `cage_id`, or `None` if the cage does not
-/// run under MPK.
-pub(crate) fn mpk_runtime_info(cage_id: u64) -> Option<Arc<MPKRuntimeInfo>> {
+/// Stable runtime-owned cage entries, installed at reservation or fork.
+static MPK_CAGES: CageTable<MpkCage> = CageTable::new();
+
+pub(super) fn mpk_cage(cage_id: u64) -> Option<Arc<MpkCage>> {
     MPK_CAGES.get(cage_id)
 }
 
-/// Installs the state of `cage_id`'s new image (initial load, fork, exec) and
-/// returns the replaced state.
-pub(crate) fn set_mpk_runtime_info(cage_id: u64, info: MPKRuntimeInfo) -> Option<Arc<MPKRuntimeInfo>> {
-    MPK_CAGES.insert(cage_id, info)
+pub(super) fn insert_mpk_cage(cage_id: u64, cage: Arc<MpkCage>) -> Result<(), Arc<MpkCage>> {
+    MPK_CAGES.insert_if_absent(cage_id, cage)
 }
 
-/// Removes the state of `cage_id` (Lind-IF TerminateCage).
-pub(crate) fn remove_mpk_runtime_info(cage_id: u64) -> Option<Arc<MPKRuntimeInfo>> {
-    MPK_CAGES.remove(cage_id)
+pub(super) fn remove_mpk_cage(cage_id: u64, cage: &Arc<MpkCage>) -> bool {
+    MPK_CAGES.remove_if_same(cage_id, cage)
+}
+
+/// Returns a running cage; its image can still change after this lookup.
+pub(super) fn mpk_running_cage(cage_id: u64) -> Option<Arc<MpkCage>> {
+    let cage = mpk_cage(cage_id)?;
+    cage.running()?;
+    Some(cage)
+}
+
+/// Installs a forked cage without replacing any existing cage entry.
+pub(super) fn insert_forked_mpk_cage(cage_id: u64, image: MpkImage) -> anyhow::Result<()> {
+    let cage = Arc::new(MpkCage::new(InitialMpkState::Running {
+        image,
+        threads: Arc::new(RwLock::new(HashMap::new())),
+    }));
+    insert_mpk_cage(cage_id, cage)
+        .map_err(|_| anyhow::anyhow!("MPK cage {cage_id} already exists"))
+}
+
+/// Replaces a running cage's image without replacing its lifecycle entry.
+pub(super) fn replace_mpk_image(
+    cage_id: u64,
+    image: MpkImage,
+    initial_thread: (pid_t, MpkCageThreadInfo),
+) -> anyhow::Result<()> {
+    let cage = mpk_cage(cage_id).ok_or_else(|| anyhow::anyhow!("MPK cage {cage_id} not found"))?;
+    let mut state = cage.lifecycle.write().unwrap();
+    anyhow::ensure!(
+        matches!(*state, InitialMpkState::Running { .. }),
+        "MPK cage {cage_id} is not running"
+    );
+    let mut threads = HashMap::new();
+    threads.insert(initial_thread.0, initial_thread.1);
+    let old = std::mem::replace(&mut *state, InitialMpkState::Running {
+        image,
+        threads: Arc::new(RwLock::new(threads)),
+    });
+    cage.stopped.store(false, Ordering::Release);
+    cage.killed.store(false, Ordering::Release);
+    drop(state);
+    drop(old);
+    Ok(())
+}
+
+#[cfg(test)]
+mod cage_lifecycle_tests {
+    use super::*;
+    use sysdefs::constants::lind_platform_const::MAX_CAGEID;
+
+    unsafe extern "C" fn unused_allocate_tls(_: *mut LindAllocateTlsResult) -> libc::c_int {
+        0
+    }
+
+    fn image(pid: libc::pid_t) -> MpkImage {
+        MpkImage {
+            loader_cage_handle: std::ptr::null_mut(),
+            loader_libc_handle: std::ptr::null_mut(),
+            dl_allocate_tls: unused_allocate_tls,
+            pid,
+            memory_base: std::ptr::null_mut(),
+            memory_size: 0,
+            pkru: 0,
+        }
+    }
+
+    fn thread() -> Arc<MpkThreadInfo> {
+        Arc::new(MpkThreadInfo {
+            gs_data: std::ptr::null_mut(),
+            context_pages: 0,
+            context_pages_size: 0,
+            supervisor_stack_base: 0,
+            supervisor_stack_size: 0,
+            cage_ids: Mutex::new(HashSet::new()),
+            exit_stack: AtomicUsize::new(0),
+            child_tid: AtomicU64::new(0),
+        })
+    }
+
+    fn cage_thread(thread: Arc<MpkThreadInfo>) -> MpkCageThreadInfo {
+        MpkCageThreadInfo {
+            thread_info: thread,
+            grate_cage_id: 0,
+            stack_addr: AtomicUsize::new(0),
+            stack_base: 0,
+            stack_size: 0,
+            fs_base: 0,
+            dtv: std::ptr::null_mut(),
+            dtv_size: 0,
+        }
+    }
+
+    #[test]
+    fn fork_and_exec_keep_a_stable_cage_entry() {
+        let id = (MAX_CAGEID - 8) as u64;
+        insert_forked_mpk_cage(id, image(1)).unwrap();
+        let cage = mpk_cage(id).unwrap();
+        assert!(insert_forked_mpk_cage(id, image(2)).is_err());
+        let supervisor = thread();
+        let weak = Arc::downgrade(&supervisor);
+        replace_mpk_image(id, image(3), (42, cage_thread(Arc::clone(&supervisor)))).unwrap();
+        let carried = cage.supervisor(42).unwrap();
+        drop(supervisor);
+        replace_mpk_image(id, image(4), (42, cage_thread(carried))).unwrap();
+        assert!(Arc::ptr_eq(&cage, &mpk_cage(id).unwrap()));
+        assert_eq!(cage.running().unwrap().0.pid, 4);
+        let old_threads = cage.threads().unwrap();
+        let previous = std::mem::replace(
+            &mut *cage.lifecycle.write().unwrap(),
+            InitialMpkState::Terminating,
+        );
+        let (terminated, old_image) = previous.into_terminated();
+        *cage.lifecycle.write().unwrap() = terminated;
+        assert_eq!(old_image.unwrap().pid, 4);
+        assert!(cage.running().is_none());
+        assert!(old_threads.read().is_empty());
+        let supervisor_for_reaper = cage.supervisor(42).unwrap();
+        assert!(weak.upgrade().is_some(), "termination must retain the supervisor");
+        assert!(remove_mpk_cage(id, &cage));
+        assert!(mpk_cage(id).is_none());
+        drop(cage);
+        assert!(weak.upgrade().is_some(), "the reaper handoff must retain the supervisor");
+        drop(supervisor_for_reaper);
+        assert!(weak.upgrade().is_none());
+    }
 }

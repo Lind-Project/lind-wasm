@@ -6,6 +6,8 @@
 //! registered runtimes without depending on their implementations.
 
 pub use sysdefs::constants::Errno;
+mod lifecycle;
+pub use lifecycle::LindCageManager;
 
 use std::sync::OnceLock;
 
@@ -118,12 +120,38 @@ pub enum LindArgVec {
     Guest(UserPtr),
 }
 
-/// Provisional initial-image arguments;
-///NOTE: This definition is supposed to beextended with explicit fields during the implementation.
+/// Runtime-wide configuration, applied before reserving any cage memory.
+/// Fields not used by a particular runtime are ignored.
+#[derive(Debug, Clone)]
+pub struct LindInitRuntimeArgs {
+    /// Shared across all runtimes in this Lind instance.
+    pub cage_manager: std::sync::Arc<LindCageManager>,
+    /// Reserved; runtimes do not currently use this field.
+    pub debug: bool,
+    pub enable_fpcast: bool,
+    pub wasmtime_backtrace: bool,
+    pub no_interpose: bool,
+    pub internal_memory_reservation: u64,
+}
+
+/// Optional image-specific configuration. Wasm staged exec without options
+/// retains the executing cage's existing configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LindImageOptions {
+    /// In-memory executable bytes, when supplied instead of a file.
+    pub executable_bytes: Option<Vec<u8>>,
+    /// Modules to preload into the new image, as (import name, path).
+    pub preloads: Vec<(String, std::path::PathBuf)>,
+    /// Host stack size used for the cage's runtime worker threads.
+    pub thread_stack_size: usize,
+}
+
+/// Arguments and image-specific options for initializing a cage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LindInitArgs {
     pub argv: LindArgVec,
     pub envp: LindArgVec,
+    pub options: Option<LindImageOptions>,
 }
 
 /// Provisional initial-thread arguments; the initial-entry requirements remain open.
@@ -202,6 +230,10 @@ pub struct LindMunmapArgs {
 /// The Lind-to-runtime boundary. Memory operations are wired through the
 /// temporary 3i shims; the remaining operations are still provisional.
 pub trait LindRuntime: Send + Sync {
+    /// Initialize runtime-wide facilities before reserving cage memory.
+    /// Implementations may reject repeated initialization with `EBUSY`.
+    fn init_runtime(&self, args: &LindInitRuntimeArgs) -> LindResult<()>;
+
     fn belongs_to_runtime(&self, exe_path: &str) -> LindResult<bool>;
 
     /// Translation alone does not establish that the address is safe to access.
@@ -220,7 +252,14 @@ pub trait LindRuntime: Send + Sync {
     /// An unknown cage must result in ENOENT.
     fn get_cage_abi(&self, cage_id: CageId) -> LindResult<AbiDescriptor>;
 
-    /// Prepare an image without creating a thread, reserving memory through 3i.
+    /// Number of bytes to request for the initial cage's reservation.
+    fn reservation_size(&self) -> LindResult<u64>;
+
+    /// Width of guest pointers used by the runtime (32 or 64 bits).
+    fn guest_address_bits(&self) -> LindResult<u8>;
+
+    /// Prepare an image without creating a thread. For initial cages, Core
+    /// reserves memory and initializes its vmmap before this call.
     fn init_cage(
         &self,
         cage_id: CageId,
@@ -279,7 +318,14 @@ pub trait LindRuntime: Send + Sync {
     /// Invoke a grate handler synchronously in the specified cage.
     fn run_handler(&self, cage_id: CageId, call: &LindHandlerCall) -> LindResult<HandlerReturn>;
 
-    /// `is_reservation` is reserved for supervisor-controlled bootstrap.
+    /// A reservation is requested before `init_cage` with address zero,
+    /// `PROT_NONE`, `MAP_PRIVATE | MAP_ANONYMOUS`, fd -1, offset zero, and
+    /// the size from `reservation_size`. On success the runtime owns it until
+    /// `terminate_cage`, including when image loading fails.
+    ///
+    /// Non-reservation requests may carry Lind's `MAP_RUNTIME` flag when
+    /// dispatched by RawPOSIX during cage initialization. The runtime must
+    /// consume or strip this internal flag before invoking host mapping APIs.
     fn do_mmap(
         &self,
         cage_id: CageId,

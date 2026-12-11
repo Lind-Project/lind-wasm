@@ -4,23 +4,25 @@
 /// - check ordering of context stack increment: Are there any races with signal handling?
 /// - prevent deadlocks by managing the signal mask carefully
 use crate::lind_mpk::RuntimeInfo::{
-    context_stack_page_for_fs, guest_tcb_size, mpk_runtime_info, scratch_offset, MPKRuntimeInfo,
-    MPKSupervisorCtxStack, GUEST_TCB_SIZE, LIND_MPK_MAX_CONTEXTS,
+    GUEST_TCB_SIZE, LIND_MPK_MAX_CONTEXTS, MpkCage, MPKSupervisorCtxStack,
+    context_stack_page_for_fs, guest_tcb_size, mpk_running_cage, scratch_offset,
 };
-use cage::memory::vmmap::VmmapOps;
 use cage::get_cage;
+use cage::memory::vmmap::VmmapOps;
 use std::arch::asm;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{__cpuid, __cpuid_count};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::Ordering;
-use sysdefs::constants::err_const::{syscall_error, Errno};
+use std::sync::{OnceLock, RwLock};
+use sysdefs::constants::err_const::{Errno, syscall_error};
 use sysdefs::constants::fs_const::{PAGESHIFT, PROT_EXEC, PROT_NONE};
-use sysdefs::constants::lind_platform_const::{INIT_CAGEID, RAWPOSIX_CAGEID, THREEI_CAGEID, UNUSED_ARG, UNUSED_ID};
-use sysdefs::constants::syscall_const::KILL_SYSCALL;
+use sysdefs::constants::lind_platform_const::{
+    INIT_CAGEID, RAWPOSIX_CAGEID, THREEI_CAGEID, UNUSED_ARG, UNUSED_ID,
+};
 use sysdefs::constants::sys_const::{SIGCONT, SIGKILL, SIGSEGV, SIGSTOP};
+use sysdefs::constants::syscall_const::KILL_SYSCALL;
 use sysdefs::constants::{SIG_DFL, SIG_IGN, SignalDefaultHandler};
 use threei::threei_const::RUNTIME_TYPE_MPK;
 
@@ -76,9 +78,10 @@ fn cage_from_address(addr: usize) -> Option<u64> {
     };
 
     // Re-validate with the current runtime info to avoid stale index hits.
-    let info = mpk_runtime_info(cageid)?;
-    let info_base = info.memory_base as usize;
-    let info_end = info_base.saturating_add(info.memory_size);
+    let info = mpk_running_cage(cageid)?;
+    let (image, _) = info.running()?;
+    let info_base = image.memory_base as usize;
+    let info_end = info_base.saturating_add(image.memory_size);
     if addr >= info_base && addr < info_end {
         Some(cageid)
     } else {
@@ -105,7 +108,8 @@ fn cage_from_supervisor_ctx_top() -> Option<u64> {
         if tcb_size == 0 {
             return None;
         }
-        let gs_data = context_stack_page_for_fs(fs_base(), tcb_size)? as *const MPKSupervisorCtxStack;
+        let gs_data =
+            context_stack_page_for_fs(fs_base(), tcb_size)? as *const MPKSupervisorCtxStack;
         if gs_data.is_null() {
             return None;
         }
@@ -116,21 +120,19 @@ fn cage_from_supervisor_ctx_top() -> Option<u64> {
         }
 
         let cageid = (*gs_data).contexts[depth].cage_id;
-        if cageid == 0 {
-            None
-        } else {
-            Some(cageid)
-        }
+        if cageid == 0 { None } else { Some(cageid) }
     }
 }
 
-fn with_mpk_info<R>(cageid: u64, f: impl FnOnce(&MPKRuntimeInfo) -> R) -> Option<R> {
-    let info = mpk_runtime_info(cageid)?;
+fn with_mpk_info<R>(cageid: u64, f: impl FnOnce(&MpkCage) -> R) -> Option<R> {
+    let info = mpk_running_cage(cageid)?;
     Some(f(&info))
 }
 
 fn addr_in_cage_vmmap(cageid: u64, addr: usize) -> bool {
-    let Some(cage) = get_cage(cageid) else { return false };
+    let Some(cage) = get_cage(cageid) else {
+        return false;
+    };
     let vmmap = cage.vmmap.read();
     let page = vmmap.sys_to_page_num(addr);
     vmmap
@@ -255,14 +257,18 @@ fn wake_threads(cageid: u64) {
     if let Some(cage) = get_cage(cageid) {
         for entry in cage.os_tid_map.iter() {
             unsafe {
-                libc::syscall(libc::SYS_tkill, *entry.value() as libc::pid_t, libc::SIGUSR2);
+                libc::syscall(
+                    libc::SYS_tkill,
+                    *entry.value() as libc::pid_t,
+                    libc::SIGUSR2,
+                );
             }
         }
     }
 }
 
 extern "C" fn mpk_sigusr2_handler(_signo: i32, _info: *mut libc::siginfo_t, _uctx: *mut c_void) {
-    //First check: were we in the supervisor (determine by PKRU), if yes, just return. 
+    //First check: were we in the supervisor (determine by PKRU), if yes, just return.
     //This will cause an EINTR to be returned if the supervisor is sleeping. It can then run the signal handler on the return path.
     #[cfg(target_arch = "x86_64")]
     if matches!(pkru_from_ucontext(_uctx), Some(0)) {
@@ -282,8 +288,6 @@ extern "C" fn mpk_sigusr2_handler(_signo: i32, _info: *mut libc::siginfo_t, _uct
     #[cfg(not(target_arch = "x86_64"))]
     let pre_signal_rsp: Option<usize> = None;
 
-
-    
     // If we interrupted cage execution, dispatch using the active cage on
     // top of the supervisor context stack.
     if let Some(cageid) = cage_from_supervisor_ctx_top() {
@@ -363,8 +367,11 @@ pub fn register_os_signal_handlers(mpk: bool) -> anyhow::Result<()> {
         }
 
         let mut usr2: libc::sigaction = std::mem::zeroed();
-        let usr2_handler: unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut c_void) =
-            if mpk { mpk_sigusr2_entry } else { mpk_sigusr2_handler };
+        let usr2_handler: unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut c_void) = if mpk {
+            mpk_sigusr2_entry
+        } else {
+            mpk_sigusr2_handler
+        };
         usr2.sa_sigaction = usr2_handler as usize;
         usr2.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigemptyset(&mut usr2.sa_mask);
@@ -373,8 +380,11 @@ pub fn register_os_signal_handlers(mpk: bool) -> anyhow::Result<()> {
         }
 
         let mut segv: libc::sigaction = std::mem::zeroed();
-        let segv_handler: unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut c_void) =
-            if mpk { mpk_sigsegv_entry } else { mpk_sigsegv_handler };
+        let segv_handler: unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut c_void) = if mpk {
+            mpk_sigsegv_entry
+        } else {
+            mpk_sigsegv_handler
+        };
         segv.sa_sigaction = segv_handler as usize;
         segv.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigemptyset(&mut segv.sa_mask);
@@ -400,7 +410,6 @@ pub extern "C" fn mpk_kill_syscall_entry(
     arg6: u64,
     arg6_cageid: u64,
 ) -> i64 {
-
     let target_cage = target_cage_arg as i32;
     let sig = sig_arg as i32;
 
@@ -493,7 +502,9 @@ pub fn register_kill_syscall_handler() -> anyhow::Result<()> {
 /// Send a signal using MPK lifecycle semantics for STOP, CONT and KILL.
 /// Other signals use Lind's normal pending-signal queue.
 pub fn send_signal(signo: i32, cageid: u64, _threadid: i32) -> bool {
-    let Some(cage) = get_cage(cageid) else { return false };
+    let Some(cage) = get_cage(cageid) else {
+        return false;
+    };
     match signo {
         SIGSTOP => {
             if with_mpk_info(cageid, |info| info.stopped.store(true, Ordering::Release)).is_some() {
@@ -502,7 +513,8 @@ pub fn send_signal(signo: i32, cageid: u64, _threadid: i32) -> bool {
             }
         }
         SIGCONT => {
-            if with_mpk_info(cageid, |info| info.stopped.store(false, Ordering::Release)).is_some() {
+            if with_mpk_info(cageid, |info| info.stopped.store(false, Ordering::Release)).is_some()
+            {
                 set_executable_memory(cageid, true);
                 wake_threads(cageid);
             }
@@ -511,7 +523,9 @@ pub fn send_signal(signo: i32, cageid: u64, _threadid: i32) -> bool {
             if with_mpk_info(cageid, |info| {
                 info.killed.store(true, Ordering::Release);
                 info.stopped.store(false, Ordering::Release);
-            }).is_some() {
+            })
+            .is_some()
+            {
                 cage::cage_record_exit_status(cageid, cage::ExitStatus::Signaled(SIGKILL, false));
                 cage.is_dead.store(true, Ordering::Release);
                 threei::EXITING_TABLE.insert(cageid);
@@ -530,14 +544,15 @@ pub fn wait_if_stopped(cageid: u64) -> bool {
     if get_cage(cageid).is_none() {
         return true;
     }
-    let Some(info) = mpk_runtime_info(cageid) else { return false };
+    let Some(info) = mpk_running_cage(cageid) else {
+        return false;
+    };
     let mut guard = info.state_lock.lock().unwrap();
     while info.stopped.load(Ordering::Acquire) && !info.killed.load(Ordering::Acquire) {
         guard = info.state_cv.wait(guard).unwrap();
     }
     info.killed.load(Ordering::Acquire)
 }
-
 
 fn invoke_handler_on_cage_stack(
     cageid: u64,
@@ -554,12 +569,15 @@ fn invoke_handler_on_cage_stack(
     #[cfg(target_arch = "x86_64")]
     {
         let os_tid = current_tid();
-        let Some(info) = mpk_runtime_info(cageid) else {
+        let Some(info) = mpk_running_cage(cageid) else {
+            return false;
+        };
+        let Some((image, thread_map)) = info.running() else {
             return false;
         };
 
         let (stack_top, gs_data, fs_base) = {
-            let threads = info.threads.read();
+            let threads = thread_map.read();
             let Some(thread) = threads.get(&os_tid) else {
                 return false;
             };
@@ -571,7 +589,7 @@ fn invoke_handler_on_cage_stack(
                 if addr_in_cage_vmmap(cageid, rsp_before_signal) {
                     resolved_stack_top = rsp_before_signal.saturating_sub(SIGNAL_STACK_RED_ZONE);
                 }
-            } 
+            }
 
             if !gs_data.is_null() {
                 let gs_data = gs_data as *const MPKSupervisorCtxStack;
@@ -582,8 +600,8 @@ fn invoke_handler_on_cage_stack(
                         if context.cage_id == cageid {
                             fs_base = context.fs_base as usize;
                             if resolved_stack_top == 0 && context.rsp != 0 {
-                                resolved_stack_top = (context.rsp as usize)
-                                    .saturating_sub(SIGNAL_STACK_RED_ZONE);
+                                resolved_stack_top =
+                                    (context.rsp as usize).saturating_sub(SIGNAL_STACK_RED_ZONE);
                             }
                             if resolved_stack_top != 0 {
                                 break;
@@ -593,15 +611,13 @@ fn invoke_handler_on_cage_stack(
                 }
             }
 
-
             if resolved_stack_top == 0 {
                 // Here we know:
                 // - we were not on the target cage's stack when the signal occurred
                 // - there is no saved stack pointer on this thread's context stack
                 // => Use the target cage stack top tracked in this thread's MpkCageThreadInfo.
-                resolved_stack_top  = thread.stack_addr.load(Ordering::Acquire);
+                resolved_stack_top = thread.stack_addr.load(Ordering::Acquire);
             }
-
 
             (resolved_stack_top, gs_data, fs_base)
         };
@@ -623,7 +639,8 @@ fn invoke_handler_on_cage_stack(
         let Some(scratch_field) = fs_base.checked_add(scratch_offset) else {
             return false;
         };
-        let Some(scratch_field_end) = scratch_field.checked_add(std::mem::size_of::<usize>()) else {
+        let Some(scratch_field_end) = scratch_field.checked_add(std::mem::size_of::<usize>())
+        else {
             return false;
         };
         if !addr_in_cage_vmmap(cageid, scratch_field)
@@ -639,8 +656,7 @@ fn invoke_handler_on_cage_stack(
                 return false;
             }
 
-            let saved_scratch =
-                std::ptr::read_unaligned(scratch_field as *const usize);
+            let saved_scratch = std::ptr::read_unaligned(scratch_field as *const usize);
             let saved_contexts = [
                 (*gs_data).contexts[current],
                 (*gs_data).contexts[current + 1],
@@ -653,7 +669,7 @@ fn invoke_handler_on_cage_stack(
             (*gs_data).contexts[current + 1].rsp = (stack_top & !0xf) as u64;
             (*gs_data).contexts[current + 1].fs_base = fs_base;
             (*gs_data).contexts[current + 1].pkru_guest_fs_slot.pkru =
-                info.pkru.load(Ordering::Relaxed) as u64;
+                image.pkru as u64;
             crate::lind_mpk::gs_fork::call_with_cage_gs(cageid, || {
                 crate::lind_mpk::trampoline::_call_into_cage_asm(
                     signo as u64,
@@ -706,7 +722,8 @@ pub fn handle_signal(cageid: u64, pre_signal_rsp: Option<usize>) {
             }
         }
         if !invoke_handler_on_cage_stack(cageid, handler, signo, pre_signal_rsp) {
-            let handler_fn: unsafe extern "C" fn(i32) = unsafe { std::mem::transmute(handler as usize) };
+            let handler_fn: unsafe extern "C" fn(i32) =
+                unsafe { std::mem::transmute(handler as usize) };
             unsafe { handler_fn(signo) };
         }
         restorer(cageid);

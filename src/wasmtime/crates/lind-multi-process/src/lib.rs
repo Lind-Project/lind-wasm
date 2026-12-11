@@ -11,6 +11,7 @@ use sysdefs::constants::lind_platform_const::{
     fork_grate_handler_flag_for_child, is_grate_handler_registered, unset_stack_arena_base,
 };
 use sysdefs::constants::syscall_const::{EXEC_SYSCALL, EXIT_SYSCALL, FORK_SYSCALL};
+use sysdefs::constants::fs_const::PAGESHIFT;
 use sysdefs::constants::{Errno, MAX_SHEBANG_DEPTH, MMAP_SYSCALL};
 use sysdefs::lind_debug_panic;
 use sysdefs::lind_log;
@@ -480,6 +481,9 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                         None,
                         VmmapBitWidth::Vmmap32Bit,
                     );
+                    cage::get_cage(child_cageid)
+                        .expect("forked cage disappeared before Wasm entry")
+                        .finish_initialization();
 
                     // update the linker for the child instance, since new linker contains some child-specific defines
                     // e.g. __stack_pointer, __indirect_function_table, etc.
@@ -821,7 +825,7 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                         if let Err(err) = invoke_res {
                             lind_log!(Default, "Child Error: {:?}", err);
                             if crashed_thread_exit(child_cageid, THREAD_START_ID as u64) {
-                                lind_manager.decrement();
+                                lind_manager.cage_exited(1);
                             }
                             return 0;
                         }
@@ -1026,6 +1030,7 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
             let builder = thread::Builder::new()
                 .name(format!("lind-thread-{}", next_tid))
                 .stack_size(thread_stack_size);
+            let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
             builder
                 .spawn(move || {
                     // create a new instance
@@ -1317,6 +1322,14 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                     // 3) Store the vmctx wrapper in the global table for later retrieval during syscalls
                     let rc = set_vmctx_thread(child_cageid as u64, next_tid as u64, vmctx_wrapper);
 
+                    // The creator may exit as soon as clone returns. Keep it
+                    // alive until Core can see this thread, or cage completion
+                    // could be reported while this worker is still starting.
+                    if ready_sender.send(()).is_err() {
+                        lind_log!(Default, "thread creator disappeared during startup");
+                        return -1;
+                    }
+
                     // update the linker for the child instance, since new linker contains some child-specific defines
                     let mut new_child_host = store.data_mut();
                     let new_child_ctx = get_cx(&mut new_child_host);
@@ -1388,7 +1401,10 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                 })
                 .unwrap();
 
-            // loop {}
+            ready_receiver
+                .recv()
+                .map_err(|error| anyhow!("new thread failed before registration: {error}"))?;
+
             // mark the parent to rewind state
             let _ =
                 asyncify_start_rewind_func.call(&mut store, parent_unwind_data_start_usr as i32);
@@ -1527,7 +1543,7 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
             // mirroring the fork-crash cleanup path in fork_call.
             if let Err(ref _e) = ret {
                 if crashed_thread_exit(cloned_cageid as u64, THREAD_START_ID as u64) {
-                    cloned_lind_manager.decrement();
+                    cloned_lind_manager.cage_exited(1);
                 }
                 return Ok(OnCalledAction::Finish(vec![Val::I32(1)]));
             }
@@ -1600,7 +1616,7 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
             // finalizes the cage (zombie, SIGCHLD).
             if lind_if::core().thread_exited(deferred_cageid, deferred_tid as lind_if::ThreadId) {
                 // Decrement the global cage count.
-                deferred_lind_manager.decrement();
+                deferred_lind_manager.cage_exited(code);
             }
 
             return Ok(OnCalledAction::Finish(vec![Val::I32(code)]));
@@ -2309,6 +2325,7 @@ pub fn attach_shared_memory<
     need_init: bool,
     cageid: i32,
     existing_memory: Option<SharedMemory>,
+    initial_cage: bool,
 ) -> Result<()> {
     // The main module is only needed for its engine; the import name the memory is
     // registered under is fixed (see LIND_MEMORY_IMPORT_MODULE / _NAME).
@@ -2382,7 +2399,7 @@ pub fn attach_shared_memory<
         // them. early_init_stack (dylink) and the make_syscall in
         // new_started_impl_with_lind re-establish the required initial regions
         // before any wasm code runs.
-        if reused {
+        if reused && !initial_cage {
             // A reused reservation still carries the previous image's mappings,
             // and `mprotect` alone would only change their permissions: the old
             // pages stay, so the new image would see stale bytes wherever nothing
@@ -2422,18 +2439,26 @@ pub fn attach_shared_memory<
                 ));
             }
         } else {
-            unsafe {
-                libc::mprotect(memory_base as *mut libc::c_void, 1usize << 32, PROT_NONE);
+            if unsafe {
+                libc::mprotect(memory_base as *mut libc::c_void, 1usize << 32, PROT_NONE)
+            } != 0 {
+                return Err(anyhow!(
+                    "failed to protect linear memory of cage {}: {}",
+                    cageid,
+                    std::io::Error::last_os_error(),
+                ));
             }
         }
 
-        cage::init_vmmap(
-            cageid as u64,
-            memory_base as usize,
-            0,
-            None,
-            VmmapBitWidth::Vmmap32Bit,
-        );
+        if !initial_cage {
+            cage::init_vmmap(
+                cageid as u64,
+                memory_base as usize,
+                0,
+                None,
+                VmmapBitWidth::Vmmap32Bit,
+            );
+        }
     }
     linker.define(
         &store,

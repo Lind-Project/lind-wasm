@@ -160,6 +160,8 @@ For the cross cage accessors it is expected that they use copy_data_between_cage
 ## 4. Lind → Runtime: cage lifecycle
 
 ```Rust
+InitRuntime(args: LindInitRuntimeArgs) -> LindResult<()>
+
 InitCage(
     cageId: CageId,
     exePath: str,
@@ -174,11 +176,28 @@ DuplicateCage(cageId: CageId, newCageId: CageId) -> LindResult<()>
 TerminateCage(cageId: CageId) -> LindResult<>
 ```
 
+### InitRuntime
+
+Initialize runtime-wide facilities before reserving cage memory. Boot passes
+the same cage manager to every runtime, along with runtime-wide configuration.
+The Wasm and MPK implementations reject repeated initialization with `EBUSY`.
+The LFI implementation currently needs no runtime-wide setup.
+
 ### InitCage
 
-Initialize a new cage image without creating an initial guest thread. Core first creates the cage record and associates its runtime. Inside `InitCage`, the runtime establishes enough metadata to support its mapping hook before requesting the address-space reservation through Lind/3i using `DoMmap(..., isReservation = true)`. No pre-reserved `memStart`/`memLength` is supplied. All cage address-space changes during loading go through Lind/3i.
+Initialize a new cage image without creating an initial guest thread. For an
+initial cage, Core creates the cage record, associates its runtime, reserves
+the address space using `DoMmap(..., isReservation = true)`, and initializes
+the vmmap before calling `InitCage`. No pre-reserved `memStart`/`memLength` is
+passed in the initialization arguments. Cage address-space changes during
+loading go through Lind/3i.
 
-`LindInitArgs` is a provisional placeholder for arguments, environment, entry configuration, and necessary initial execution settings. Any user pointers passed as part of this struct carry their owning cage ID.
+`LindInitArgs` carries argument and environment vectors plus optional
+image-specific executable bytes, preloads, and worker stack size. Any user
+pointers passed as part of this struct carry their owning cage ID. Initial
+Wasm cages require image options; a staged Wasm exec without options inherits
+the existing configuration, while explicitly supplied staged options are not
+implemented.
 
 `isStaging = true` prepares an image for exec under an internal identity. Staging is not a waitable process, cannot execute guest code or publish child relationships, and cannot replace target resources during preparation. `InitCage` does not replace an existing live image in place; exec uses `ApplyStagingCage`.
 

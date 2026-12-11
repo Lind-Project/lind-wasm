@@ -213,6 +213,9 @@ pub struct Cage {
     pub child_num: AtomicU64,
     // vmmap represents the virtual memory mapping for this cage. More details on `memory::vmmap`
     pub vmmap: RwLock<Vmmap>,
+    /// True until the cage is first entered. Transitions are synchronized with vmmap operations.
+    /// FIXME: This flag is still a hack. A proper state field would be more appropriate
+    pub is_initializing: AtomicBool,
     // final_exit_status stores the terminal status of the cage once a
     // termination condition has been determined.
     //
@@ -299,12 +302,19 @@ impl Cage {
             wait_cond: Condvar::new(),
             child_num: AtomicU64::new(0),
             vmmap: RwLock::new(Vmmap::new()),
+            is_initializing: AtomicBool::new(true),
             final_exit_status: RwLock::new(None),
             exit_group_initiated: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
             grate_inflight: AtomicU64::new(0),
             runtime_type: AtomicU64::new(runtime_type),
         }
+    }
+
+    /// End initialization before entering guest code.
+    pub fn finish_initialization(&self) {
+        let _vmmap = self.vmmap.write();
+        self.is_initializing.store(false, Ordering::Release);
     }
 }
 

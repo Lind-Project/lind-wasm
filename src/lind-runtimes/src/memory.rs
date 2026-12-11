@@ -1,4 +1,19 @@
-use lind_if::{Errno, HostAddress, LindError, LindMprotectArgs, LindMunmapArgs, LindResult};
+use lind_if::{
+    Errno, HostAddress, LindError, LindMmapArgs, LindMprotectArgs, LindMunmapArgs, LindResult,
+};
+
+pub(crate) fn validate_reservation(args: &LindMmapArgs, length: u64) -> LindResult<()> {
+    if args.address != 0
+        || args.length != length
+        || args.prot != libc::PROT_NONE
+        || args.flags != (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS)
+        || args.fd != -1
+        || args.offset != 0
+    {
+        return Err(LindError::Other(Errno::EINVAL));
+    }
+    Ok(())
+}
 
 pub(crate) fn last_error() -> LindError {
     let errno = std::io::Error::last_os_error()

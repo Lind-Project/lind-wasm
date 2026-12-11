@@ -73,6 +73,8 @@ pub const RUNTIME_TYPE_WASMTIME: u64 = 1;
 /// environment. Assigned to cages running native `.so` code isolated via
 /// Intel MPK rather than as Wasm guests.
 pub const RUNTIME_TYPE_MPK: u64 = 2;
+/// Runtime identifier for verified native programs executed by LFI.
+pub const RUNTIME_TYPE_LFI: u64 = 3;
 /// Logical target Cage ID representing the **3i control layer itself**.
 ///
 /// This constant is a *virtual target identifier* used to route calls

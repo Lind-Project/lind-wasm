@@ -24,28 +24,27 @@
 //! their stacks from the root's arena and alias every ancestor's stack. The
 //! root's memory stays mapped until every member of its family has exited.
 
-
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cage::{get_cage, lind_signal_init, Vmmap, VmmapOps};
+use cage::{Vmmap, VmmapOps, get_cage, lind_signal_init};
 use libc::{c_void, pid_t};
 use sysdefs::constants::fs_const::{MAP_SHARED, PAGESHIFT, PROT_NONE, PROT_READ, PROT_WRITE};
 use threei::threei_const;
 
-use crate::lind_mpk::pkeys;
-use crate::lind_mpk::execute::{
-    current_tid, mmap_aligned_cage_memory, CAGE_STACK_GUARD, CAGE_STACK_SIZE, MPK_MEMORY_SIZE,
-};
-use crate::lind_mpk::syscalls::{
-    current_pointer_guard, relocate_cloned_contexts,
-    relocate_mangled_stack_pointer, MpkJumpBuffer, LIND_MANAGER, MPK_EPOCH,
-};
 use crate::lind_mpk::RuntimeInfo::{
+    LIND_MPK_MAX_CONTEXTS, MPKSupervisorCtxStack, MpkCageThreadInfo, MpkThreadInfo, MpkImage,
     allocate_context_pages, current_context_stack, current_ctx_stack, guest_sandbox_offset,
-    guest_tcb_size, mpk_runtime_info, parent_stack_offset, set_mpk_runtime_info, MPKRuntimeInfo, MPKSupervisorCtxStack,
-    MpkCageThreadInfo, MpkThreadInfo, LIND_MPK_MAX_CONTEXTS,
+    guest_tcb_size, mpk_running_cage, parent_stack_offset, insert_forked_mpk_cage,
+};
+use crate::lind_mpk::execute::{
+    CAGE_STACK_GUARD, CAGE_STACK_SIZE, MPK_MEMORY_SIZE, current_tid, mmap_aligned_cage_memory,
+};
+use crate::lind_mpk::pkeys;
+use crate::lind_mpk::syscalls::{
+    LIND_MANAGER, MPK_EPOCH, MpkJumpBuffer, current_pointer_guard, relocate_cloned_contexts,
+    relocate_mangled_stack_pointer,
 };
 
 const PAGE_SIZE: usize = 1 << PAGESHIFT;
@@ -159,7 +158,11 @@ impl Registry {
     /// exits or execs.
     fn release(&mut self, cage_id: u64, base: usize) -> Vec<MemoryOp> {
         let mut ops = Vec::new();
-        if self.cages.get(&cage_id).is_some_and(|cage| cage.region_base == base) {
+        if self
+            .cages
+            .get(&cage_id)
+            .is_some_and(|cage| cage.region_base == base)
+        {
             // The aliases of the cage's thread stacks go with its reservation.
             let thread_stacks: Vec<usize> = self
                 .thread_stacks
@@ -170,7 +173,10 @@ impl Registry {
             for lo in thread_stacks {
                 let stack = self.thread_stacks.remove(&lo).unwrap();
                 self.free_slot(stack.root_base, stack.slot);
-                ops.push(MemoryOp::Reserve(slot_addr(stack.root_base, stack.slot), STACK_SLOT_SIZE));
+                ops.push(MemoryOp::Reserve(
+                    slot_addr(stack.root_base, stack.slot),
+                    STACK_SLOT_SIZE,
+                ));
             }
             let cage = self.cages.remove(&cage_id).unwrap();
             ops.push(MemoryOp::Unmap(base, CAGE_RESERVATION_SIZE));
@@ -184,11 +190,18 @@ impl Registry {
                 self.families.remove(&cage.root_base);
                 ops.push(MemoryOp::Unmap(cage.root_base, CAGE_RESERVATION_SIZE));
             } else {
-                ops.push(MemoryOp::Reserve(slot_addr(cage.root_base, cage.slot), STACK_SLOT_SIZE));
+                ops.push(MemoryOp::Reserve(
+                    slot_addr(cage.root_base, cage.slot),
+                    STACK_SLOT_SIZE,
+                ));
             }
             return ops;
         }
-        if let Some(family) = self.families.get_mut(&base).filter(|family| family.root_alive) {
+        if let Some(family) = self
+            .families
+            .get_mut(&base)
+            .filter(|family| family.root_alive)
+        {
             family.root_alive = false;
             family.members -= 1;
             if family.members == 0 {
@@ -237,7 +250,10 @@ fn apply_memory_ops(ops: Vec<MemoryOp>) {
                         addr,
                         len,
                         libc::PROT_NONE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                        libc::MAP_PRIVATE
+                            | libc::MAP_ANONYMOUS
+                            | libc::MAP_NORESERVE
+                            | libc::MAP_FIXED,
                         -1,
                         0,
                     )
@@ -287,7 +303,11 @@ pub(super) fn forget_guest_stack(tid: pid_t) {
     let Some((lo, _)) = guest_stacks().lock().unwrap().remove(&tid) else {
         return;
     };
-    cleanup_registry(registry(), |registry| registry.release_thread_stack(lo), apply_memory_ops);
+    cleanup_registry(
+        registry(),
+        |registry| registry.release_thread_stack(lo),
+        apply_memory_ops,
+    );
 }
 
 /// Whether `cage_id` was created by GS fork (and has not exec'd since).
@@ -299,13 +319,22 @@ pub(super) fn is_gs_forked_cage(cage_id: u64) -> bool {
 /// or execs. Memory still needed by a fork family is kept until its last
 /// member is gone.
 pub(super) fn release_cage_memory(cage_id: u64, base: usize) {
-    cleanup_registry(registry(), |registry| registry.release(cage_id, base), apply_memory_ops);
+    cleanup_registry(
+        registry(),
+        |registry| registry.release(cage_id, base),
+        apply_memory_ops,
+    );
 }
 
 /// Sandbox offset (GS base) of `cage_id`: `region_base - root_base` for a
 /// GS-forked cage, 0 otherwise.
 pub(super) fn cage_gs_offset(cage_id: u64) -> usize {
-    registry().lock().unwrap().cages.get(&cage_id).map_or(0, |cage| cage.offset)
+    registry()
+        .lock()
+        .unwrap()
+        .cages
+        .get(&cage_id)
+        .map_or(0, |cage| cage.offset)
 }
 
 /// GS base of the guest code the supervisor returns to on `stack`: the
@@ -356,7 +385,11 @@ pub(super) struct GsThread {
 /// RSP-relative accesses are not GS-prefixed, so the stack is real memory in
 /// an arena slot, aliased at `+ X` for GS-relative accesses through pointers
 /// to it; the guest-allocated stack is not used. Returns `None` for other cages.
-pub(super) fn prepare_thread(cage_id: u64, tls: usize, stack_size: usize) -> anyhow::Result<Option<GsThread>> {
+pub(super) fn prepare_thread(
+    cage_id: u64,
+    tls: usize,
+    stack_size: usize,
+) -> anyhow::Result<Option<GsThread>> {
     let (root_base, region_base, offset, slot) = {
         let mut registry = registry().lock().unwrap();
         let Some(cage) = registry.cages.get(&cage_id) else {
@@ -368,7 +401,9 @@ pub(super) fn prepare_thread(cage_id: u64, tls: usize, stack_size: usize) -> any
             .ok_or_else(|| anyhow::anyhow!("no free stack slot in the arena of {root_base:#x}"))?;
         (root_base, region_base, offset, slot)
     };
-    let stack_size = stack_size.next_multiple_of(PAGE_SIZE).clamp(PAGE_SIZE, CAGE_STACK_SIZE);
+    let stack_size = stack_size
+        .next_multiple_of(PAGE_SIZE)
+        .clamp(PAGE_SIZE, CAGE_STACK_SIZE);
     let stack_lo = slot_stack_lo(root_base, slot, stack_size);
     let result = (|| {
         let sandbox_offset_field = guest_sandbox_offset()?;
@@ -388,15 +423,25 @@ pub(super) fn prepare_thread(cage_id: u64, tls: usize, stack_size: usize) -> any
         Ok(fs_base)
     })();
     let mut registry = registry().lock().unwrap();
-    registry
-        .thread_stacks
-        .insert(stack_lo, ThreadStack { cage_id, root_base, slot, offset });
+    registry.thread_stacks.insert(
+        stack_lo,
+        ThreadStack {
+            cage_id,
+            root_base,
+            slot,
+            offset,
+        },
+    );
     match result {
         Ok(fs_base) => {
             gs_debug(format!(
                 "cage {cage_id}: thread FS {tls:#x} -> {fs_base:#x}, stack {stack_lo:#x}+{stack_size:#x} (slot {slot})"
             ));
-            Ok(Some(GsThread { fs_base, stack_lo, stack_size }))
+            Ok(Some(GsThread {
+                fs_base,
+                stack_lo,
+                stack_size,
+            }))
         }
         Err(error) => {
             let ops = registry.release_thread_stack(stack_lo);
@@ -435,8 +480,14 @@ pub(super) fn set_gs_base(value: usize) {
 /// Reads `buf.len()` bytes at `addr` of this process without faulting.
 /// Returns the number of bytes read (0 if the first page is inaccessible).
 fn read_own_memory(addr: usize, buf: &mut [u8]) -> usize {
-    let local = libc::iovec { iov_base: buf.as_mut_ptr() as *mut c_void, iov_len: buf.len() };
-    let remote = libc::iovec { iov_base: addr as *mut c_void, iov_len: buf.len() };
+    let local = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut c_void,
+        iov_len: buf.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: addr as *mut c_void,
+        iov_len: buf.len(),
+    };
     let ret = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
     if ret < 0 { 0 } else { ret as usize }
 }
@@ -527,7 +578,12 @@ fn duplicate_cage_memory(vmmap: &Vmmap, delta: usize) -> anyhow::Result<()> {
 }
 
 /// Maps `fd` read/write at `addr`, tagged with `pkey` when MPK is enabled.
-fn map_shared_fixed(fd: libc::c_int, addr: usize, len: usize, pkey: Option<u32>) -> anyhow::Result<()> {
+fn map_shared_fixed(
+    fd: libc::c_int,
+    addr: usize,
+    len: usize,
+    pkey: Option<u32>,
+) -> anyhow::Result<()> {
     let prot = libc::PROT_READ | libc::PROT_WRITE;
     let flags = libc::MAP_SHARED | libc::MAP_FIXED;
     let ret = if let Some(key) = pkey {
@@ -537,7 +593,10 @@ fn map_shared_fixed(fd: libc::c_int, addr: usize, len: usize, pkey: Option<u32>)
         unsafe { libc::mmap(addr as *mut c_void, len, prot, flags, fd, 0) as usize }
     };
     if ret != addr {
-        anyhow::bail!("mapping child stack at {addr:#x} failed: {}", std::io::Error::last_os_error());
+        anyhow::bail!(
+            "mapping child stack at {addr:#x} failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     Ok(())
 }
@@ -581,17 +640,27 @@ fn create_aliased_stack(
 ) -> anyhow::Result<()> {
     let fd = unsafe { libc::memfd_create(c"lind-gs-fork-stack".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
-        anyhow::bail!("memfd_create for child stack failed: {}", std::io::Error::last_os_error());
+        anyhow::bail!(
+            "memfd_create for child stack failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let result = (|| {
         if unsafe { libc::ftruncate(fd, stack_size as libc::off_t) } != 0 {
-            anyhow::bail!("ftruncate of child stack failed: {}", std::io::Error::last_os_error());
+            anyhow::bail!(
+                "ftruncate of child stack failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
         map_shared_fixed(fd, real_lo, stack_size, pkey)?;
         let child_end = child_base + CAGE_RESERVATION_SIZE;
         for view in views {
             let alias = view.wrapping_add(offset);
-            if alias < child_base || alias.checked_add(stack_size).is_none_or(|end| end > child_end) {
+            if alias < child_base
+                || alias
+                    .checked_add(stack_size)
+                    .is_none_or(|end| end > child_end)
+            {
                 anyhow::bail!(
                     "stack alias {alias:#x} for {view:#x} is outside the child reservation {child_base:#x}..{child_end:#x}"
                 );
@@ -647,7 +716,9 @@ fn retarget_parent_contexts(
 /// Most recent guest context of `cage_id` below the current supervisor context.
 fn caller_context_index(stack: &MPKSupervisorCtxStack, cage_id: u64) -> Option<usize> {
     let current = stack.current_context.min(LIND_MPK_MAX_CONTEXTS);
-    (0..current).rev().find(|&i| stack.contexts[i].cage_id == cage_id)
+    (0..current)
+        .rev()
+        .find(|&i| stack.contexts[i].cage_id == cage_id)
 }
 
 /// Guest stack `(lo, size)` of the forking thread, containing `rsp`.
@@ -658,7 +729,9 @@ fn parent_guest_stack(parent: u64, rsp: usize, vmmap: &Vmmap) -> anyhow::Result<
         return if contains(stack) {
             Ok(stack)
         } else {
-            Err(anyhow::anyhow!("guest rsp {rsp:#x} is not on the stack of forked cage {parent}"))
+            Err(anyhow::anyhow!(
+                "guest rsp {rsp:#x} is not on the stack of forked cage {parent}"
+            ))
         };
     }
     if let Some(stack) = guest_stacks().lock().unwrap().get(&current_tid()).copied() {
@@ -669,7 +742,10 @@ fn parent_guest_stack(parent: u64, rsp: usize, vmmap: &Vmmap) -> anyhow::Result<
     let entry = vmmap
         .find_page(vmmap.sys_to_page_num(rsp))
         .ok_or_else(|| anyhow::anyhow!("guest rsp {rsp:#x} is not in the parent's memory"))?;
-    Ok((vmmap.page_num_to_sys(entry.page_num), entry.npages << PAGESHIFT))
+    Ok((
+        vmmap.page_num_to_sys(entry.page_num),
+        entry.npages << PAGESHIFT,
+    ))
 }
 
 // ── Fork ────────────────────────────────────────────────────────────────────
@@ -737,7 +813,13 @@ pub(super) fn gs_fork(
     child_thread_id: u32,
     child_result: i64,
 ) -> i32 {
-    match gs_fork_inner(parent_cageid, child_cageid, jump_buffer, child_thread_id, child_result) {
+    match gs_fork_inner(
+        parent_cageid,
+        child_cageid,
+        jump_buffer,
+        child_thread_id,
+        child_result,
+    ) {
         Ok(child) => child as i32,
         Err(error) => {
             eprintln!("[lind-mpk] gs-fork of cage {parent_cageid} failed: {error:#}");
@@ -762,18 +844,19 @@ fn gs_fork_inner(
         .ok_or_else(|| anyhow::anyhow!("child cage {child_cageid} not found"))?;
 
     let (parent_base, dl_allocate_tls, parent_thread) = {
-        let mpk = mpk_runtime_info(parent_cageid)
-            .ok_or_else(|| anyhow::anyhow!("parent cage has no MPKRuntimeInfo"))?;
-        if mpk.pid != 0 || mpk.memory_base.is_null() {
+        let mpk = mpk_running_cage(parent_cageid)
+            .ok_or_else(|| anyhow::anyhow!("parent cage has no MPK cage state"))?;
+        let (image, threads) = mpk.running()
+            .ok_or_else(|| anyhow::anyhow!("parent MPK cage is not running"))?;
+        if image.pid != 0 || image.memory_base.is_null() {
             anyhow::bail!("parent cage does not run in the lind process");
         }
-        let thread = mpk
-            .threads
+        let thread = threads
             .read()
             .get(&current_tid())
             .map(|thread| Arc::clone(&thread.thread_info))
             .ok_or_else(|| anyhow::anyhow!("forking thread is not registered"))?;
-        (mpk.memory_base as usize, mpk.dl_allocate_tls, thread)
+        (image.memory_base as usize, image.dl_allocate_tls, thread)
     };
     if parent_thread.gs_data.is_null() || parent_thread.supervisor_stack_size == 0 {
         anyhow::bail!("forking thread has no supervisor context");
@@ -781,8 +864,9 @@ fn gs_fork_inner(
     let launch_sender = prepare_child_thread()?;
     let context_stack = current_context_stack();
     let (caller_index, caller) = unsafe {
-        let index = caller_context_index(&*context_stack, parent_cageid)
-            .ok_or_else(|| anyhow::anyhow!("no guest context of the parent on the context stack"))?;
+        let index = caller_context_index(&*context_stack, parent_cageid).ok_or_else(|| {
+            anyhow::anyhow!("no guest context of the parent on the context stack")
+        })?;
         (index, (*context_stack).contexts[index])
     };
     let resume_context = caller_index + 1;
@@ -800,13 +884,17 @@ fn gs_fork_inner(
     if stack_size == 0 || stack_size % PAGE_SIZE != 0 || stack_size > CAGE_STACK_SIZE {
         anyhow::bail!("unsupported guest stack size {stack_size:#x}");
     }
-    let (root_base, mut ancestor_stacks) = match registry().lock().unwrap().cages.get(&parent_cageid) {
-        Some(parent) => (parent.root_base, parent.ancestor_stacks.clone()),
-        None => (parent_base, Vec::new()),
-    };
+    let (root_base, mut ancestor_stacks) =
+        match registry().lock().unwrap().cages.get(&parent_cageid) {
+            Some(parent) => (parent.root_base, parent.ancestor_stacks.clone()),
+            None => (parent_base, Vec::new()),
+        };
     ancestor_stacks.push(parent_stack_lo);
 
-    let mut cleanup = ForkCleanup { child_region: None, slot: None };
+    let mut cleanup = ForkCleanup {
+        child_region: None,
+        slot: None,
+    };
     let child_base = mmap_aligned_cage_memory()? as usize;
     cleanup.child_region = Some(child_base);
     let slot = registry()
@@ -843,8 +931,20 @@ fn gs_fork_inner(
     };
     drop(parent_vmmap);
     let copy_lo = (guest_rsp.saturating_sub(RED_ZONE) & !(PAGE_SIZE - 1)).max(parent_stack_lo);
-    let views: Vec<usize> = ancestor_stacks.iter().copied().chain(std::iter::once(stack_lo)).collect();
-    create_child_stack(parent_stack, copy_lo, stack_lo, &views, gs_offset, child_base, child_pkey)?;
+    let views: Vec<usize> = ancestor_stacks
+        .iter()
+        .copied()
+        .chain(std::iter::once(stack_lo))
+        .collect();
+    create_child_stack(
+        parent_stack,
+        copy_lo,
+        stack_lo,
+        &views,
+        gs_offset,
+        child_base,
+        child_pkey,
+    )?;
 
     // ── Supervisor state of the child thread ──
     let (context_pages, context_pages_size, new_gs_data) = allocate_context_pages()?;
@@ -861,7 +961,10 @@ fn gs_fork_inner(
     };
     if new_supervisor_stack == libc::MAP_FAILED {
         unsafe { libc::munmap(context_pages as *mut c_void, context_pages_size) };
-        anyhow::bail!("mmap for child supervisor stack failed: {}", std::io::Error::last_os_error());
+        anyhow::bail!(
+            "mmap for child supervisor stack failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let thread_info = Arc::new(MpkThreadInfo {
         gs_data: new_gs_data,
@@ -899,7 +1002,9 @@ fn gs_fork_inner(
     let field = child_fs.wrapping_add(sandbox_offset_field);
     let parent_stack_field = child_fs.wrapping_add(parent_stack_offset_field);
     if child_fs < child_base
-        || field.checked_add(size_of::<usize>()).is_none_or(|end| end > child_base + MPK_MEMORY_SIZE)
+        || field
+            .checked_add(size_of::<usize>())
+            .is_none_or(|end| end > child_base + MPK_MEMORY_SIZE)
         || sandbox_offset_field + size_of::<usize>() > tcb_size
         || parent_stack_field
             .checked_add(size_of::<usize>())
@@ -926,22 +1031,24 @@ fn gs_fork_inner(
     *child_cage.vmmap.write() = child_vmmap;
     child_cage.signalhandler.clear();
     for entry in parent_cage.signalhandler.iter() {
-        child_cage.signalhandler.insert(*entry.key(), *entry.value());
+        child_cage
+            .signalhandler
+            .insert(*entry.key(), *entry.value());
     }
-    child_cage
-        .sigset
-        .store(parent_cage.sigset.load(Ordering::Relaxed), Ordering::Relaxed);
-    let child_info = MPKRuntimeInfo::new(
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        dl_allocate_tls,
-        0,
-        child_base as *mut c_void,
-        MPK_MEMORY_SIZE,
-        None,
+    child_cage.sigset.store(
+        parent_cage.sigset.load(Ordering::Relaxed),
+        Ordering::Relaxed,
     );
-    child_info.pkru.store(child_pkru, Ordering::Relaxed);
-    set_mpk_runtime_info(child_cageid, child_info);
+    let child_image = MpkImage {
+        loader_cage_handle: std::ptr::null_mut(),
+        loader_libc_handle: std::ptr::null_mut(),
+        dl_allocate_tls,
+        pid: 0,
+        memory_base: child_base as *mut c_void,
+        memory_size: MPK_MEMORY_SIZE,
+        pkru: child_pkru,
+    };
+    insert_forked_mpk_cage(child_cageid, child_image)?;
     crate::lind_mpk::signals::register_mpk_memory_region(child_cageid, child_base, MPK_MEMORY_SIZE);
     child_cage
         .runtime_type
@@ -992,7 +1099,9 @@ fn gs_fork_inner(
     let child_tid = tid_receiver
         .recv()
         .map_err(|_| anyhow::anyhow!("child thread exited before reporting its tid"))?;
-    gs_debug(format!("cage {child_cageid} runs on host thread {child_tid}"));
+    gs_debug(format!(
+        "cage {child_cageid} runs on host thread {child_tid}"
+    ));
     Ok(child_cageid)
 }
 
@@ -1044,7 +1153,12 @@ extern "C" fn gs_fork_prepare_child(launch: *mut c_void, exit_stack: usize) -> C
     let gs_data = thread_info.gs_data;
     unsafe { (*gs_data).os_tid = tid as u64 };
     current_ctx_stack.set(gs_data);
-    lind_signal_init(launch.child_cageid, MPK_EPOCH.as_ptr(), launch.child_thread_id as i32, true);
+    lind_signal_init(
+        launch.child_cageid,
+        MPK_EPOCH.as_ptr(),
+        launch.child_thread_id as i32,
+        true,
+    );
     super::syscalls::set_guest_fork_result(launch.child_result);
     record_guest_stack(tid, launch.stack_lo, launch.stack_size);
     let _ = launch.tid_sender.send(tid);
@@ -1068,20 +1182,27 @@ extern "C" fn gs_fork_prepare_child(launch: *mut c_void, exit_stack: usize) -> C
         if let Err(error) = cage_info.allocate_grate_stack() {
             panic!("gs-fork: stack allocation in cage {cage_id} failed: {error}");
         }
-        let Some(mpk_info) = mpk_runtime_info(cage_id) else {
-            panic!("gs-fork: cage {cage_id} has no MPKRuntimeInfo");
+        let Some(mpk_info) = mpk_running_cage(cage_id) else {
+            panic!("gs-fork: cage {cage_id} has no MPK cage state");
         };
+        let (image, threads) = mpk_info.running()
+            .expect("gs-fork: cage stopped running during thread setup");
         let result = if cage_id == launch.child_cageid {
             cage_info.fs_base = launch.child_fs;
-            thread_info.alias_context_stack(cage_id, launch.child_fs, launch.child_base, MPK_MEMORY_SIZE)
+            thread_info.alias_context_stack(
+                cage_id,
+                launch.child_fs,
+                launch.child_base,
+                MPK_MEMORY_SIZE,
+            )
         } else {
-            cage_info.initialize_grate_tls(&mpk_info)
+            cage_info.initialize_grate_tls(&image)
         };
         if let Err(error) = result {
             panic!("gs-fork: TLS setup in cage {cage_id} failed: {error}");
         }
         cage_fs_bases.insert(cage_id, cage_info.fs_base);
-        mpk_info.threads.write().insert(tid, cage_info);
+        threads.write().insert(tid, cage_info);
     }
 
     let new_stack_base = thread_info.supervisor_stack_base;
@@ -1105,11 +1226,32 @@ extern "C" fn gs_fork_prepare_child(launch: *mut c_void, exit_stack: usize) -> C
         let child_pointer_guard = current_pointer_guard();
         let stack_delta = new_stack_base as isize - old_stack_base as isize;
         let buffer = &mut *copied_jump_buffer;
-        buffer.rsp = relocate_mangled_stack_pointer(buffer.rsp, stack_delta, launch.parent_pointer_guard, child_pointer_guard);
-        buffer.rbp = relocate_mangled_stack_pointer(buffer.rbp, stack_delta, launch.parent_pointer_guard, child_pointer_guard);
-        buffer.rip = relocate_mangled_stack_pointer(buffer.rip, 0, launch.parent_pointer_guard, child_pointer_guard);
+        buffer.rsp = relocate_mangled_stack_pointer(
+            buffer.rsp,
+            stack_delta,
+            launch.parent_pointer_guard,
+            child_pointer_guard,
+        );
+        buffer.rbp = relocate_mangled_stack_pointer(
+            buffer.rbp,
+            stack_delta,
+            launch.parent_pointer_guard,
+            child_pointer_guard,
+        );
+        buffer.rip = relocate_mangled_stack_pointer(
+            buffer.rip,
+            0,
+            launch.parent_pointer_guard,
+            child_pointer_guard,
+        );
     }
-    ChildResume { jump_buffer: copied_jump_buffer, gs_offset }
+    get_cage(launch.child_cageid)
+        .expect("forked cage disappeared before MPK entry")
+        .finish_initialization();
+    ChildResume {
+        jump_buffer: copied_jump_buffer,
+        gs_offset,
+    }
 }
 
 unsafe extern "C" {
@@ -1140,7 +1282,10 @@ mod tests {
         assert_eq!(STACK_SLOTS, 127);
         let last_end = slot_addr(ROOT, STACK_SLOTS - 1) + STACK_SLOT_SIZE;
         assert!(last_end <= ROOT + CAGE_RESERVATION_SIZE);
-        assert_eq!(slot_stack_lo(ROOT, 0, CAGE_STACK_SIZE), ROOT + MPK_MEMORY_SIZE + CAGE_STACK_GUARD);
+        assert_eq!(
+            slot_stack_lo(ROOT, 0, CAGE_STACK_SIZE),
+            ROOT + MPK_MEMORY_SIZE + CAGE_STACK_GUARD
+        );
     }
 
     #[test]
@@ -1160,7 +1305,10 @@ mod tests {
     #[test]
     fn unrelated_cage_memory_is_unmapped_directly() {
         let mut registry = Registry::default();
-        assert_eq!(registry.release(1, ROOT), vec![MemoryOp::Unmap(ROOT, CAGE_RESERVATION_SIZE)]);
+        assert_eq!(
+            registry.release(1, ROOT),
+            vec![MemoryOp::Unmap(ROOT, CAGE_RESERVATION_SIZE)]
+        );
     }
 
     #[test]
@@ -1196,7 +1344,10 @@ mod tests {
             ]
         );
         assert_eq!(registry.alloc_slot(ROOT), Some(slot));
-        assert_eq!(registry.release(1, ROOT), vec![MemoryOp::Unmap(ROOT, CAGE_RESERVATION_SIZE)]);
+        assert_eq!(
+            registry.release(1, ROOT),
+            vec![MemoryOp::Unmap(ROOT, CAGE_RESERVATION_SIZE)]
+        );
     }
 
     #[test]
@@ -1209,7 +1360,15 @@ mod tests {
         let add_thread = |registry: &mut Registry| {
             let thread_slot = registry.alloc_slot(ROOT).unwrap();
             let lo = slot_stack_lo(ROOT, thread_slot, CAGE_STACK_SIZE);
-            registry.thread_stacks.insert(lo, ThreadStack { cage_id: 2, root_base: ROOT, slot: thread_slot, offset });
+            registry.thread_stacks.insert(
+                lo,
+                ThreadStack {
+                    cage_id: 2,
+                    root_base: ROOT,
+                    slot: thread_slot,
+                    offset,
+                },
+            );
             (lo, thread_slot)
         };
         let (exiting, exiting_slot) = add_thread(&mut registry);
@@ -1242,12 +1401,15 @@ mod tests {
         let mut state = Registry::default();
         let slot = state.alloc_slot(ROOT).unwrap();
         let lo = slot_stack_lo(ROOT, slot, CAGE_STACK_SIZE);
-        state.thread_stacks.insert(lo, ThreadStack {
-            cage_id: 2,
-            root_base: ROOT,
-            slot,
-            offset: CAGE_RESERVATION_SIZE,
-        });
+        state.thread_stacks.insert(
+            lo,
+            ThreadStack {
+                cage_id: 2,
+                root_base: ROOT,
+                slot,
+                offset: CAGE_RESERVATION_SIZE,
+            },
+        );
         let registry = Arc::new(Mutex::new(state));
         let worker_registry = Arc::clone(&registry);
         let (started_sender, started_receiver) = std::sync::mpsc::sync_channel(1);
@@ -1265,7 +1427,10 @@ mod tests {
         });
 
         started_receiver.recv().unwrap();
-        assert!(matches!(registry.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        assert!(matches!(
+            registry.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
         finish_sender.send(()).unwrap();
         worker.join().unwrap();
         assert_eq!(registry.lock().unwrap().alloc_slot(ROOT), Some(slot));
@@ -1276,7 +1441,11 @@ mod tests {
         const FORKED: u64 = u64::MAX - 7;
         const GRATE: u64 = u64::MAX - 8;
         let offset = 3 * CAGE_RESERVATION_SIZE;
-        registry().lock().unwrap().cages.insert(FORKED, forked(ROOT, ROOT + offset, 0));
+        registry()
+            .lock()
+            .unwrap()
+            .cages
+            .insert(FORKED, forked(ROOT, ROOT + offset, 0));
 
         let mut stack = MPKSupervisorCtxStack::new(0, InterposeHandlers::default());
         stack.contexts[0].cage_id = FORKED;
@@ -1294,7 +1463,9 @@ mod tests {
         set_gs_base(offset);
         let read_gs = || {
             let gs: usize;
-            unsafe { std::arch::asm!("rdgsbase {}", out(reg) gs, options(nostack, preserves_flags)) };
+            unsafe {
+                std::arch::asm!("rdgsbase {}", out(reg) gs, options(nostack, preserves_flags))
+            };
             gs
         };
         assert_eq!(call_with_cage_gs(GRATE, read_gs), 0);
@@ -1315,8 +1486,14 @@ mod tests {
 
         assert_eq!(registry.release(2, child).len(), 2);
         // After exec the cage owns plain memory again.
-        assert_eq!(registry.release(2, new_memory), vec![MemoryOp::Unmap(new_memory, CAGE_RESERVATION_SIZE)]);
-        assert_eq!(registry.release(1, ROOT), vec![MemoryOp::Unmap(ROOT, CAGE_RESERVATION_SIZE)]);
+        assert_eq!(
+            registry.release(2, new_memory),
+            vec![MemoryOp::Unmap(new_memory, CAGE_RESERVATION_SIZE)]
+        );
+        assert_eq!(
+            registry.release(1, ROOT),
+            vec![MemoryOp::Unmap(ROOT, CAGE_RESERVATION_SIZE)]
+        );
     }
 
     #[test]
@@ -1325,14 +1502,48 @@ mod tests {
         stack.current_context = 3;
         let region = (0x10_0000_0000, 0x11_0000_0000);
         let guest_stack = (0x10_8000_0000, 0x10_8080_0000);
-        stack.contexts[0] = MPKSupervisorContext { rsp: 0x10_807f_f000, fs_base: 0x10_2000_0000, cage_id: 1, ..Default::default() };
+        stack.contexts[0] = MPKSupervisorContext {
+            rsp: 0x10_807f_f000,
+            fs_base: 0x10_2000_0000,
+            cage_id: 1,
+            ..Default::default()
+        };
         // A grate context and the supervisor stay untouched.
-        stack.contexts[1] = MPKSupervisorContext { rsp: 0x20_0000_1000, fs_base: 0x20_0000_0000, cage_id: 7, ..Default::default() };
-        stack.contexts[2] = MPKSupervisorContext { rsp: 0x10_3000_0000, fs_base: 0x10_2000_0000, cage_id: 1, ..Default::default() };
-        stack.contexts[3] = MPKSupervisorContext { rsp: 0x7000, fs_base: 0x9000, cage_id: 0, ..Default::default() };
-        stack.contexts[5] = MPKSupervisorContext { rsp: 0x10_807f_f000, fs_base: 0x10_2000_0000, cage_id: 1, ..Default::default() };
+        stack.contexts[1] = MPKSupervisorContext {
+            rsp: 0x20_0000_1000,
+            fs_base: 0x20_0000_0000,
+            cage_id: 7,
+            ..Default::default()
+        };
+        stack.contexts[2] = MPKSupervisorContext {
+            rsp: 0x10_3000_0000,
+            fs_base: 0x10_2000_0000,
+            cage_id: 1,
+            ..Default::default()
+        };
+        stack.contexts[3] = MPKSupervisorContext {
+            rsp: 0x7000,
+            fs_base: 0x9000,
+            cage_id: 0,
+            ..Default::default()
+        };
+        stack.contexts[5] = MPKSupervisorContext {
+            rsp: 0x10_807f_f000,
+            fs_base: 0x10_2000_0000,
+            cage_id: 1,
+            ..Default::default()
+        };
 
-        retarget_parent_contexts(&mut stack, 1, 2, guest_stack, 0x100, region, 0x2_0000_0000, 0x5555_5551);
+        retarget_parent_contexts(
+            &mut stack,
+            1,
+            2,
+            guest_stack,
+            0x100,
+            region,
+            0x2_0000_0000,
+            0x5555_5551,
+        );
 
         assert_eq!(stack.contexts[0].cage_id, 2);
         assert_eq!(stack.contexts[0].rsp, 0x10_807f_f100);
@@ -1343,8 +1554,14 @@ mod tests {
         assert_eq!(stack.contexts[3].rsp, 0x7000);
         assert_eq!(stack.contexts[3].cage_id, 0);
         // Parent contexts return into the child with the child's PKRU.
-        assert_eq!(unsafe { stack.contexts[0].pkru_guest_fs_slot.pkru }, 0x5555_5551);
-        assert_eq!(unsafe { stack.contexts[2].pkru_guest_fs_slot.pkru }, 0x5555_5551);
+        assert_eq!(
+            unsafe { stack.contexts[0].pkru_guest_fs_slot.pkru },
+            0x5555_5551
+        );
+        assert_eq!(
+            unsafe { stack.contexts[2].pkru_guest_fs_slot.pkru },
+            0x5555_5551
+        );
         assert_eq!(unsafe { stack.contexts[1].pkru_guest_fs_slot.pkru }, 0);
         assert_eq!(unsafe { stack.contexts[3].pkru_guest_fs_slot.pkru }, 0);
         // Inactive entries are only renamed.
@@ -1356,7 +1573,14 @@ mod tests {
 
     fn anonymous(len: usize, prot: libc::c_int) -> usize {
         let addr = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                prot,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
         };
         assert_ne!(addr, libc::MAP_FAILED);
         addr as usize
@@ -1371,7 +1595,11 @@ mod tests {
             *(src as *mut u8) = 1;
             *((src + 3 * PAGE_SIZE + 7) as *mut u8) = 3;
             *((src + 2 * PAGE_SIZE) as *mut u8) = 2;
-            libc::mprotect((src + 2 * PAGE_SIZE) as *mut c_void, PAGE_SIZE, libc::PROT_NONE);
+            libc::mprotect(
+                (src + 2 * PAGE_SIZE) as *mut c_void,
+                PAGE_SIZE,
+                libc::PROT_NONE,
+            );
         }
         let mut buf = vec![0u8; 2 * PAGE_SIZE];
         copy_nonzero_pages(src, dst, len, &mut buf);
@@ -1400,7 +1628,16 @@ mod tests {
         }
         let offset = (child_base + PAGE_SIZE * 16).wrapping_sub(parent);
         let copy_lo = parent + stack_size - PAGE_SIZE;
-        create_child_stack((parent, stack_size), copy_lo, real, &[parent], offset, child_base, None).unwrap();
+        create_child_stack(
+            (parent, stack_size),
+            copy_lo,
+            real,
+            &[parent],
+            offset,
+            child_base,
+            None,
+        )
+        .unwrap();
         let alias = parent.wrapping_add(offset);
         unsafe {
             assert_eq!(*((real + stack_size - 8) as *const u64), 0xfeed);
@@ -1411,7 +1648,18 @@ mod tests {
             *((parent + stack_size - 8) as *mut u64) = 0;
             assert_eq!(*((alias + stack_size - 8) as *const u64), 0xfeed);
         }
-        assert!(create_child_stack((parent, stack_size), copy_lo, real, &[parent + CAGE_RESERVATION_SIZE], offset, child_base, None).is_err());
+        assert!(
+            create_child_stack(
+                (parent, stack_size),
+                copy_lo,
+                real,
+                &[parent + CAGE_RESERVATION_SIZE],
+                offset,
+                child_base,
+                None
+            )
+            .is_err()
+        );
         unsafe {
             libc::munmap(parent as *mut c_void, stack_size);
             libc::munmap(child_base as *mut c_void, CAGE_RESERVATION_SIZE);

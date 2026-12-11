@@ -5,10 +5,12 @@ edition = "2024"
 
 [features]
 default = ["fdtables-dashmaparray"]
-disable_signals = ["cage/disable_signals", "wasmtime-lind-multi-process/disable_signals"]
+disable_signals = ["cage/disable_signals", "wasmtime-lind-multi-process/disable_signals", "lind-runtimes/disable_signals"]
+lfi = ["lind-runtimes/lfi"]
 secure = ["typemap/secure"]
 lind_debug = ["wasmtime-lind-common/lind_debug", "cage/lind_debug", "wasmtime/debug-builtins" ]
 lind-logging = [
+    "lind-runtimes/lind-logging",
     "cage/lind-logging",
     "rawposix/lind-logging",
     "wasmtime-lind-common/lind-logging",
@@ -18,11 +20,11 @@ lind-logging = [
     "threei/lind-logging",
     "wasmtime/lind-logging",
 ]
-debug-grate-calls = ["wasmtime-lind-3i/debug-grate-calls"]
+debug-grate-calls = ["wasmtime-lind-3i/debug-grate-calls", "lind-runtimes/debug-grate-calls"]
 # Use the old asyncify-unwind/rewind based setjmp/longjmp instead of the default wasm-EH
 # based one. Requires glibc and user programs compiled without -fwasm-exceptions
 # (set LIND_ASYNCIFY_SETJMP=1 when running the build scripts).
-asyncify-setjmp = ["wasmtime/asyncify-setjmp", "wasmtime-lind-common/asyncify-setjmp"]
+asyncify-setjmp = ["wasmtime/asyncify-setjmp", "wasmtime-lind-common/asyncify-setjmp", "lind-runtimes/asyncify-setjmp"]
 # Pass-through selectors for the fdtables backend. Pick exactly one.
 fdtables-dashmaparray = ["rawposix/fdtables-dashmaparray"]
 fdtables-dashmapvec = ["rawposix/fdtables-dashmapvec"]

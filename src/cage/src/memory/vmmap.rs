@@ -18,7 +18,7 @@ use std::io;
 use std::sync::OnceLock;
 use sysdefs::constants::err_const::{syscall_error, Errno};
 use sysdefs::constants::fs_const::{
-    PAGESHIFT, PAGESIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    MAP_RUNTIME, PAGESHIFT, PAGESIZE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 
 type DebugContextProvider = fn() -> Option<(u64, u64)>;
@@ -304,6 +304,20 @@ pub struct Vmmap {
 
 #[allow(dead_code)]
 impl Vmmap {
+    /// Whether a page range overlaps memory reserved for the runtime itself.
+    pub fn overlaps_runtime_reservation(&self, page: usize, count: usize) -> bool {
+        let Some(end) = page.checked_add(count) else {
+            return true;
+        };
+        count != 0
+            && self
+                .entries
+                .overlapping(ie(page, end))
+                .any(|(interval, entry)| {
+                    interval.start() < end && entry.flags & MAP_RUNTIME as i32 != 0
+                })
+    }
+
     /// Creates a new empty virtual memory map
     pub fn new() -> Self {
         // Initialize a new Vmmap with empty entries and no cached entry or base address

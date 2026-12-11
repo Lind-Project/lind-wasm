@@ -41,6 +41,34 @@ impl<T> CageTable<T> {
             .replace(Arc::new(value))
     }
 
+    /// Installs an existing handle only if the slot is empty.
+    /// Returns the current handle if the slot is occupied.
+    pub(crate) fn insert_if_absent(&self, cage_id: u64, value: Arc<T>) -> Result<(), Arc<T>> {
+        let slot = self
+            .slot(cage_id)
+            .unwrap_or_else(|| panic!("cage table: invalid cage id {cage_id}"));
+        let mut entry = slot.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(current) = entry.as_ref() {
+            return Err(Arc::clone(current));
+        }
+        *entry = Some(value);
+        Ok(())
+    }
+
+    /// Removes the entry only if it still refers to the given handle.
+    pub(crate) fn remove_if_same(&self, cage_id: u64, expected: &Arc<T>) -> bool {
+        let Some(slot) = self.slot(cage_id) else {
+            return false;
+        };
+        let mut entry = slot.write().unwrap_or_else(PoisonError::into_inner);
+        if entry.as_ref().is_some_and(|current| Arc::ptr_eq(current, expected)) {
+            entry.take();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn remove(&self, cage_id: u64) -> Option<Arc<T>> {
         self.slot(cage_id)?
             .write()

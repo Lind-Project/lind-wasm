@@ -3,27 +3,149 @@ use lind_if::{
     LindError, LindInitArgs, LindIovecAccess, LindMmapArgs, LindMprotectArgs, LindMunmapArgs,
     LindResult, LindRuntime, LindThreadDuplicateArgs, LocalBuffer, ThreadDuplicateMode, UserPtr,
 };
-use lind_runtimes::{lind_mpk::lind_if::MpkRuntime, lind_wasm::lind_if::WasmRuntime};
-use wasmtime_lind_multi_process::{LindCtx, LindHost};
-
-/// Host state for instantiating `WasmRuntime`; tests never reach Wasmtime.
-#[derive(Clone)]
-struct StubHost;
-
-impl LindHost<StubHost, ()> for StubHost {
-    fn get_ctx(&self) -> LindCtx<StubHost, ()> {
-        unreachable!()
-    }
-
-    fn get_ctx_mut(&mut self) -> &mut LindCtx<StubHost, ()> {
-        unreachable!()
-    }
-}
-
-static WASM: WasmRuntime<StubHost, ()> = WasmRuntime::new();
+use lind_runtimes::{
+    lind_mpk::lind_if::MpkRuntime,
+    lind_wasm::lind_if::WasmRuntime,
+};
+use std::os::fd::AsRawFd;
+static WASM: WasmRuntime = WasmRuntime::new();
 
 fn runtimes() -> [&'static dyn LindRuntime; 2] {
     [&WASM, &MpkRuntime]
+}
+
+fn reserve_initial(runtime: &dyn LindRuntime, cage_id: u64) -> u64 {
+    let length = runtime.reservation_size().unwrap();
+    let base = runtime
+        .do_mmap(
+            cage_id,
+            &LindMmapArgs {
+                address: 0,
+                length,
+                prot: libc::PROT_NONE,
+                flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                fd: -1,
+                offset: 0,
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(base % 4096, 0);
+    base
+}
+
+#[test]
+fn runtime_mmap_strips_internal_flag_before_host_mapping() {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/zero")
+        .unwrap();
+    let flags = libc::MAP_SHARED_VALIDATE | sysdefs::constants::fs_const::MAP_RUNTIME as i32;
+    let leaked = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ,
+            flags,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_eq!(leaked, libc::MAP_FAILED);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EOPNOTSUPP)
+    );
+    let args = LindMmapArgs {
+        address: 0,
+        length: 4096,
+        prot: libc::PROT_READ,
+        flags,
+        fd: file.as_raw_fd(),
+        offset: 0,
+    };
+    for runtime in runtimes() {
+        let address = runtime.do_mmap(1930, &args, false).unwrap();
+        assert_eq!(unsafe { libc::munmap(address as *mut libc::c_void, 4096) }, 0);
+    }
+
+    if let Err(error) = lind_runtimes::lind_mpk::pkeys::init() {
+        eprintln!("skipping keyed MPK mapping test: {error}");
+        return;
+    }
+    let cage_id = 1931;
+    let base = reserve_initial(&MpkRuntime, cage_id);
+    assert!(lind_runtimes::lind_mpk::pkeys::reservation_key(base as usize).is_some());
+    let fixed = LindMmapArgs {
+        address: base,
+        flags: flags | libc::MAP_FIXED,
+        ..args
+    };
+    assert_eq!(MpkRuntime.do_mmap(cage_id, &fixed, false).unwrap(), base);
+    MpkRuntime.terminate_cage(cage_id).unwrap();
+}
+
+#[test]
+fn mpk_reservation_can_be_released_before_image_loading() {
+    if let Err(error) = lind_runtimes::lind_mpk::pkeys::init() {
+        eprintln!("skipping MPK reservation test: {error}");
+        return;
+    }
+    let cage_id = 1910;
+    reserve_initial(&MpkRuntime, cage_id);
+    assert_eq!(MpkRuntime.guest_address_bits().unwrap(), 64);
+    MpkRuntime.terminate_cage(cage_id).unwrap();
+    reserve_initial(&MpkRuntime, cage_id);
+    MpkRuntime.terminate_cage(cage_id).unwrap();
+}
+
+#[test]
+fn mpk_reservations_are_atomic_and_reusable_after_failed_preparation() {
+    if let Err(error) = lind_runtimes::lind_mpk::pkeys::init() {
+        eprintln!("skipping MPK reservation test: {error}");
+        return;
+    }
+    let cage_id = 1911;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let args = LindMmapArgs {
+                    address: 0,
+                    length: MpkRuntime.reservation_size().unwrap(),
+                    prot: libc::PROT_NONE,
+                    flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    fd: -1,
+                    offset: 0,
+                };
+                barrier.wait();
+                MpkRuntime.do_mmap(cage_id, &args, true)
+            })
+        })
+        .collect();
+    let results: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| **result == Err(LindError::Other(Errno::EBUSY)))
+            .count(),
+        3
+    );
+    let args = LindInitArgs {
+        argv: LindArgVec::Host(vec![b"unused".to_vec()]),
+        envp: LindArgVec::Host(vec![]),
+        options: None,
+    };
+    assert!(MpkRuntime.init_cage(cage_id, "/nonexistent-mpk-image", &args, false).is_err());
+    MpkRuntime.terminate_cage(cage_id).unwrap();
+    reserve_initial(&MpkRuntime, cage_id);
+    MpkRuntime.terminate_cage(cage_id).unwrap();
 }
 
 fn assert_unimplemented<T: std::fmt::Debug>(result: LindResult<T>) {
@@ -38,6 +160,7 @@ fn unmigrated_lifecycle_and_reservation_operations_fail_explicitly() {
     let init = LindInitArgs {
         argv: LindArgVec::Host(vec![]),
         envp: LindArgVec::Host(vec![]),
+        options: None,
     };
     let clone = LindCloneArgs {
         flags: 0,
@@ -57,13 +180,20 @@ fn unmigrated_lifecycle_and_reservation_operations_fail_explicitly() {
         assert_unimplemented(runtime.belongs_to_runtime("program"));
         assert_unimplemented(runtime.get_host_address(1, 0x1000));
         assert_unimplemented(runtime.get_cage_abi(1));
-        // Only staged init from guest argv/envp is implemented.
-        assert_unimplemented(runtime.init_cage(1, "program", &init, false));
         assert_unimplemented(runtime.init_cage(2, "program", &init, true));
-        // Thread creation is only implemented for a staged cage's main thread.
-        assert_unimplemented(runtime.create_thread(1, 1, &clone));
-        assert_unimplemented(runtime.do_mmap(1, &mmap, true));
+        assert_eq!(
+            runtime.do_mmap(1, &mmap, true),
+            Err(LindError::Other(Errno::EINVAL))
+        );
     }
+    assert_eq!(WASM.create_thread(1, 1, &clone), Err(LindError::Other(Errno::ENOENT)));
+    assert_unimplemented(MpkRuntime.create_thread(1, 1, &clone));
+    assert_eq!(WASM.init_cage(1, "program", &init, false), Err(LindError::Other(Errno::ENOENT)));
+    // MPK supports initial preparation but rejects an empty argv.
+    assert_eq!(
+        MpkRuntime.init_cage(1, "program", &init, false),
+        Err(LindError::Other(Errno::EINVAL))
+    );
 }
 
 #[test]

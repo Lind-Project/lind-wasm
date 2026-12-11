@@ -1,31 +1,38 @@
-
+use crate::lind_mpk::RuntimeInfo::{
+    InterposeHandlers, LIND_MPK_MAX_CONTEXTS, MPKSupervisorCtxStack, MpkCageThreadInfo,
+    MpkThreadInfo, alias_context_stack, allocate_context_pages, context_stack_aliases,
+    current_context_stack, current_ctx_stack, mpk_running_cage, privatize_context_stack_after_fork,
+    set_interpose_handlers, MpkImage,
+};
+use crate::lind_mpk::execute::{CAGE_STACK_GUARD, current_tid, setup_supervisor_stack};
+use crate::lind_mpk::gs_fork;
+use crate::lind_mpk::signals::handle_signal;
+use cage::{get_cage, init_vmmap, lind_signal_init};
+use libc::{
+    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_CLEAR_SIGHAND, CLONE_DETACHED, CLONE_FILES,
+    CLONE_FS, CLONE_INTO_CGROUP, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS,
+    CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PIDFD,
+    CLONE_PTRACE, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_UNTRACED,
+    CLONE_VFORK, CLONE_VM, EINVAL, PIDFD_GET_TIME_NAMESPACE,
+};
+use std::arch::asm;
 use std::env;
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Mutex, Condvar};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use libc::{ 
-    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_CLEAR_SIGHAND, CLONE_DETACHED, CLONE_FILES, CLONE_FS, CLONE_INTO_CGROUP, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PIDFD, CLONE_PTRACE, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_UNTRACED, CLONE_VFORK, CLONE_VM, EINVAL, PIDFD_GET_TIME_NAMESPACE
+use sysdefs::constants::lind_platform_const::{
+    INIT_CAGEID, RAWPOSIX_CAGEID, THREEI_CAGEID, UNUSED_ARG, UNUSED_ID,
 };
-use cage::{get_cage, init_vmmap, lind_signal_init};
-use crate::lind_mpk::RuntimeInfo::{
-    InterposeHandlers, set_interpose_handlers,
-    mpk_runtime_info, remove_mpk_runtime_info, MPKSupervisorCtxStack, MpkCageThreadInfo, MpkThreadInfo, LIND_MPK_MAX_CONTEXTS,
-    current_ctx_stack, current_context_stack, allocate_context_pages,
-    alias_context_stack, context_stack_aliases, privatize_context_stack_after_fork,
+use sysdefs::constants::syscall_const::{
+    EXEC_SYSCALL, EXIT_GROUP_SYSCALL, EXIT_SYSCALL, MMAP_SYSCALL, SIGACTION_SYSCALL,
 };
-use std::ffi::c_void;
-use crate::lind_mpk::execute::{setup_supervisor_stack, current_tid, CAGE_STACK_GUARD};
-use threei::threei_const;
-use wasmtime_lind_utils::LindCageManager;
-use sysdefs::constants::syscall_const::{EXEC_SYSCALL, EXIT_GROUP_SYSCALL, EXIT_SYSCALL, MMAP_SYSCALL, SIGACTION_SYSCALL};
-use sysdefs::constants::lind_platform_const::{INIT_CAGEID, RAWPOSIX_CAGEID, THREEI_CAGEID, UNUSED_ARG, UNUSED_ID};
 use sysdefs::data::sys_struct::CloneArgStruct;
-use std::arch::asm;
-use crate::lind_mpk::signals::{handle_signal};
-use crate::lind_mpk::gs_fork;
+use threei::threei_const;
 use typemap::datatype_conversion::sc_convert_ptr_to_host;
+use wasmtime_lind_utils::LindCageManager;
 
 // When set to true (via --no-interpose), context stacks are created without
 // handlers, so all syscalls from inside the dlmopen namespace pass through to
@@ -34,6 +41,7 @@ pub static NO_INTERPOSE: AtomicBool = AtomicBool::new(false);
 
 // Global LindCageManager shared with execute.rs. Set by init_mpk() before any
 // cage is forked; accessed by mpk_clone_syscall_entry to increment the counter.
+//FIXME: THIS is such a dumb name for a very dumb task. It just counts the cages that have been created.
 pub static LIND_MANAGER: OnceLock<Arc<LindCageManager>> = OnceLock::new();
 
 // glibc's x86-64 jmp_buf stores eight registers followed by the signal-mask
@@ -122,7 +130,11 @@ fn clear_guest_fork_return(context: usize) {
 
 pub(super) fn guest_fork_return(context: usize) -> Option<*mut MpkJumpBuffer> {
     GUEST_FORK_RETURNS.with(|returns| {
-        returns.get().get(context).copied().filter(|entry| !entry.is_null())
+        returns
+            .get()
+            .get(context)
+            .copied()
+            .filter(|entry| !entry.is_null())
     })
 }
 
@@ -204,11 +216,12 @@ fn cage_memory_region(cageid: u64) -> Option<(usize, usize)> {
         let (base, size) = *CHILD_MEMORY_REGION.get()?;
         return Some((base, size));
     }
-    let mpk_info = mpk_runtime_info(cageid)?;
-    if mpk_info.memory_base.is_null() {
+    let mpk_info = mpk_running_cage(cageid)?;
+    let (image, _) = mpk_info.running()?;
+    if image.memory_base.is_null() {
         return None;
     }
-    Some((mpk_info.memory_base as usize, mpk_info.memory_size))
+    Some((image.memory_base as usize, image.memory_size))
 }
 
 /// arch_prctl(ARCH_SET_FS) from guest code: aliases the context stack onto
@@ -234,8 +247,10 @@ fn set_guest_fs_base(cageid: u64, fs: usize) -> anyhow::Result<()> {
             }
         }
     }
-    if let Some(mpk_info) = mpk_runtime_info(cageid) {
-        if let Some(thread) = mpk_info.threads.write().get_mut(&current_tid()) {
+    if let Some(mpk_info) = mpk_running_cage(cageid) {
+        let (_, threads) = mpk_info.running()
+            .ok_or_else(|| anyhow::anyhow!("cage {cageid} stopped running"))?;
+        if let Some(thread) = threads.write().get_mut(&current_tid()) {
             thread.fs_base = fs;
         }
     }
@@ -257,11 +272,7 @@ pub extern "C" fn mpk_arch_prctl_syscall_entry(
     arg6: u64,
     _arg6_cageid: u64,
 ) -> i64 {
-    if arg3 != UNUSED_ARG
-        || arg4 != UNUSED_ARG
-        || arg5 != UNUSED_ARG
-        || arg6 != UNUSED_ARG
-    {
+    if arg3 != UNUSED_ARG || arg4 != UNUSED_ARG || arg5 != UNUSED_ARG || arg6 != UNUSED_ARG {
         return -(libc::EINVAL as i64);
     }
 
@@ -284,7 +295,9 @@ pub extern "C" fn mpk_arch_prctl_syscall_entry(
         return match set_guest_fs_base(cageid, addr_arg as usize) {
             Ok(()) => 0,
             Err(error) => {
-                mpk_debug(format!("arch_prctl(ARCH_SET_FS, {addr_arg:#x}) rejected: {error}"));
+                mpk_debug(format!(
+                    "arch_prctl(ARCH_SET_FS, {addr_arg:#x}) rejected: {error}"
+                ));
                 -(libc::EINVAL as i64)
             }
         };
@@ -362,14 +375,20 @@ pub extern "C" fn mpk_set_tid_address_syscall_entry(
     if get_cage(cageid).is_none() {
         return -(libc::ESRCH as i64);
     }
-    let Some(mpk_info) = mpk_runtime_info(cageid) else {
+    let Some(mpk_info) = mpk_running_cage(cageid) else {
         return -(libc::EINVAL as i64);
     };
 
-    let threads = mpk_info.threads.write();
+    let Some((_, thread_map)) = mpk_info.running() else {
+        return -(libc::EINVAL as i64);
+    };
+    let threads = thread_map.write();
 
     if let Some(thread) = threads.get(&os_tid) {
-        thread.thread_info.child_tid.store(tidptr_arg, Ordering::SeqCst);
+        thread
+            .thread_info
+            .child_tid
+            .store(tidptr_arg, Ordering::SeqCst);
         return os_tid as i64;
     }
 
@@ -377,7 +396,10 @@ pub extern "C" fn mpk_set_tid_address_syscall_entry(
     // After fork there is a single surviving thread, so update that entry.
     if threads.len() == 1 {
         if let Some((_old_tid, thread)) = threads.iter().next() {
-            thread.thread_info.child_tid.store(tidptr_arg, Ordering::SeqCst);
+            thread
+                .thread_info
+                .child_tid
+                .store(tidptr_arg, Ordering::SeqCst);
             return os_tid as i64;
         }
     }
@@ -538,13 +560,7 @@ pub(super) fn relocate_mangled_stack_pointer(
     let remangled = (relocated ^ target_pointer_guard).rotate_left(17);
     mpk_debug(format!(
         "ptr mangle: mangled={:#x}, source_guard={:#x}, unmangled={:#x}, delta={:#x}, relocated={:#x}, target_guard={:#x}, remangled={:#x}",
-        mangled,
-        source_pointer_guard,
-        unmangled,
-        delta,
-        relocated,
-        target_pointer_guard,
-        remangled,
+        mangled, source_pointer_guard, unmangled, delta, relocated, target_pointer_guard, remangled,
     ));
     remangled as libc::c_long
 }
@@ -625,10 +641,12 @@ fn mpk_clone_thread_entry(launch: CloneThreadLaunch) -> i32 {
             );
             return -EINVAL;
         }
-        let Some(mpk_info) = mpk_runtime_info(cage_id) else {
+        let Some(mpk_info) = mpk_running_cage(cage_id) else {
             panic!("mpk_clone: cage runtime changed while creating thread");
             return -EINVAL;
         };
+        let (image, threads) = mpk_info.running()
+            .expect("mpk_clone: cage stopped running while creating thread");
         if cage_id == caller_context.cage_id {
             // The caller supplies a distinct guest thread descriptor via
             // CLONE_SETTLS; glibc reserved the page after it (MAP_LIND_TLS).
@@ -636,8 +654,8 @@ fn mpk_clone_thread_entry(launch: CloneThreadLaunch) -> i32 {
             if let Err(error) = thread_info.alias_context_stack(
                 cage_id,
                 cage_info.fs_base,
-                mpk_info.memory_base as usize,
-                mpk_info.memory_size,
+                image.memory_base as usize,
+                image.memory_size,
             ) {
                 panic!(
                     "mpk_clone: context-stack TLS initialization failed for cage {} and tid={}: {}",
@@ -646,7 +664,7 @@ fn mpk_clone_thread_entry(launch: CloneThreadLaunch) -> i32 {
                 return -EINVAL;
             }
         } else {
-            if let Err(error) = cage_info.initialize_grate_tls(&mpk_info) {
+            if let Err(error) = cage_info.initialize_grate_tls(&image) {
                 panic!(
                     "mpk_clone: TLS initialization failed for cage {} and tid={}: {}",
                     cage_id, tid, error
@@ -655,7 +673,7 @@ fn mpk_clone_thread_entry(launch: CloneThreadLaunch) -> i32 {
             }
         }
         cage_fs_bases.insert(cage_id, cage_info.fs_base);
-        mpk_info.threads.write().insert(tid, cage_info);
+        threads.write().insert(tid, cage_info);
     }
 
     let copied_jump_buffer =
@@ -712,13 +730,18 @@ fn prepare_clone_caller_context(gs_data: &mut MPKSupervisorCtxStack, args: &Clon
     caller.fs_base = args.tls as usize;
 }
 
-fn validate_clone_tls(gs_data: &MPKSupervisorCtxStack, args: &CloneArgStruct) -> anyhow::Result<()> {
+fn validate_clone_tls(
+    gs_data: &MPKSupervisorCtxStack,
+    args: &CloneArgStruct,
+) -> anyhow::Result<()> {
     if gs_data.current_context == 0 || gs_data.current_context >= LIND_MPK_MAX_CONTEXTS {
         anyhow::bail!("mpk_clone: supervisor context index out of bounds");
     }
     let parent_fs = gs_data.contexts[gs_data.current_context - 1].fs_base;
     if args.flags & CLONE_SETTLS as u64 == 0 || args.tls == 0 || args.tls as usize == parent_fs {
-        anyhow::bail!("mpk_clone: thread clones require CLONE_SETTLS with distinct non-null guest TLS");
+        anyhow::bail!(
+            "mpk_clone: thread clones require CLONE_SETTLS with distinct non-null guest TLS"
+        );
     }
     Ok(())
 }
@@ -770,9 +793,7 @@ pub(super) fn relocate_cloned_contexts(
             continue;
         }
         let slot = unsafe { gs_data.contexts[i].pkru_guest_fs_slot.guest_fs_slot } as usize;
-        if slot % size_of::<usize>() != 0
-            || !(old_stack_start..old_stack_end).contains(&slot)
-        {
+        if slot % size_of::<usize>() != 0 || !(old_stack_start..old_stack_end).contains(&slot) {
             continue;
         }
         let caller_fs = gs_data.contexts[i - 1].fs_base;
@@ -820,10 +841,16 @@ mod guest_fork_return_tests {
             canary: u64,
         }
         let mut guarded = GuardedBuffer {
-            buffer: MpkJumpBuffer { mask_was_saved: -1, ..MpkJumpBuffer::default() },
+            buffer: MpkJumpBuffer {
+                mask_was_saved: -1,
+                ..MpkJumpBuffer::default()
+            },
             canary: u64::MAX,
         };
-        assert_eq!(unsafe { setjmp((&mut guarded.buffer as *mut MpkJumpBuffer).cast()) }, 0);
+        assert_eq!(
+            unsafe { setjmp((&mut guarded.buffer as *mut MpkJumpBuffer).cast()) },
+            0
+        );
         assert_eq!(guarded.buffer.mask_was_saved, 1);
         assert_eq!(guarded.canary, u64::MAX);
     }
@@ -960,7 +987,8 @@ mod clone_context_tests {
         let old_base = old_stack.as_ptr() as usize;
         let new_base = new_stack.as_mut_ptr() as usize;
         let stack_size = words * size_of::<usize>();
-        let slot_at = |base: usize, index: usize| (base + CAGE_STACK_GUARD + index * 8) as *mut usize;
+        let slot_at =
+            |base: usize, index: usize| (base + CAGE_STACK_GUARD + index * 8) as *mut usize;
 
         let mut gs_data = context_stack();
         gs_data.current_context = 3;
@@ -973,13 +1001,27 @@ mod clone_context_tests {
 
         let cage_fs_bases = std::collections::HashMap::from([(1, 0x2_2340), (2, 0x5_5f40)]);
         relocate_cloned_contexts(
-            &mut gs_data, old_base, new_base, stack_size, 0x7770, &cage_fs_bases,
+            &mut gs_data,
+            old_base,
+            new_base,
+            stack_size,
+            0x7770,
+            &cage_fs_bases,
         );
 
         unsafe {
-            assert_eq!(gs_data.contexts[1].pkru_guest_fs_slot.guest_fs_slot, slot_at(new_base, 10));
-            assert_eq!(gs_data.contexts[3].pkru_guest_fs_slot.guest_fs_slot, slot_at(new_base, 20));
-            assert_eq!(gs_data.contexts[5].pkru_guest_fs_slot.guest_fs_slot, slot_at(old_base, 30));
+            assert_eq!(
+                gs_data.contexts[1].pkru_guest_fs_slot.guest_fs_slot,
+                slot_at(new_base, 10)
+            );
+            assert_eq!(
+                gs_data.contexts[3].pkru_guest_fs_slot.guest_fs_slot,
+                slot_at(new_base, 20)
+            );
+            assert_eq!(
+                gs_data.contexts[5].pkru_guest_fs_slot.guest_fs_slot,
+                slot_at(old_base, 30)
+            );
             assert_eq!(gs_data.contexts[2].pkru_guest_fs_slot.pkru, 0x55);
             // Each slot receives the child FS of the context below it.
             assert_eq!(*slot_at(new_base, 10), 0x2_2340);
@@ -1135,10 +1177,8 @@ extern "C" fn child_sigusr2_handler(_signo: i32) {
         cage.pending_signals.write().push(signo);
     }
 
-
     // the child syscall handler does not obtain any lock so we can directly handle the signal here.
     handle_signal(cageid, None);
-
 }
 
 fn install_child_sigusr2_handler() {
@@ -1210,8 +1250,11 @@ unsafe extern "C" fn child_syscall_handler(
     );
 
     //don't expect return value for exec and exit, just loop and wait for kill signal from parent
-    if (number == EXIT_SYSCALL as i64) || (number == EXEC_SYSCALL as i64) || (number == EXIT_GROUP_SYSCALL as i64) {
-       loop {
+    if (number == EXIT_SYSCALL as i64)
+        || (number == EXEC_SYSCALL as i64)
+        || (number == EXIT_GROUP_SYSCALL as i64)
+    {
+        loop {
             std::thread::park();
         }
     }
@@ -1283,7 +1326,10 @@ extern "C" fn child_make_threei_call_handler(
     arg6_cageid: u64,
 ) -> i64 {
     let fd = CHILD_SOCKET_FD.load(Ordering::Acquire);
-    assert!(fd >= 0, "[child_make_threei_call_handler] socket fd not initialised");
+    assert!(
+        fd >= 0,
+        "[child_make_threei_call_handler] socket fd not initialised"
+    );
 
     let msg = SyscallMsg {
         msg_kind: MSG_KIND_SYSCALL,
@@ -1316,7 +1362,7 @@ extern "C" fn child_make_threei_call_handler(
             "[child_make_threei_call_handler] send failed: {}",
             std::io::Error::last_os_error()
         );
-    
+
         let mut resp = SyscallResp {
             resp_kind: 0,
             retval: 0,
@@ -1333,10 +1379,9 @@ extern "C" fn child_make_threei_call_handler(
             "[child_make_threei_call_handler] recv failed: {}",
             std::io::Error::last_os_error()
         );
-        
+
         resp.retval
     }
-
 }
 
 /// Clone entry of Lind-IF `DuplicateThread`: forks the calling cage into
@@ -1420,20 +1465,20 @@ fn inner_mpk_clone_syscall_entry(
         let set_child_tid = (args.flags & (CLONE_CHILD_SETTID as u64)) != 0;
         let clear_child_tid = (args.flags & (CLONE_CHILD_CLEARTID as u64)) != 0;
 
-   
         //Ignored/set flags are ()
-        //CLONE_IO: The IO scheduler is out of scope for Lind.  
+        //CLONE_IO: The IO scheduler is out of scope for Lind.
         //CLONE_FILES: not yet supported, needs to be implemented in Rawposix/fdtables
         //CLONE_FS: not yet supported, needs to be implemented in Rawposix/fdtables
         //CLONE_THREAD: always set for threads
         //CLONE_SIGHAND: not yet supported
         //CLONE_SYSVSEM: not yet supported
-        args.flags |= ((CLONE_THREAD | CLONE_FILES | CLONE_FS | CLONE_SIGHAND | CLONE_SYSVSEM) as u64);
+        args.flags |=
+            ((CLONE_THREAD | CLONE_FILES | CLONE_FS | CLONE_SIGHAND | CLONE_SYSVSEM) as u64);
 
         //Ignored/cleared flags are (Most of these are simply out of scope as they are Linux specific, not POSIX)
         //CLONE_CLEAR_SIGHAND: not supported, could be implemented in Rawposix. PKRU is being reset on Linux signal delivery, so we need to provide a shim.
         //CLONE_DETACHED: not supported, historical
-        //CLONE_INTO_CGROUP: not supported, 
+        //CLONE_INTO_CGROUP: not supported,
         //CLONE_NEWCGROUP: not supported
         //CLONE_NEWIPC: not supported
         //CLONE_NEWNET: not supported
@@ -1447,38 +1492,60 @@ fn inner_mpk_clone_syscall_entry(
         //CLONE_STOPPED: not supported
         //CLONE_UNTRACED: not supported
         //CLONE_VFORK: not supported
-        args.flags &= !((CLONE_CLEAR_SIGHAND 
-            | CLONE_DETACHED | CLONE_INTO_CGROUP | CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET
-            | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_PARENT
-            | CLONE_PIDFD | CLONE_PTRACE | CLONE_UNTRACED
+        args.flags &= !((CLONE_CLEAR_SIGHAND
+            | CLONE_DETACHED
+            | CLONE_INTO_CGROUP
+            | CLONE_NEWCGROUP
+            | CLONE_NEWIPC
+            | CLONE_NEWNET
+            | CLONE_NEWNS
+            | CLONE_NEWPID
+            | CLONE_NEWUSER
+            | CLONE_NEWUTS
+            | CLONE_PARENT
+            | CLONE_PIDFD
+            | CLONE_PTRACE
+            | CLONE_UNTRACED
             | CLONE_VFORK) as u64);
         args.pidfd = 0;
 
         //still unsupported flags?
-        if (args.flags & !((CLONE_VM | CLONE_SETTLS | CLONE_THREAD | CLONE_FILES | CLONE_FS | CLONE_SIGHAND | CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) as u64)) != 0 {
+        if (args.flags
+            & !((CLONE_VM
+                | CLONE_SETTLS
+                | CLONE_THREAD
+                | CLONE_FILES
+                | CLONE_FS
+                | CLONE_SIGHAND
+                | CLONE_SYSVSEM
+                | CLONE_PARENT_SETTID
+                | CLONE_CHILD_SETTID
+                | CLONE_CHILD_CLEARTID) as u64))
+            != 0
+        {
             panic!("mpk_clone: unsupported clone flags: {:#x}", args.flags);
             return -EINVAL;
         }
 
         //do signal initialization for the new thread
         let cage = get_cage(_parent_cageid).expect("mpk_clone: cage not found");
-        if let Some(mpk_info) = mpk_runtime_info(_parent_cageid) {
-            let launch_sender = match crate::lind_mpk::host_rseq::prepare_thread(
-                |launch: CloneThreadLaunch| {
+        if let Some(mpk_info) = mpk_running_cage(_parent_cageid) {
+            let launch_sender =
+                match crate::lind_mpk::host_rseq::prepare_thread(|launch: CloneThreadLaunch| {
                     let _ = mpk_clone_thread_entry(launch);
-                },
-            ) {
-                Ok(sender) => sender,
-                Err(error) => {
-                    eprintln!("[lind-mpk] mpk_clone: failed to prepare host thread: {error}");
-                    return -libc::EAGAIN;
-                }
-            };
+                }) {
+                    Ok(sender) => sender,
+                    Err(error) => {
+                        eprintln!("[lind-mpk] mpk_clone: failed to prepare host thread: {error}");
+                        return -libc::EAGAIN;
+                    }
+                };
             let next_tid = new_tid;
 
             let parent_tid = current_tid();
-            let parent_thread_info = mpk_info
-                .threads
+            let (_, parent_threads) = mpk_info.running()
+                .expect("mpk_clone: parent cage stopped running");
+            let parent_thread_info = parent_threads
                 .read()
                 .get(&parent_tid)
                 .map(|thread| Arc::clone(&thread.thread_info))
@@ -1525,7 +1592,11 @@ fn inner_mpk_clone_syscall_entry(
 
             // In a GS-forked cage the thread runs on a real TLS and arena stack.
             let mut clone_args = *args;
-            match gs_fork::prepare_thread(_parent_cageid, args.tls as usize, args.stack_size as usize) {
+            match gs_fork::prepare_thread(
+                _parent_cageid,
+                args.tls as usize,
+                args.stack_size as usize,
+            ) {
                 Ok(Some(gs_thread)) => {
                     clone_args.tls = gs_thread.fs_base as u64;
                     clone_args.stack = gs_thread.stack_lo as u64;
@@ -1547,7 +1618,8 @@ fn inner_mpk_clone_syscall_entry(
             unsafe {
                 std::ptr::copy_nonoverlapping(parent_thread_info.gs_data, new_gs_data, 1);
                 std::ptr::copy_nonoverlapping(
-                    (parent_thread_info.supervisor_stack_base as u64 + CAGE_STACK_GUARD as u64) as *const u8,
+                    (parent_thread_info.supervisor_stack_base as u64 + CAGE_STACK_GUARD as u64)
+                        as *const u8,
                     (new_stack_base as u64 + CAGE_STACK_GUARD as u64) as *mut u8,
                     (stack_size - CAGE_STACK_GUARD),
                 );
@@ -1571,7 +1643,6 @@ fn inner_mpk_clone_syscall_entry(
             unsafe {
                 prepare_clone_caller_context(&mut *thread_info.gs_data, &clone_args);
             }
-
 
             // Launch the prepared host thread on its normal Rust stack. It waits
             // for the parent's signal and TID bookkeeping before entering the cage.
@@ -1628,365 +1699,399 @@ fn inner_mpk_clone_syscall_entry(
             }
 
             return next_tid as i32;
-
+        } else {
+            panic!("mpk_clone: cage {} has no MPK cage state", _parent_cageid);
         }
-        else {
-            panic!("mpk_clone: cage {} has no MPKRuntimeInfo", _parent_cageid);
-        }
-
-    }
-    else {
+    } else {
         //fork like semantics
         #[cfg(not(feature = "mpk-process-fork"))]
         {
-            return gs_fork::gs_fork(_parent_cageid, _child_cageid_hint, jump_buffer, new_tid, child_result);
+            return gs_fork::gs_fork(
+                _parent_cageid,
+                _child_cageid_hint,
+                jump_buffer,
+                new_tid,
+                child_result,
+            );
         }
         #[cfg(feature = "mpk-process-fork")]
         {
-        // ── 1. Perform Runtime setup ───────────────────────────────
-        let child_cageid = _child_cageid_hint; //Where does _child_cageid_hint come from?
+            // ── 1. Perform Runtime setup ───────────────────────────────
+            let child_cageid = _child_cageid_hint; //Where does _child_cageid_hint come from?
 
-        // Resolve the global LindCageManager (set by init_mpk before first execute).
-        let lind_manager = LIND_MANAGER
-            .get()
-            .expect("mpk_clone: LIND_MANAGER not set – call init_mpk first");
+            // Resolve the global LindCageManager (set by init_mpk before first execute).
+            let lind_manager = LIND_MANAGER
+                .get()
+                .expect("mpk_clone: LIND_MANAGER not set – call init_mpk first");
 
+            // // new cage created, increment the cage counter
+            lind_manager.increment();
 
-        // // new cage created, increment the cage counter
-        lind_manager.increment();
-        
-        // Notify threei of the cage runtime type
-        threei::set_cage_runtime(child_cageid, threei_const::RUNTIME_TYPE_MPK);
+            // Notify threei of the cage runtime type
+            threei::set_cage_runtime(child_cageid, threei_const::RUNTIME_TYPE_MPK);
 
-        // Fork inherits signal dispositions. Apply this to the child cage
-        // before fork so the child process sees it in its inherited snapshot.
-        if let (Some(parent_cage), Some(child_cage)) = (
-            get_cage(_parent_cageid),
-            get_cage(child_cageid),
-        ) {
-            child_cage.signalhandler.clear();
-            for entry in parent_cage.signalhandler.iter() {
-                child_cage.signalhandler.insert(*entry.key(), *entry.value());
-            }
-            child_cage.sigset.store(
-                parent_cage.sigset.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-        }
-
-        let parent_memory_region = {
-            let parent_mpk = mpk_runtime_info(_parent_cageid)
-                .expect("mpk_clone: parent cage has no MPKRuntimeInfo");
-            (parent_mpk.memory_base as usize, parent_mpk.memory_size)
-        };
-
-        // ── 2. Create a SOCK_SEQPACKET socketpair for syscall forwarding ──────────
-        //
-        // parent_fd: owned by the parent's worker thread  (recv requests, send responses)
-        // child_fd:  owned by the child process           (send requests, recv responses)
-        let mut fds: [c_int; 2] = [-1, -1];
-        let rc = unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_SEQPACKET,
-                0,
-                fds.as_mut_ptr(),
-            )
-        };
-        assert!(rc == 0, "mpk_clone: socketpair failed: {}", std::io::Error::last_os_error());
-        let parent_fd = fds[0];
-        let child_fd = fds[1];
-
-        // The child's context stack starts as a copy of the parent's, taken
-        // right before fork (no locks may be held across fork).
-        let context_stack = current_context_stack();
-        let context_stack_snapshot = unsafe { std::ptr::read(context_stack) };
-        let context_stack_alias_pages = context_stack_aliases(context_stack);
-
-        // ── 4. Fork the OS process ────────────────────────────────────────────────
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "mpk_clone: fork failed: {}", std::io::Error::last_os_error());
-
-        if pid > 0 {
-            // ════════════════════════════════════════════════════════════════════
-            // PARENT PROCESS
-            // ════════════════════════════════════════════════════════════════════
-
-            // Parent does not need the child-side fd.
-            unsafe { libc::close(child_fd) };
-
-            // Install the child cage's MPKRuntimeInfo with the child process PID.
-            // The child cage was created earlier (before this fork handler was called).
-            if let Some(child_cage) = get_cage(child_cageid) {
-                let parent_cage = get_cage(_parent_cageid).expect("parent cage not found");
-                if let Some(parent_mpk) = mpk_runtime_info(_parent_cageid) {
-                    // Create new MPKRuntimeInfo for child with the child's PID.
-                    // No initial_thread: per-thread resources (GS context, supervisor
-                    // stack) live in the child's address space via fork's copy-on-write
-                    // duplication and are not tracked by the parent.
-                    let child_mpk_info = crate::lind_mpk::RuntimeInfo::MPKRuntimeInfo::new(
-                        parent_mpk.loader_cage_handle, //this is shared with the parent and needs to be treated carefully
-                        parent_mpk.loader_libc_handle,
-                        parent_mpk.dl_allocate_tls,
-                        pid,
-                        parent_mpk.memory_base,
-                        parent_mpk.memory_size,
-                        None,
-                    );
-                    // duplicate the child cage's vmmap so the parent can translate
-                    // addresses when dispatching syscalls from the child via the socket.
-                    if !parent_mpk.memory_base.is_null() {
-                        let child_vmmap = parent_cage.vmmap.read().clone();
-                        *child_cage.vmmap.write() = child_vmmap;
-                    }
-
-                    crate::lind_mpk::RuntimeInfo::set_mpk_runtime_info(child_cageid, child_mpk_info);
+            // Fork inherits signal dispositions. Apply this to the child cage
+            // before fork so the child process sees it in its inherited snapshot.
+            if let (Some(parent_cage), Some(child_cage)) =
+                (get_cage(_parent_cageid), get_cage(child_cageid))
+            {
+                child_cage.signalhandler.clear();
+                for entry in parent_cage.signalhandler.iter() {
                     child_cage
-                        .runtime_type
-                        .store(threei_const::RUNTIME_TYPE_MPK, Ordering::Release);
+                        .signalhandler
+                        .insert(*entry.key(), *entry.value());
                 }
-            }
-            else {
-                panic!("mpk fork: no cage found with id {} (child_cageid)", child_cageid);
+                child_cage.sigset.store(
+                    parent_cage.sigset.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
             }
 
-            // Spawn a dedicated handler thread.  It blocks on recv (no polling)
-            // and dispatches every syscall from the child cage through threei.
-            let parent_tid = current_tid();
-            let parent_registered_cages = {
-                mpk_runtime_info(_parent_cageid)
-                    .and_then(|mpk_info| {
-                        mpk_info
-                            .threads
-                            .read()
-                            .get(&parent_tid)
-                            .map(|thread| thread.thread_info.cage_ids.lock().unwrap().clone())
-                    })
-                    .unwrap_or_default()
+            let parent_memory_region = {
+                let parent_mpk = mpk_running_cage(_parent_cageid)
+                    .expect("mpk_clone: parent cage has no MPK cage state");
+                let (image, _) = parent_mpk.running()
+                    .expect("mpk_clone: parent cage stopped running");
+                (image.memory_base as usize, image.memory_size)
             };
 
-            thread::spawn(move || {
-                //this tid is used to identify the os thread in the parent process. 
-                //This is easier than using the child process's pid because the helper thread always outlives the child process.
-                // let helper_tid = current_tid(); 
-                
-                // MPK has no Wasmtime epoch; pass a pointer to a static zero so
-                // lind_signal_init stores a valid (disabled) epoch handler address.
-                let epoch_pointer: *mut u64 = MPK_EPOCH.as_ptr();        
-                
-                // initialize the signal for the main thread of forked cage
-                lind_signal_init(
-                    child_cageid,
-                    epoch_pointer,
-                    new_tid as i32, //this is the first thread of the new cage
-                    true, /* this is the main thread */
-                );                
-                // For forked cages, the logical main thread runs in the child
-                // process, so map its initial thread to the child's PID/TID.
-                if let Some(cage) = get_cage(child_cageid) {
-                    cage.os_tid_map.insert(new_tid as i32, pid as i64);
+            // ── 2. Create a SOCK_SEQPACKET socketpair for syscall forwarding ──────────
+            //
+            // parent_fd: owned by the parent's worker thread  (recv requests, send responses)
+            // child_fd:  owned by the child process           (send requests, recv responses)
+            let mut fds: [c_int; 2] = [-1, -1];
+            let rc = unsafe {
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr())
+            };
+            assert!(
+                rc == 0,
+                "mpk_clone: socketpair failed: {}",
+                std::io::Error::last_os_error()
+            );
+            let parent_fd = fds[0];
+            let child_fd = fds[1];
+
+            // The child's context stack starts as a copy of the parent's, taken
+            // right before fork (no locks may be held across fork).
+            let context_stack = current_context_stack();
+            let context_stack_snapshot = unsafe { std::ptr::read(context_stack) };
+            let context_stack_alias_pages = context_stack_aliases(context_stack);
+
+            // ── 4. Fork the OS process ────────────────────────────────────────────────
+            get_cage(child_cageid)
+                .expect("forked cage disappeared before MPK entry")
+                .finish_initialization();
+            let pid = unsafe { libc::fork() };
+            assert!(
+                pid >= 0,
+                "mpk_clone: fork failed: {}",
+                std::io::Error::last_os_error()
+            );
+
+            if pid > 0 {
+                // ════════════════════════════════════════════════════════════════════
+                // PARENT PROCESS
+                // ════════════════════════════════════════════════════════════════════
+
+                // Parent does not need the child-side fd.
+                unsafe { libc::close(child_fd) };
+
+                // Install the child cage's MPK cage state with the child process PID.
+                // The child cage was created earlier (before this fork handler was called).
+                if let Some(child_cage) = get_cage(child_cageid) {
+                    let parent_cage = get_cage(_parent_cageid).expect("parent cage not found");
+                    if let Some(parent_mpk) = mpk_running_cage(_parent_cageid) {
+                        let (parent_image, _) = parent_mpk.running()
+                            .expect("mpk_clone: parent cage stopped running");
+                        let child_image = MpkImage { pid, pkru: 0, ..parent_image };
+                        // duplicate the child cage's vmmap so the parent can translate
+                        // addresses when dispatching syscalls from the child via the socket.
+                        if !parent_image.memory_base.is_null() {
+                            let child_vmmap = parent_cage.vmmap.read().clone();
+                            *child_cage.vmmap.write() = child_vmmap;
+                        }
+
+                        if let Err(error) = crate::lind_mpk::RuntimeInfo::insert_forked_mpk_cage(
+                            child_cageid,
+                            child_image,
+                        ) {
+                            eprintln!("[lind-mpk] failed to register forked cage: {error:#}");
+                            unsafe { libc::kill(pid, libc::SIGKILL) };
+                            return -libc::EBUSY;
+                        }
+                        child_cage
+                            .runtime_type
+                            .store(threei_const::RUNTIME_TYPE_MPK, Ordering::Release);
+                    }
+                } else {
+                    panic!(
+                        "mpk fork: no cage found with id {} (child_cageid)",
+                        child_cageid
+                    );
                 }
 
-
-                let thread_info = match setup_supervisor_stack(child_cageid, pid) {
-                    Ok(info) => Arc::new(info),
-                    Err(error) => {
-                        eprintln!("[lind-mpk] parent worker thread: setup_supervisor_stack failed for child cage {}: {}", child_cageid, error);
-                        return;
-                    }
-                };
-
-                let mut registered_cage_ids = parent_registered_cages;
-                registered_cage_ids.insert(child_cageid);
-
-                for cage_id in &registered_cage_ids {
-                    let mut cage_info = MpkCageThreadInfo {
-                        thread_info: Arc::clone(&thread_info),
-                        grate_cage_id: *cage_id,
-                        stack_addr: std::sync::atomic::AtomicUsize::new(0), //not needed, the worker thread does not enter the cage
-                        stack_base: 0,
-                        stack_size: 0,
-                        fs_base: 0,
-                        dtv: std::ptr::null_mut(),
-                        dtv_size: 0,
+                // Spawn a dedicated handler thread.  It blocks on recv (no polling)
+                // and dispatches every syscall from the child cage through threei.
+                let parent_tid = current_tid();
+                let parent_registered_cages =
+                    {
+                        mpk_running_cage(_parent_cageid)
+                            .and_then(|mpk_info| {
+                                let (_, threads) = mpk_info.running()?;
+                                let result = threads.read().get(&parent_tid).map(|thread| {
+                                    thread.thread_info.cage_ids.lock().unwrap().clone()
+                                });
+                                result
+                            })
+                            .unwrap_or_default()
                     };
-                    cage_info.thread_info.register_cage(*cage_id);
 
-                    if get_cage(*cage_id).is_some() {
-                        if let Some(mpk_info) = mpk_runtime_info(*cage_id) {
-                            if *cage_id != child_cageid {
-                                // The helper thread can enter parent-side cages while proxying
-                                // syscalls, so prepare stack/TLS for those contexts.
-                                if let Err(error) = cage_info.allocate_grate_stack() {
-                                    eprintln!(
-                                        "[lind-mpk] parent worker thread: stack allocation failed for cage {}: {}",
-                                        cage_id, error
-                                    );
-                                    return;
-                                }
-                                if let Err(error) =
-                                    cage_info.initialize_grate_tls(&mpk_info)
-                                {
-                                    eprintln!(
-                                        "[lind-mpk] parent worker thread: TLS initialization failed for cage {}: {}",
-                                        cage_id, error
-                                    );
-                                    return;
-                                }
-                                mpk_debug(format!("allocated grate stack for cage {}", cage_id));
-                            }
-                            mpk_info.threads.write().insert(pid, cage_info);
-                        } else {
-                            eprintln!("[lind-mpk] parent worker thread: cage {} has no MPKRuntimeInfo", cage_id);
+                thread::spawn(move || {
+                    //this tid is used to identify the os thread in the parent process.
+                    //This is easier than using the child process's pid because the helper thread always outlives the child process.
+                    // let helper_tid = current_tid();
+
+                    // MPK has no Wasmtime epoch; pass a pointer to a static zero so
+                    // lind_signal_init stores a valid (disabled) epoch handler address.
+                    let epoch_pointer: *mut u64 = MPK_EPOCH.as_ptr();
+
+                    // initialize the signal for the main thread of forked cage
+                    lind_signal_init(
+                        child_cageid,
+                        epoch_pointer,
+                        new_tid as i32, //this is the first thread of the new cage
+                        true,           /* this is the main thread */
+                    );
+                    // For forked cages, the logical main thread runs in the child
+                    // process, so map its initial thread to the child's PID/TID.
+                    if let Some(cage) = get_cage(child_cageid) {
+                        cage.os_tid_map.insert(new_tid as i32, pid as i64);
+                    }
+
+                    let thread_info = match setup_supervisor_stack(child_cageid, pid) {
+                        Ok(info) => Arc::new(info),
+                        Err(error) => {
+                            eprintln!(
+                                "[lind-mpk] parent worker thread: setup_supervisor_stack failed for child cage {}: {}",
+                                child_cageid, error
+                            );
                             return;
                         }
-                    } else {
-                        eprintln!("[lind-mpk] parent worker thread: cage {} not found", cage_id);
-                        return;
-                    }
-                }
-
-                loop {
-                    let mut msg = SyscallMsg {
-                        msg_kind: 0,
-                        syscall_num: 0,
-                        syscall_name: 0,
-                        self_cageid: 0,
-                        target_cageid: 0,
-                        arg1: 0, arg1_cageid: 0,
-                        arg2: 0, arg2_cageid: 0,
-                        arg3: 0, arg3_cageid: 0,
-                        arg4: 0, arg4_cageid: 0,
-                        arg5: 0, arg5_cageid: 0,
-                        arg6: 0, arg6_cageid: 0,
                     };
 
-                    // Block until the child sends a syscall request.
-                    let n = unsafe {
-                        libc::recv(
-                            parent_fd,
-                            &mut msg as *mut SyscallMsg as *mut libc::c_void,
-                            size_of::<SyscallMsg>(),
-                            0, // blocking – no MSG_DONTWAIT
-                        )
-                    };
+                    let mut registered_cage_ids = parent_registered_cages;
+                    registered_cage_ids.insert(child_cageid);
 
-                    if n <= 0 {
-                        // Child closed its socket end (process exited).  Worker exits.
-                        break;
-                    }
+                    for cage_id in &registered_cage_ids {
+                        let mut cage_info = MpkCageThreadInfo {
+                            thread_info: Arc::clone(&thread_info),
+                            grate_cage_id: *cage_id,
+                            stack_addr: std::sync::atomic::AtomicUsize::new(0), //not needed, the worker thread does not enter the cage
+                            stack_base: 0,
+                            stack_size: 0,
+                            fs_base: 0,
+                            dtv: std::ptr::null_mut(),
+                            dtv_size: 0,
+                        };
+                        cage_info.thread_info.register_cage(*cage_id);
 
-                    let resp = if msg.msg_kind == MSG_KIND_FETCH_PENDING_SIGNAL {
-                        SyscallResp {
-                            resp_kind: RESP_KIND_FETCH_PENDING_SIGNAL,
-                            retval: helper_take_pending_signal(child_cageid) as i64,
-                            execute_on_client: 0,
-                        }
-                    } else {
-                        // arch_prctl and set_tid_address must execute in the
-                        // originating client thread because they mutate
-                        // thread-local process state.
-                        if msg.syscall_num == libc::SYS_arch_prctl as u64
-                            || msg.syscall_num == libc::SYS_set_tid_address as u64
-                        {
-                            SyscallResp {
-                                resp_kind: RESP_KIND_SYSCALL,
-                                retval: 0,
-                                execute_on_client: 1,
+                        if get_cage(*cage_id).is_some() {
+                            if let Some(mpk_info) = mpk_running_cage(*cage_id) {
+                                let (image, threads) = mpk_info.running()
+                                    .expect("mpk_clone: cage stopped running");
+                                if *cage_id != child_cageid {
+                                    // The helper thread can enter parent-side cages while proxying
+                                    // syscalls, so prepare stack/TLS for those contexts.
+                                    if let Err(error) = cage_info.allocate_grate_stack() {
+                                        eprintln!(
+                                            "[lind-mpk] parent worker thread: stack allocation failed for cage {}: {}",
+                                            cage_id, error
+                                        );
+                                        return;
+                                    }
+                                    if let Err(error) = cage_info.initialize_grate_tls(&image) {
+                                        eprintln!(
+                                            "[lind-mpk] parent worker thread: TLS initialization failed for cage {}: {}",
+                                            cage_id, error
+                                        );
+                                        return;
+                                    }
+                                    mpk_debug(format!(
+                                        "allocated grate stack for cage {}",
+                                        cage_id
+                                    ));
+                                }
+                                threads.write().insert(pid, cage_info);
+                            } else {
+                                eprintln!(
+                                    "[lind-mpk] parent worker thread: cage {} has no MPK cage state",
+                                    cage_id
+                                );
+                                return;
                             }
                         } else {
-                            // Forward the syscall to threei on behalf of the child cage.
-                            let retval = threei::make_syscall(
-                                child_cageid,
-                                msg.syscall_num,
-                                msg.syscall_name,
-                                msg.target_cageid,
-                                msg.arg1, msg.arg1_cageid,
-                                msg.arg2, msg.arg2_cageid,
-                                msg.arg3, msg.arg3_cageid,
-                                msg.arg4, msg.arg4_cageid,
-                                msg.arg5, msg.arg5_cageid,
-                                msg.arg6, msg.arg6_cageid,
+                            eprintln!(
+                                "[lind-mpk] parent worker thread: cage {} not found",
+                                cage_id
                             );
-                            // Scheduling point of the forked cage's thread:
-                            // retire it if the call committed it to exit
-                            // (the child process waits to be killed).
-                            retire_pending_exit(None);
-                            let execute_on_client = if msg.syscall_num == SIGACTION_SYSCALL as u64 {
-                                1
-                            } else {
-                                0
-                            };
-                            SyscallResp {
-                                resp_kind: RESP_KIND_SYSCALL,
-                                retval,
-                                execute_on_client,
-                            }
+                            return;
                         }
-                    };
+                    }
 
-                    unsafe {
-                        libc::send(
-                            parent_fd,
-                            &resp as *const SyscallResp as *const libc::c_void,
-                            size_of::<SyscallResp>(),
-                            0,
-                        )
-                    };
+                    loop {
+                        let mut msg = SyscallMsg {
+                            msg_kind: 0,
+                            syscall_num: 0,
+                            syscall_name: 0,
+                            self_cageid: 0,
+                            target_cageid: 0,
+                            arg1: 0,
+                            arg1_cageid: 0,
+                            arg2: 0,
+                            arg2_cageid: 0,
+                            arg3: 0,
+                            arg3_cageid: 0,
+                            arg4: 0,
+                            arg4_cageid: 0,
+                            arg5: 0,
+                            arg5_cageid: 0,
+                            arg6: 0,
+                            arg6_cageid: 0,
+                        };
+
+                        // Block until the child sends a syscall request.
+                        let n = unsafe {
+                            libc::recv(
+                                parent_fd,
+                                &mut msg as *mut SyscallMsg as *mut libc::c_void,
+                                size_of::<SyscallMsg>(),
+                                0, // blocking – no MSG_DONTWAIT
+                            )
+                        };
+
+                        if n <= 0 {
+                            // Child closed its socket end (process exited).  Worker exits.
+                            break;
+                        }
+
+                        let resp = if msg.msg_kind == MSG_KIND_FETCH_PENDING_SIGNAL {
+                            SyscallResp {
+                                resp_kind: RESP_KIND_FETCH_PENDING_SIGNAL,
+                                retval: helper_take_pending_signal(child_cageid) as i64,
+                                execute_on_client: 0,
+                            }
+                        } else {
+                            // arch_prctl and set_tid_address must execute in the
+                            // originating client thread because they mutate
+                            // thread-local process state.
+                            if msg.syscall_num == libc::SYS_arch_prctl as u64
+                                || msg.syscall_num == libc::SYS_set_tid_address as u64
+                            {
+                                SyscallResp {
+                                    resp_kind: RESP_KIND_SYSCALL,
+                                    retval: 0,
+                                    execute_on_client: 1,
+                                }
+                            } else {
+                                // Forward the syscall to threei on behalf of the child cage.
+                                let retval = threei::make_syscall(
+                                    child_cageid,
+                                    msg.syscall_num,
+                                    msg.syscall_name,
+                                    msg.target_cageid,
+                                    msg.arg1,
+                                    msg.arg1_cageid,
+                                    msg.arg2,
+                                    msg.arg2_cageid,
+                                    msg.arg3,
+                                    msg.arg3_cageid,
+                                    msg.arg4,
+                                    msg.arg4_cageid,
+                                    msg.arg5,
+                                    msg.arg5_cageid,
+                                    msg.arg6,
+                                    msg.arg6_cageid,
+                                );
+                                // Scheduling point of the forked cage's thread:
+                                // retire it if the call committed it to exit
+                                // (the child process waits to be killed).
+                                retire_pending_exit(None);
+                                let execute_on_client =
+                                    if msg.syscall_num == SIGACTION_SYSCALL as u64 {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                SyscallResp {
+                                    resp_kind: RESP_KIND_SYSCALL,
+                                    retval,
+                                    execute_on_client,
+                                }
+                            }
+                        };
+
+                        unsafe {
+                            libc::send(
+                                parent_fd,
+                                &resp as *const SyscallResp as *const libc::c_void,
+                                size_of::<SyscallResp>(),
+                                0,
+                            )
+                        };
+                    }
+
+                    unsafe { libc::close(parent_fd) };
+                });
+
+                // Return the child cage id to the parent.
+                child_cageid as i32
+            } else {
+                // ════════════════════════════════════════════════════════════════════
+                // CHILD PROCESS
+                // ════════════════════════════════════════════════════════════════════
+
+                // Child does not need the parent-side fd.
+                unsafe { libc::close(parent_fd) }; // Publish the socket fd so child_syscall_handler can find it.
+                CHILD_SOCKET_FD.store(child_fd, Ordering::Release);
+                CHILD_ACTIVE_CAGEID.store(child_cageid, Ordering::Release);
+                let _ = CHILD_MEMORY_REGION.set(parent_memory_region);
+                install_child_sigusr2_handler();
+
+                // The context-stack page and its guest aliases are shared mappings
+                // and therefore still shared with the parent; make them private.
+                if let Err(error) = unsafe {
+                    privatize_context_stack_after_fork(
+                        context_stack,
+                        &context_stack_snapshot,
+                        &context_stack_alias_pages,
+                    )
+                } {
+                    panic!("mpk fork: {error}");
                 }
 
-                unsafe { libc::close(parent_fd) };
-            });
+                // Re-register the syscall interposition handlers in the child so that
+                // all subsequent syscalls from inside the dlmopen namespace are
+                // forwarded through the socket to the parent's worker thread. The
+                // glibc trampolines read them from the (now private) context stack;
+                // the process-wide default covers threads created later.
+                if !NO_INTERPOSE.load(Ordering::Acquire) {
+                    let handlers = InterposeHandlers {
+                        handler: Some(child_syscall_handler),
+                        make_threei_call: Some(child_make_threei_call_handler),
+                    };
+                    set_interpose_handlers(handlers);
+                    unsafe { (*context_stack).set_interpose_handlers(handlers) };
+                }
 
-            // Return the child cage id to the parent.
-            child_cageid as i32
-        } else {
-            // ════════════════════════════════════════════════════════════════════
-            // CHILD PROCESS
-            // ════════════════════════════════════════════════════════════════════
+                // Update the active context to reflect the new child cage id.
+                update_active_cage_context(child_cageid, _parent_cageid);
 
-            // Child does not need the parent-side fd.
-            unsafe { libc::close(parent_fd) };        // Publish the socket fd so child_syscall_handler can find it.
-            CHILD_SOCKET_FD.store(child_fd, Ordering::Release);
-            CHILD_ACTIVE_CAGEID.store(child_cageid, Ordering::Release);
-            let _ = CHILD_MEMORY_REGION.set(parent_memory_region);
-            install_child_sigusr2_handler();
-
-            // The context-stack page and its guest aliases are shared mappings
-            // and therefore still shared with the parent; make them private.
-            if let Err(error) = unsafe {
-                privatize_context_stack_after_fork(
-                    context_stack,
-                    &context_stack_snapshot,
-                    &context_stack_alias_pages,
-                )
-            } {
-                panic!("mpk fork: {error}");
+                // Resume the guest syscall entry like the GS-fork child instead
+                // of returning through the clone handler frames, which would
+                // return the parent's result.
+                set_guest_fork_result(child_result);
+                unsafe { longjmp(jump_buffer.cast(), 1) }
             }
-
-            // Re-register the syscall interposition handlers in the child so that
-            // all subsequent syscalls from inside the dlmopen namespace are
-            // forwarded through the socket to the parent's worker thread. The
-            // glibc trampolines read them from the (now private) context stack;
-            // the process-wide default covers threads created later.
-            if !NO_INTERPOSE.load(Ordering::Acquire) {
-                let handlers = InterposeHandlers {
-                    handler: Some(child_syscall_handler),
-                    make_threei_call: Some(child_make_threei_call_handler),
-                };
-                set_interpose_handlers(handlers);
-                unsafe { (*context_stack).set_interpose_handlers(handlers) };
-            }
-
-            // Update the active context to reflect the new child cage id.
-            update_active_cage_context(child_cageid, _parent_cageid);
-
-            // Resume the guest syscall entry like the GS-fork child instead
-            // of returning through the clone handler frames, which would
-            // return the parent's result.
-            set_guest_fork_result(child_result);
-            unsafe { longjmp(jump_buffer.cast(), 1) }
-        }
         }
     }
 }
@@ -2000,24 +2105,25 @@ fn inner_mpk_clone_syscall_entry(
 fn mpk_exit_thread(exiting_cageid: u64, exit_status: u64) -> i32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if let Some(mpk_info) = mpk_runtime_info(exiting_cageid) {
+        if let Some(mpk_info) = mpk_running_cage(exiting_cageid) {
             let mut cage_tid = 0;
-            let cage_pid = mpk_info.pid;
+            let (image, threads) = mpk_info.running()
+                .expect("mpk_exit: cage stopped running");
+            let cage_pid = image.pid;
             if cage_pid != 0 {
                 cage_tid = unsafe { (*current_context_stack()).os_tid as libc::pid_t };
             } else {
                 cage_tid = current_tid();
             }
 
-            let exit_stack = mpk_info
-                .threads
+            let exit_stack = threads
                 .read()
                 .get(&cage_tid)
                 .map(|entry| entry.thread_info.exit_stack.load(Ordering::Acquire))
                 .unwrap_or(0);
 
             if exit_stack != 0 {
-                drop(mpk_info);
+                drop(threads);
                 return unsafe { call_mpk_exit_on_stack(exit_stack, exit_status, exiting_cageid) };
             }
         }
@@ -2027,11 +2133,7 @@ fn mpk_exit_thread(exiting_cageid: u64, exit_status: u64) -> i32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn call_mpk_exit_on_stack(
-    stack_top: usize,
-    exit_status: u64,
-    exiting_cageid: u64,
-) -> i32 {
+unsafe fn call_mpk_exit_on_stack(stack_top: usize, exit_status: u64, exiting_cageid: u64) -> i32 {
     let aligned_stack = stack_top & !0xf;
     let handler = mpk_exit_syscall_entry_inner as usize;
     let ret: i32;
@@ -2057,13 +2159,16 @@ unsafe fn call_mpk_exit_on_stack(
 /// Releases the MPK runtime state of `cage_id` once its last thread exited
 /// (Lind-IF TerminateCage): kills the host process of a forked cage, or closes
 /// the cage's dlmopen namespace and unmaps its memory.
-pub(crate) fn release_cage_runtime(cage_id: u64) {
-    let Some(mpk_info) = remove_mpk_runtime_info(cage_id) else {
+pub(super) fn release_cage_runtime(cage_id: u64, image: Option<MpkImage>) {
+    let Some(image) = image else {
         return;
     };
-    let cage_pid = mpk_info.pid;
+    let cage_pid = image.pid;
     let my_pid = unsafe { libc::getpid() };
-    mpk_debug(format!("mpk_terminate_cage: cage {} cage_pid={}, my_pid={}", cage_id, cage_pid, my_pid));
+    mpk_debug(format!(
+        "mpk_terminate_cage: cage {} cage_pid={}, my_pid={}",
+        cage_id, cage_pid, my_pid
+    ));
 
     if cage_pid != 0 {
         // If the cage has a non-zero PID and it's different from our own,
@@ -2071,9 +2176,13 @@ pub(crate) fn release_cage_runtime(cage_id: u64) {
         assert!(
             cage_pid != my_pid,
             "mpk_terminate_cage: Cannot kill self (cage_pid={}, my_pid={})",
-            cage_pid, my_pid
+            cage_pid,
+            my_pid
         );
-        mpk_debug(format!("mpk_terminate_cage: killing child process {}", cage_pid));
+        mpk_debug(format!(
+            "mpk_terminate_cage: killing child process {}",
+            cage_pid
+        ));
         unsafe {
             libc::kill(cage_pid, libc::SIGKILL);
         }
@@ -2081,48 +2190,46 @@ pub(crate) fn release_cage_runtime(cage_id: u64) {
         // Close the dlmopen handles for this cage's isolated namespace
         mpk_debug("mpk_terminate_cage: closing dlmopen handles");
         unsafe {
-            if !mpk_info.loader_libc_handle.is_null() {
-                libc::dlclose(mpk_info.loader_libc_handle);
+            if !image.loader_libc_handle.is_null() {
+                libc::dlclose(image.loader_libc_handle);
             }
-            if !mpk_info.loader_cage_handle.is_null() {
-                libc::dlclose(mpk_info.loader_cage_handle);
+            if !image.loader_cage_handle.is_null() {
+                libc::dlclose(image.loader_cage_handle);
             }
         }
         // Unmap the cage's 4 GB virtual address space.
-        if !mpk_info.memory_base.is_null() && mpk_info.memory_size > 0 {
+        if !image.memory_base.is_null() && image.memory_size > 0 {
             mpk_debug("mpk_terminate_cage: unmapping cage memory region");
-            gs_fork::release_cage_memory(cage_id, mpk_info.memory_base as usize);
+            gs_fork::release_cage_memory(cage_id, image.memory_base as usize);
         }
-        // Remaining MpkThreadInfos in the threads map are freed when the
-        // last reference to MPKRuntimeInfo is dropped.
+        // The terminated cage retains its thread resources separately.
     }
 }
 
-extern "C" fn mpk_exit_syscall_entry_inner(
-    exit_status: u64,
-    exiting_cageid: u64,
-) -> i32 {
-    mpk_debug(format!("mpk_exit: cage {} exiting with status {}", exiting_cageid, exit_status));
+extern "C" fn mpk_exit_syscall_entry_inner(exit_status: u64, exiting_cageid: u64) -> i32 {
+    mpk_debug(format!(
+        "mpk_exit: cage {} exiting with status {}",
+        exiting_cageid, exit_status
+    ));
 
-    // `mpk_info` stays alive until this thread exits below: it owns the stack
-    // this may run on, and TerminateCage removes it from the table.
-    let mpk_info = mpk_runtime_info(exiting_cageid);
+    // Keep the cage through TerminateCage so its terminated state retains the
+    // thread resources until they can be handed to the reaper.
+    let mpk_info = mpk_running_cage(exiting_cageid);
     if let Some(cage) = get_cage(exiting_cageid) {
         let thread = {
-            mpk_info
-                .as_ref()
-                .map(|mpk_info| {
-                    if mpk_info.pid != 0 {
-                        // Retrieve the thread ID from MPKSupervisorCtxStack, we cant use gettid() directly.
-                        unsafe { (*current_context_stack()).os_tid as libc::pid_t }
-                    } else {
-                        // Forget the guest stack recorded for this thread of
-                        // a cage running in this process.
-                        let cage_tid = current_tid();
-                        gs_fork::forget_guest_stack(cage_tid);
-                        cage_tid
-                    }
+            mpk_info.as_ref().and_then(|mpk_info| {
+                let (image, _) = mpk_info.running()?;
+                Some(if image.pid != 0 {
+                    // Retrieve the thread ID from MPKSupervisorCtxStack, we cant use gettid() directly.
+                    unsafe { (*current_context_stack()).os_tid as libc::pid_t }
+                } else {
+                    // Forget the guest stack recorded for this thread of
+                    // a cage running in this process.
+                    let cage_tid = current_tid();
+                    gs_fork::forget_guest_stack(cage_tid);
+                    cage_tid
                 })
+            })
         };
 
         if let Some(cage_tid) = thread {
@@ -2135,24 +2242,34 @@ extern "C" fn mpk_exit_syscall_entry_inner(
             // Core completes the thread exit; for the last thread it releases
             // the cage's runtime state (release_cage_runtime via
             // TerminateCage) and finalizes the cage.
-            let is_last = lind_if::core().thread_exited(exiting_cageid, lind_tid as lind_if::ThreadId);
-            mpk_debug(format!("mpk_exit: cage {} is_last_thread: {}", exiting_cageid, is_last));
+            let is_last =
+                lind_if::core().thread_exited(exiting_cageid, lind_tid as lind_if::ThreadId);
+            mpk_debug(format!(
+                "mpk_exit: cage {} is_last_thread: {}",
+                exiting_cageid, is_last
+            ));
             if is_last {
+                if let Some(thread_info) = mpk_info.as_ref().and_then(|cage| cage.supervisor(cage_tid)) {
+                    crate::lind_mpk::RuntimeInfo::queue_thread_info_for_reap(
+                        current_tid(),
+                        thread_info,
+                    );
+                }
                 // Decrement the cage counter
                 if let Some(lind_manager) = LIND_MANAGER.get() {
-                    //ultimate teardown if this was the last cage
-                    if lind_manager.decrement_and_is_zero() {
-                        mpk_debug(format!("mpk_exit: no more cages, exiting (exit_group) with status {}", exit_status));
-                        //no more cages => exitgroup
-                        unsafe { libc::syscall(libc::SYS_exit_group, exit_status); }
-                    }
+                    // Boot owns process-wide teardown, even when an MPK
+                    // thread is the last guest thread across all runtimes.
+                    lind_manager.cage_exited(exit_status as i32);
                 }
             } else {
                 if let Some(mpk_info) = mpk_info.as_ref() {
-                    let thread_info = mpk_info.threads.write().remove(&cage_tid).map(|cage_thread_info| {
-                        Arc::clone(&cage_thread_info.thread_info)
-                    });
-    
+                    let thread_info = mpk_info
+                        .threads()
+                        .expect("mpk_exit: cage has no thread map")
+                        .write()
+                        .remove(&cage_tid)
+                        .map(|cage_thread_info| Arc::clone(&cage_thread_info.thread_info));
+
                     if let Some(thread_info) = thread_info {
                         let clear_tid_addr = thread_info.child_tid.swap(0, Ordering::SeqCst);
                         if clear_tid_addr != 0 {
@@ -2171,38 +2288,56 @@ extern "C" fn mpk_exit_syscall_entry_inner(
                                 );
                             }
                         }
-    
+
                         let cage_ids = thread_info.cage_ids.lock().unwrap().clone();
                         for cage_id in cage_ids {
                             if cage_id == exiting_cageid {
                                 continue;
                             }
-                            if let Some(mpk_info) = mpk_runtime_info(cage_id) {
-                                mpk_info.threads.write().remove(&cage_tid);
+                            if let Some(mpk_info) = mpk_running_cage(cage_id) {
+                                if let Some(threads) = mpk_info.threads() {
+                                    threads.write().remove(&cage_tid);
+                                }
                                 //log the removal of the thread info for this cage
-                                mpk_debug(format!("mpk_exit: removed thread info for tid={} from cage {}", cage_tid, cage_id));
+                                mpk_debug(format!(
+                                    "mpk_exit: removed thread info for tid={} from cage {}",
+                                    cage_tid, cage_id
+                                ));
+                                drop(mpk_info);
                             }
                         }
-    
+
                         // We are still executing on this OS thread's supervisor stack, which
                         // `thread_info` owns. Hand the last reference to the reaper thread so
                         // it is only dropped (and the stack unmapped) once this OS thread has
                         // actually exited.
-                        crate::lind_mpk::RuntimeInfo::queue_thread_info_for_reap(cage_tid, thread_info);
-                    }
-                    else {
-                        mpk_debug(format!("mpk_exit: no thread info found for cage {}", exiting_cageid));
+                        crate::lind_mpk::RuntimeInfo::queue_thread_info_for_reap(
+                            cage_tid,
+                            thread_info,
+                        );
+                    } else {
+                        mpk_debug(format!(
+                            "mpk_exit: no thread info found for cage {}",
+                            exiting_cageid
+                        ));
                     }
                 }
             }
         } else {
-            mpk_debug(format!("mpk_exit: cage {} has no MPKRuntimeInfo", exiting_cageid));
+            mpk_debug(format!(
+                "mpk_exit: cage {} has no MPK cage state",
+                exiting_cageid
+            ));
         }
     } else {
         mpk_debug(format!("mpk_exit: cage {} not found", exiting_cageid));
     }
 
-    mpk_debug(format!("mpk_exit: cage {} cleanup complete, exiting (exit, not exit_group) with status {}", exiting_cageid, exit_status));
+    mpk_debug(format!(
+        "mpk_exit: cage {} cleanup complete, exiting (exit, not exit_group) with status {}",
+        exiting_cageid, exit_status
+    ));
+    drop(mpk_info);
 
     //Here the thread is terminated. (exit does not return in this implementation)
     //it is assumed that there are no references to rust objects stored on the supervisor stack at this point.
@@ -2212,8 +2347,6 @@ extern "C" fn mpk_exit_syscall_entry_inner(
 
     0 //dummy
 }
-
-
 
 pub extern "C" fn mpk_set_return_stack_syscall_entry(
     _cageid: u64,
@@ -2240,7 +2373,7 @@ pub extern "C" fn mpk_set_return_stack_syscall_entry(
     // | context n          |
     // |--------------------|
 
-    // context n is the context (rsp, pkru) of the grate that called us. 
+    // context n is the context (rsp, pkru) of the grate that called us.
     // => we need to modify rsp in context n - 1
 
     //assembly read gsbase
@@ -2257,12 +2390,8 @@ pub extern "C" fn mpk_set_return_stack_syscall_entry(
         panic!("mpk_set_return_stack_syscall_entry: gsbase is not set");
     }
 
-    
-0
-
+    0
 }
-
-
 
 pub extern "C" fn mpk_make_threei_call_wrapper(
     self_cageid: u64, // is required to get the cage instance

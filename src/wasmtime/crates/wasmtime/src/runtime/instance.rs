@@ -41,6 +41,9 @@ use super::Val;
 ///     The first (root) Wasm instance in a process.  
 ///     Argument: the cageid associated with this instance.
 ///
+/// - `InstantiatePrepared`:
+///     The initial cage's memory layout was already prepared during `init_cage`.
+///
 /// - `InstantiateChild`:
 ///     A child Wasm instance created via a fork-like operation.  
 ///     Arguments:
@@ -57,6 +60,7 @@ use super::Val;
 #[allow(missing_docs)]
 pub enum InstantiateType {
     InstantiateFirst(u64),
+    InstantiatePrepared(u64),
     InstantiateChild {
         parent_cageid: u64,
         child_cageid: u64,
@@ -65,6 +69,96 @@ pub enum InstantiateType {
         cageid: u64,
         memory_base: *mut u32,
     },
+}
+
+impl Instance {
+    /// Prepare the initial image footprint and the grate-worker stack arena.
+    ///
+    /// If `legacy_base` is supplied, also initialize the legacy vmmap metadata.
+    /// For Lind-IF startup Core has already initialized the reservation.
+    pub fn prepare_lind_initial_memory(
+        module: &Module,
+        cageid: u64,
+        legacy_base: Option<usize>,
+    ) -> Result<u32> {
+        let dylink = module.dylink_meminfo();
+        let (start, accessible, arena_base, arena_size) = if let Some(info) = dylink {
+            let data = round_up_size(
+                round_up_size(info.memory_size, info.memory_alignment),
+                PAGESIZE,
+            );
+            let stack = round_up_size(GUARD_SIZE + DEFAULT_STACKSIZE + GUARD_SIZE, PAGESIZE);
+            (stack, data, 0, 0)
+        } else {
+            let memories = &module.compiled_module().module().memories;
+            let memory = memories
+                .get(MemoryIndex::from_u32(0))
+                .ok_or_else(|| format_err!("module has no linear memory"))?;
+            let bytes = memory
+                .minimum_byte_size()
+                .map_err(|_| format_err!("minimum memory size overflow"))?;
+            let aligned = bytes
+                .checked_add((1 << PAGESHIFT) - 1)
+                .ok_or_else(|| format_err!("minimum memory size overflow"))?
+                & !((1 << PAGESHIFT) - 1);
+            let base = u32::try_from(aligned)
+                .map_err(|_| format_err!("minimum memory exceeds 32-bit address space"))?;
+            let size = lind_platform_const::MAX_GRATE_WORKERS as usize
+                * (lind_platform_const::GRATE_STACK_GUARD_SIZE as usize
+                    + lind_platform_const::GRATE_STACK_SLOT_SIZE as usize);
+            (0, base, base, size)
+        };
+        let end = (start as u64)
+            .checked_add(accessible as u64)
+            .and_then(|end| end.checked_add(arena_size as u64))
+            .filter(|end| *end <= 1u64 << 32)
+            .ok_or_else(|| format_err!("initial memory exceeds 32-bit address space"))?;
+        if let Some(base) = legacy_base {
+            init_vmmap(
+                cageid,
+                base,
+                0,
+                Some((end >> PAGESHIFT) as usize),
+                cage::VmmapBitWidth::Vmmap32Bit,
+            );
+        }
+
+        let map = |address: u32, length: usize, prot: i32| -> Result<()> {
+            if length == 0 {
+                return Ok(());
+            }
+            let result = make_syscall(
+                cageid,
+                MMAP_SYSCALL as u64,
+                0,
+                cageid,
+                address as u64,
+                cageid,
+                length as u64,
+                cageid,
+                prot as u64,
+                cageid,
+                (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as u64,
+                cageid,
+                u64::MAX,
+                cageid,
+                0,
+                cageid,
+            );
+            ensure!(
+                result == address as i64,
+                "initial memory mapping failed: {result}"
+            );
+            Ok(())
+        };
+        map(start, accessible as usize, PROT_READ | PROT_WRITE)?;
+        if dylink.is_none() {
+            map(arena_base, arena_size, PROT_NONE)?;
+            lind_platform_const::init_stack_arena_base(cageid as usize, arena_base)
+                .map_err(|error| format_err!("cannot initialize grate stack arena: {error}"))?;
+        }
+        Ok(arena_base)
+    }
 }
 
 /// An instantiated WebAssembly module.
@@ -388,6 +482,9 @@ impl Instance {
     ///   each worker executes with its own independent Wasm stack range even
     ///   though workers share the same linear-memory object.
     ///
+    /// - `InstantiatePrepared(cageid)` uses the initial layout already created
+    ///   by Lind-IF `init_cage`, without remapping or resetting the heap.
+    ///
     /// - `InstantiateChild { parent_cageid, child_cageid }` corresponds to fork
     ///   semantics. After discovering the child instance’s memory base, lind-wasm
     ///   clones the parent’s memory mappings / state into the child via
@@ -445,195 +542,14 @@ impl Instance {
                     }
                 };
 
-                let (start_addr, required_memory_size) = if dylink_enabled {
-                    // for dynamic builds, we manually calcuate the initial memory region
-                    // which is stack size + data region size
-                    let module_meminfo = module.dylink_meminfo().unwrap();
-                    let rounded_data_size =
-                        round_up_size(module_meminfo.memory_size, module_meminfo.memory_alignment);
-                    // module size is a memory region located after stack, used for storing constant data
-                    let rounded_data_size = round_up_size(rounded_data_size, PAGESIZE);
-                    // initial page includes the stack size and the guard size surrounded by it
-
-                    let stack_size = GUARD_SIZE + DEFAULT_STACKSIZE + GUARD_SIZE;
-                    let rounded_stack_size = round_up_size(stack_size, PAGESIZE);
-
-                    lind_log!(
-                        DYLINK,
-                        "[debug] main module allocate {} + {} bytes",
-                        rounded_stack_size,
-                        rounded_data_size
-                    );
-
-                    (rounded_stack_size, rounded_data_size)
-                } else {
-                    // retrieve the initial memory size for static module
-                    let memories = &module.compiled_module().module().memories;
-                    let memory = memories.get(MemoryIndex::from_u32(0)).unwrap();
-                    // in wasmtime, one page is 65536 bytes, so we need to convert to host pagesize
-                    // 1. Get minimum bytes from Wasmtime’s own metadata.
-                    let min_bytes = memory
-                        .minimum_byte_size()
-                        .expect("minimum memory size overflow");
-
-                    // 2. Convert bytes to pages.
-                    let host_page_size: u64 = 1 << PAGESHIFT; // 4 KiB
-                    let minimal_pages = (min_bytes + host_page_size - 1) / host_page_size; // ceil_div
-
-                    let minimal_size = minimal_pages << PAGESHIFT;
-
-                    // For statically linked main modules, we reserve a dedicated "grate stack arena"
-                    // at the end of the module's initially required memory region.
-                    //
-                    // Layout in linear memory:
-                    //
-                    //   0
-                    //   |
-                    //   |<---------------- minimal_size ---------------->|
-                    //   |                                                |
-                    //   +------------------------------------------------+
-                    //   |   module memory required by the main module    |
-                    //   |   (static data / heap-visible initial region)  |
-                    //   +------------------------------------------------+  <- stack_arena_base
-                    //   | guard | worker 1 stack slot | guard | worker 2 stack slot | ...
-                    //   +-------------------------------------------------------------
-                    //   | ... repeated for all grate workers ...
-                    //   +-------------------------------------------------------------
-                    //   | guard | worker N stack slot |
-                    //   +-------------------------------------------------------------
-                    //
-                    // where
-                    //
-                    //   `N = MAX_GRATE_WORKERS`
-                    //
-                    // and each worker consumes exactly:
-                    //
-                    //   `GRATE_STACK_GUARD_SIZE + GRATE_STACK_SLOT_SIZE`
-                    //
-                    // bytes inside the arena.
-                    //
-                    // Therefore, the total reserved arena size is:
-                    //
-                    //   `stack_arena_size = MAX_GRATE_WORKERS *
-                    //       (GRATE_STACK_GUARD_SIZE + GRATE_STACK_SLOT_SIZE)`
-                    //
-                    // The arena begins at `stack_arena_base`, which is chosen by rounding the
-                    // module's minimal required memory size upward to a host page boundary.
-                    // This guarantees that the worker-stack region starts at a page-aligned
-                    // location after the module's initial memory footprint.
-                    //
-                    // Why can `stack_arena_size` be globally constant?
-                    //
-                    // Because grate workers are created from one fixed runtime configuration:
-                    // every grate instance uses the same
-                    //
-                    //   - MAX_GRATE_WORKERS
-                    //   - GRATE_STACK_GUARD_SIZE
-                    //   - GRATE_STACK_SLOT_SIZE
-                    //
-                    // constants.
-                    //
-                    // In other words, the worker-pool width and the per-worker stack layout are
-                    // not instance-specific; they are part of the global lind-wasm platform
-                    // configuration. As a result, every grate-enabled instance reserves the same
-                    // total amount of stack-arena space, and worker `i` always maps to the same
-                    // slot formula relative to `stack_arena_base`.
-                    //
-                    // This uniform layout is especially important because multiple Wasmtime stores
-                    // may attach to the same underlying linear memory. Since workers do not get
-                    // separate linear memories, they must instead be isolated by assigning each
-                    // one a disjoint stack slot inside this shared arena.
-                    stack_arena_base = round_up_size(minimal_size as u32, PAGESIZE) as u32;
-
-                    let stack_arena_size = lind_platform_const::MAX_GRATE_WORKERS as usize
-                        * (lind_platform_const::GRATE_STACK_GUARD_SIZE as usize
-                            + lind_platform_const::GRATE_STACK_SLOT_SIZE as usize);
-
-                    lind_platform_const::init_stack_arena_base(cageid as usize, stack_arena_base)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "failed to initialize stack arena base for cageid {}: {}",
-                                cageid, e
-                            )
-                        });
-
-                    (
-                        0,
-                        (stack_arena_base as usize + stack_arena_size)
-                            .try_into()
-                            .expect("allocated memory is larger than 4GB"),
-                    )
-                };
-
-                let required_memory_page = (start_addr + required_memory_size) >> PAGESHIFT;
-
-                init_vmmap(
-                    cageid,
-                    memory_base,
-                    0,
-                    Some(required_memory_page as usize),
-                    cage::VmmapBitWidth::Vmmap32Bit,
-                );
-                // Allocated memory should include stack AND constant data region
-
-                // Only mark the module's own footprint RW; the grate stack arena
-                // stays PROT_NONE until a worker claims its slot (create_worker),
-                // so non-grate cages never fault in or fork-copy it.
-                let initial_accessible_size = if dylink_enabled {
-                    required_memory_size
-                } else {
-                    stack_arena_base
-                };
-
-                // This is a direct underlying RawPOSIX call, so the `name` field will not be used.
-                // We pass `0` here as a placeholder to avoid any unnecessary performance overhead.
-                make_syscall(
-                    cageid,                // self cageid
-                    (MMAP_SYSCALL) as u64, // syscall num
-                    0, // since wasmtime operates with lower level memory, it always interacts with underlying os
-                    cageid, // target cageid (should be same)
-                    start_addr as u64,
-                    cageid,
-                    initial_accessible_size as u64,
-                    cageid,
-                    (PROT_READ | PROT_WRITE) as u64,
-                    cageid,
-                    (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as u64,
-                    cageid,
-                    // we need to pass -1 here, but since make_syscall only accepts u64
-                    // and rust does not directly allow things like -1 as u64, so we end up with this weird thing
-                    (0 - 1) as u64,
-                    cageid,
-                    0,
-                    cageid,
-                );
-
-                // Reserve the rest of the arena as a PROT_NONE vmmap entry so
-                // vmmap's free-space search can't hand a guard page or an
-                // inactive worker slot to an unrelated guest mmap(). Still
-                // skipped by fork_vmmap, since it stays PROT_NONE.
+                stack_arena_base = Instance::prepare_lind_initial_memory(
+                    module, cageid, Some(memory_base),
+                )?;
+            }
+            InstantiateType::InstantiatePrepared(cageid) => {
                 if !dylink_enabled {
-                    let stack_arena_size = lind_platform_const::MAX_GRATE_WORKERS as usize
-                        * (lind_platform_const::GRATE_STACK_GUARD_SIZE as usize
-                            + lind_platform_const::GRATE_STACK_SLOT_SIZE as usize);
-                    make_syscall(
-                        cageid,
-                        (MMAP_SYSCALL) as u64,
-                        0,
-                        cageid,
-                        stack_arena_base as u64,
-                        cageid,
-                        stack_arena_size as u64,
-                        cageid,
-                        (PROT_NONE) as u64,
-                        cageid,
-                        (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as u64,
-                        cageid,
-                        (0 - 1) as u64,
-                        cageid,
-                        0,
-                        cageid,
-                    );
+                    stack_arena_base = lind_platform_const::get_stack_arena_base(cageid as usize)
+                        .ok_or_else(|| format_err!("missing prepared grate stack arena"))?;
                 }
             }
             // InstantiateChild: this is the child wasm instance forked by parent
@@ -724,7 +640,7 @@ impl Instance {
         let instanceid = instance.id.instance();
 
         match instantiate_type {
-            InstantiateType::InstantiateFirst(_) => {
+            InstantiateType::InstantiateFirst(_) | InstantiateType::InstantiatePrepared(_) => {
                 if let Some(start) = start {
                     instance.start_raw(store, start)?;
                 }

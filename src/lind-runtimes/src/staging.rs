@@ -38,7 +38,11 @@ impl<S> StagingTable<S> {
 
     /// Register the initial thread of `staging_id`. Returns `Ok(false)` if
     /// `staging_id` is not staged.
-    pub(crate) fn set_main_thread(&self, staging_id: CageId, thread_id: ThreadId) -> LindResult<bool> {
+    pub(crate) fn set_main_thread(
+        &self,
+        staging_id: CageId,
+        thread_id: ThreadId,
+    ) -> LindResult<bool> {
         let mut staged = self.0.lock().unwrap();
         let Some((_, cage)) = staged.iter_mut().find(|(id, _)| *id == staging_id) else {
             return Ok(false);

@@ -102,6 +102,8 @@ pub const LOCK_NB: i32 = 4;
 //for mmap/munmap syscall
 pub const MAP_FIXED: u32 = 16;
 pub const MAP_ANONYMOUS: u32 = 32;
+/// Lind-internal mapping owned by the runtime, permitted only during cage initialization.
+pub const MAP_RUNTIME: u32 = 0x0200_0000;
 pub const MAP_HUGE_SHIFT: i32 = 26;
 pub const MAP_HUGETLB: i32 = 262144;
 

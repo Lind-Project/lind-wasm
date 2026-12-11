@@ -10,13 +10,15 @@ use std::sync::Arc;
 use sysdefs::constants::err_const::{get_errno, handle_errno, syscall_error, Errno};
 use sysdefs::constants::fs_const::{
     AT_FDCWD, FIOASYNC, FIONBIO, FIONREAD, F_GETLK64, F_SETLK64, F_SETLKW64, MAP_ANONYMOUS,
-    MAP_FIXED, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, O_CLOEXEC, PAGESHIFT, PAGESIZE, PROT_EXEC,
-    PROT_NONE, PROT_READ, PROT_WRITE, SHMMAX, SHMMIN, SHM_DEST, SHM_RDONLY, STDERR_FILENO,
-    STDIN_FILENO, STDOUT_FILENO, TIOCGWINSZ,
+    MAP_FIXED, MAP_POPULATE, MAP_PRIVATE, MAP_RUNTIME, MAP_SHARED, O_CLOEXEC, PAGESHIFT, PAGESIZE,
+    PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, SHMMAX, SHMMIN, SHM_DEST, SHM_RDONLY,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TIOCGWINSZ,
 };
 
 use sysdefs::constants::lind_platform_const::{
-    FDKIND_KERNEL, MAXFD, RAWPOSIX_CAGEID, UNUSED_ARG, UNUSED_ID, UNUSED_NAME, WASMTIME_CAGEID,
+    FDKIND_KERNEL, MAXFD, RAWPOSIX_CAGEID, 
+    RUNTIME_TYPE_LFI, //FIXME: This has nothing to do here, but shared memory requires it for now
+    UNUSED_ARG, UNUSED_ID, UNUSED_NAME, WASMTIME_CAGEID,
 };
 use sysdefs::constants::syscall_const::{MMAP_SYSCALL, MPROTECT_SYSCALL};
 use sysdefs::constants::sys_const::{DEFAULT_GID, DEFAULT_UID, SIGPIPE};
@@ -875,6 +877,7 @@ pub extern "C" fn mmap_syscall(
         | MAP_NORESERVE as i32
         | MAP_POPULATE as i32
         | MAP_STACK as i32
+        | MAP_RUNTIME as i32
         | ignored_flags;
     if flags & !allowed_flags != 0 {
         lind_debug_panic!(
@@ -910,6 +913,21 @@ pub extern "C" fn mmap_syscall(
         return syscall_error(Errno::EINVAL, "mmap", "length overflow") as i64;
     };
 
+    let mut vmmap = cage.vmmap.write();
+    // The vmmap lock also synchronizes with finish_initialization, so no
+    // runtime mapping can be registered after the cage begins guest execution.
+    if flags & MAP_RUNTIME as i32 != 0 {
+        if !cage.is_initializing.load(Ordering::Acquire) {
+            return syscall_error(
+                Errno::EINVAL,
+                "mmap",
+                "MAP_RUNTIME can only be used during cage initialization",
+            ) as i64;
+        }
+        if rounded_length == 0 {
+            return syscall_error(Errno::EINVAL, "mmap", "empty runtime mapping") as i64;
+        }
+    }
     let mut useraddr = addr;
     // if MAP_FIXED is not set, then we need to find an address for the user
     if flags & MAP_FIXED as i32 == 0 {
@@ -939,12 +957,14 @@ pub extern "C" fn mmap_syscall(
         useraddr = vmmap.page_num_to_user(space.start());
     }
 
-    if !cage
-        .vmmap
-        .read()
-        .contains_user_range(useraddr, rounded_length)
-    {
+    if !vmmap.contains_user_range(useraddr, rounded_length) {
         return syscall_error(Errno::EINVAL, "mmap", "address range outside cage") as i64;
+    }
+    if vmmap.overlaps_runtime_reservation(
+        vmmap.user_to_page_num(useraddr),
+        rounded_length >> PAGESHIFT,
+    ) {
+        return syscall_error(Errno::EINVAL, "mmap", "runtime-reserved address range") as i64;
     }
 
     flags |= MAP_FIXED as i32;
@@ -982,7 +1002,6 @@ pub extern "C" fn mmap_syscall(
             panic!("MAP_FIXED not fixed");
         }
 
-        let mut vmmap = cage.vmmap.write();
         let backing = {
             if flags as u32 & MAP_ANONYMOUS > 0 {
                 MemoryBackingType::Anonymous
@@ -1013,7 +1032,7 @@ pub extern "C" fn mmap_syscall(
 
         let page_num = vmmap.user_to_page_num(useraddr);
         // update vmmap entry
-        let _ = vmmap.add_entry_with_overwrite(
+        if let Err(error) = vmmap.add_entry_with_overwrite(
             page_num,
             rounded_length >> PAGESHIFT,
             prot,
@@ -1023,7 +1042,10 @@ pub extern "C" fn mmap_syscall(
             off,
             len as i64,
             cageid,
-        );
+        ) {
+            lind_log!(Default, "mmap: failed to record mapping: {error}");
+            return syscall_error(Errno::EINVAL, "mmap", "failed to record mapping") as i64;
+        }
     }
 
     useraddr as i64
@@ -1093,8 +1115,7 @@ fn runtime_memory_call(cageid: u64, syscall: i32, args: [u64; 6]) -> i64 {
 }
 
 /// Guest unmaps must not release host address space inside the cage's
-/// reservation, so the pages are replaced with fresh `PROT_NONE` anonymous
-/// memory through the runtime's mmap rather than calling its munmap.
+/// reservation, so replace pages with anonymous `PROT_NONE` memory.
 ///
 /// Returns 0 on success or a negative errno.
 fn release_mapping(cageid: u64, addr: *mut u8, len: usize) -> i64 {
@@ -1117,9 +1138,8 @@ fn release_mapping(cageid: u64, addr: *mut u8, len: usize) -> i64 {
 /// Handler of the `munmap_syscall`, interacting with the `vmmap` structure.
 ///
 /// This function processes the `munmap_syscall` by updating the `vmmap` entries and managing
-/// the unmap operation. Instead of invoking the actual `munmap` syscall, the unmap operation
-/// is simulated by setting the specified region to `PROT_NONE`. The memory remains valid but
-/// becomes inaccessible due to the `PROT_NONE` setting.
+/// the unmap operation. The address-space reservation is preserved and the
+/// specified region becomes inaccessible.
 ///
 /// # Arguments
 /// * `cageid` - Identifier of the cage that calls the `munmap`
@@ -1175,13 +1195,15 @@ pub extern "C" fn munmap_syscall(
 
     let mut vmmap = cage.vmmap.write();
 
-    let host = vmmap.guest_ptr_to_sys(addr as usize);
-    let Some((req_start, page_count)) = vmmap.calculate_page_range(host as u64, rounded_length)
+    let Some((req_start, page_count)) = vmmap.calculate_page_range(addr as u64, rounded_length)
     else {
         return syscall_error(Errno::EINVAL, "munmap", "address range outside cage") as i64;
     };
     let req_end = req_start + page_count;
 
+    if vmmap.overlaps_runtime_reservation(req_start, page_count) {
+        return syscall_error(Errno::EINVAL, "munmap", "runtime-reserved address range") as i64;
+    }
     let overlaps = vmmap.find_unmappable_ranges(req_start, req_end);
 
     for (act_start, act_end) in overlaps {
@@ -1293,33 +1315,18 @@ pub extern "C" fn brk_syscall(
     }
     // if we are incrementing program break, we need to check if we have enough space
     if brk_page > old_brk_page {
-        if vmmap.check_existing_mapping(old_brk_page, brk_page - old_brk_page, 0) {
+        if vmmap.double_ended_iter().any(|(_, entry)| {
+            entry.page_num < brk_page
+                && entry.page_num.saturating_add(entry.npages) > old_brk_page
+        }) {
             return (syscall_error(Errno::ENOMEM, "brk", "no memory")) as i64;
         }
     }
-
-    // remove the old entries since new entry is overlapping with it.
-    vmmap.remove_entry(heap.page_num, heap.npages);
-
-    // update vmmap entry
-    vmmap.add_entry_with_overwrite(
-        heap.page_num,
-        brk_page - heap.page_num,
-        heap.prot,
-        heap.maxprot,
-        heap.flags,
-        heap.backing,
-        heap.file_offset,
-        heap.file_size,
-        heap.cage_id,
-    );
 
     let old_heap_end_sys = vmmap.page_num_to_sys(old_brk_page) as *mut u8;
 
     let new_heap_end_usr = vmmap.page_num_to_user(brk_page);
     let new_heap_end_sys = vmmap.user_to_sys(new_heap_end_usr) as *mut u8;
-
-    drop(vmmap);
 
     // if new brk is larger than old brk
     // we need to mmap the new region
@@ -1347,15 +1354,28 @@ pub extern "C" fn brk_syscall(
             cageid,
             new_heap_end_sys,
             (old_brk_page - brk_page) * PAGESIZE as usize,
-            PROT_NONE,
-            (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as i32,
-            -1,
-            0,
         );
 
         if ret < 0 {
             return ret;
         }
+    }
+    // only update vmmap state after successful page table adjustments
+    if heap.npages != 0 {
+        vmmap.remove_entry(heap.page_num, heap.npages).expect("remove old heap entry");
+    }
+    if brk_page != heap.page_num {
+        vmmap.add_entry_with_overwrite(
+            heap.page_num,
+            brk_page - heap.page_num,
+            heap.prot,
+            heap.maxprot,
+            heap.flags,
+            heap.backing,
+            heap.file_offset,
+            heap.file_size,
+            heap.cage_id,
+        ).expect("update heap entry");
     }
 
     // return brk address
@@ -4859,25 +4879,38 @@ pub extern "C" fn mprotect_syscall(
         return (syscall_error(Errno::EINVAL, "mprotect", "Invalid protection flags")) as i64;
     }
 
-    // For security, we don't allow PROT_EXEC in lind-wasm
-    if prot & PROT_EXEC != 0 {
-        return (syscall_error(Errno::EINVAL, "mprotect", "PROT_EXEC is not allowed")) as i64;
-    }
-
+    let cage = get_cage(cageid).unwrap();
     // Round length up to page boundary (mprotect operates on whole pages)
     let Some(rounded_length) = len.checked_next_multiple_of(PAGESIZE as usize) else {
         return syscall_error(Errno::EINVAL, "mprotect", "length overflow") as i64;
     };
 
-    let cage = get_cage(cageid).unwrap();
     let mut vmmap = cage.vmmap.write();
-    let addr = vmmap.guest_ptr_to_sys(addr as usize);
-    if rounded_length != 0
-        && vmmap
-            .calculate_page_range(addr as u64, rounded_length)
-            .is_none()
-    {
-        return syscall_error(Errno::ENOMEM, "mprotect", "address range outside cage") as i64;
+    if prot & PROT_EXEC != 0 && !cage.is_initializing.load(Ordering::Acquire) {
+        return syscall_error(
+            Errno::EINVAL,
+            "mprotect",
+            "PROT_EXEC is not allowed after initialization",
+        ) as i64;
+    }
+    let addr = addr as usize;
+    if addr % PAGESIZE as usize != 0 {
+        return syscall_error(Errno::EINVAL, "mprotect", "address is not page aligned") as i64;
+    }
+  
+    if rounded_length == 0 {
+        return 0;
+    }
+    else {
+        let Some((page, count)) = vmmap.calculate_page_range(addr as u64, rounded_length) else {
+            return syscall_error(Errno::ENOMEM, "mprotect", "address range outside cage") as i64;
+        };
+        if vmmap.overlaps_runtime_reservation(page, count) {
+            return syscall_error(Errno::EINVAL, "mprotect", "runtime-reserved address range") as i64;
+        }
+        if !vmmap.check_existing_mapping(page, count, PROT_NONE) {
+            return syscall_error(Errno::ENOMEM, "mprotect", "address range is not mapped") as i64;
+        }
     }
 
     let ret = runtime_memory_call(
@@ -5306,6 +5339,9 @@ pub extern "C" fn shmat_syscall(
 
     // Get the cage reference.
     let cage = get_cage(cageid).unwrap();
+    if cage.runtime_type.load(Ordering::Acquire) == RUNTIME_TYPE_LFI {
+        return syscall_error(Errno::ENOSYS, "shmat", "LFI shared mappings are unsupported") as i64;
+    }
 
     // If SHM_RDONLY is set in shmflag, then use read-only protection,
     // otherwise default to read–write.
@@ -5354,10 +5390,6 @@ pub extern "C" fn shmat_syscall(
         return (syscall_error(Errno::ENOMEM, "shmat", "no memory") as i32) as i64;
     }
     let space = result.unwrap();
-
-    // Convert the user address into a system address.
-    // Read the virtual memory map to access the user address space.
-    let vmmap = cage.vmmap.read();
 
     // Update the user address to the start of the allocated memory space.
     useraddr = vmmap.page_num_to_user(space.start());

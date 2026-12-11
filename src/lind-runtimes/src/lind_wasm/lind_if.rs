@@ -3,9 +3,10 @@
 //! Core drives clone (`duplicate_cage`/`duplicate_thread`), exec
 //! (`init_cage`, `create_thread`, `apply_staging_cage`) and exit
 //! (`terminate_thread`, `terminate_cage`) through this interface. The initial
-//! cage is still booted by lind-boot (`exec_wasm`).
+//! cage's reserved memory and prepared image are owned by this runtime.
 
 use crate::staging::StagingTable;
+use crate::cage_table::CageTable;
 use crate::{memory, signal, unsupported};
 use lind_if::{
     AbiDescriptor, CageId, ConstLocalBuffer, Errno, GuestAddress, HandlerReturn, HostAddress,
@@ -13,42 +14,91 @@ use lind_if::{
     LindIovecAccess, LindMmapArgs, LindMprotectArgs, LindMunmapArgs, LindResult, LindRuntime,
     LindThreadDuplicateArgs, LocalBuffer, ThreadDuplicateMode, ThreadId,
 };
-use std::marker::PhantomData;
+use std::sync::{Arc, RwLock};
+use sysdefs::constants::fs_const::MAP_RUNTIME;
+use sysdefs::constants::lind_platform_const::{MAX_CAGEID, get_stack_arena_base, unset_stack_arena_base};
 use typemap::datatype_conversion::sc_convert_ptr_to_host;
 use wasmtime_lind_multi_process::{
-    clone_syscall, exec_apply, exit_thread, prepare_exec, release_cage_contexts, LindHost,
-    PreparedExec, THREAD_START_ID,
+    PreparedExec, THREAD_START_ID, clone_syscall, exec_apply, exit_thread, prepare_exec,
+    release_cage_contexts,
 };
 
 /// Exec images loaded by `init_cage` until `apply_staging_cage` replaces the
 /// target's image with them.
 static STAGED_EXECS: StagingTable<PreparedExec> = StagingTable::new();
 
-/// The Wasm runtime.
+/// Startup and teardown state for an initially created Wasm cage.
 ///
-/// Wasmtime's multi-process support is generic over the launcher's
-/// per-instance host state `T` and launch configuration `U` (lind-boot's
-/// `HostCtx` and `CliOptions`), so the launcher names those types when it
-/// instantiates the runtime.
-pub struct WasmRuntime<T, U>(PhantomData<fn() -> (T, U)>);
+/// The variants own only the resources needed at each stage. Keeping those
+/// resources here avoids combinations such as a running cage still holding an
+/// unstarted image. The base address is retained across multiple variants while
+/// ownership of the other resources changes.
+///
+/// Normal transitions are `Reserving -> Reserved -> Prepared -> Running ->
+/// Terminated`. A cage can also be terminated before it starts, and reservation
+/// or thread-spawn failure transitions directly to `Terminated`. These are
+/// ownership/state changes, not copies or relocations of guest memory.
+///
+/// The cage's lifecycle lock serializes these transitions; it is not held
+/// throughout guest execution. Staged exec images and forked cages use separate
+/// paths rather than progressing through these initial-image states.
+enum LifecycleState {
+    /// The table entry is installed while the engine and memory are reserved.
+    /// The lifecycle write lock remains held until this state changes.
+    Reserving,
+    /// Base host address, engine, and shared linear memory reserved for the cage.
+    /// Image preparation can be retried if it fails.
+    Reserved(HostAddress, wasmtime::Engine, wasmtime::SharedMemory),
+    /// Base host address, prepared image, and host worker stack size in bytes.
+    /// The image remains here until it is handed to the initial worker.
+    Prepared(HostAddress, super::execute::PreparedWasm, usize),
+    /// Base host address after the image has been handed to the worker.
+    /// This state is set before spawning; a spawn failure terminates the entry.
+    Running(HostAddress),
+    /// No new work may start through this entry. Stale `Arc` handles can still
+    /// observe this state after the entry is removed from the table. Also used
+    /// temporarily to protect a forked cage's ID during context cleanup.
+    Terminated,
+}
 
-impl<T, U> WasmRuntime<T, U> {
-    pub const fn new() -> Self {
-        Self(PhantomData)
+struct WasmCage {
+    lifecycle: RwLock<LifecycleState>,
+}
+
+/// Holds runtime-owned state for each initially created Wasm cage. Transitions
+/// transfer ownership of the prepared image to the worker; they do not copy
+/// or relocate the guest's linear memory.
+static INITIAL_CAGES: CageTable<WasmCage> = CageTable::new();
+
+fn remove_initial_cage(cage_id: CageId, entry: &Arc<WasmCage>) -> LindResult<()> {
+    if INITIAL_CAGES.remove_if_same(cage_id, entry) {
+        Ok(())
+    } else {
+        eprintln!("[lind-wasm] initial cage {cage_id} changed during cleanup");
+        Err(LindError::Other(Errno::EIO))
     }
 }
 
-impl<T, U> Default for WasmRuntime<T, U> {
+/// Wasmtime runtime using this runtime's host context and configuration.
+pub struct WasmRuntime;
+
+impl WasmRuntime {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for WasmRuntime {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, U> LindRuntime for WasmRuntime<T, U>
-where
-    T: LindHost<T, U> + Clone + Send + Sync + 'static,
-    U: Clone + Send + Sync + 'static,
-{
+impl LindRuntime for WasmRuntime {
+    fn init_runtime(&self, args: &lind_if::LindInitRuntimeArgs) -> LindResult<()> {
+        super::execute::init_runtime(args)
+    }
+
     fn belongs_to_runtime(&self, _exe_path: &str) -> LindResult<bool> {
         unsupported()
     }
@@ -73,6 +123,14 @@ where
         unsupported()
     }
 
+    fn reservation_size(&self) -> LindResult<u64> {
+        Ok(1u64 << 32)
+    }
+
+    fn guest_address_bits(&self) -> LindResult<u8> {
+        Ok(32)
+    }
+
     fn init_cage(
         &self,
         cage_id: CageId,
@@ -81,19 +139,28 @@ where
         is_staging: bool,
     ) -> LindResult<()> {
         if !is_staging {
-            // The initial cage is booted by lind-boot (`exec_wasm`), which
-            // creates the Store and runs the entry point directly.
-            // Implementation steps:
-            // 1. Load and instantiate `exe_path` for `cage_id` without running
-            //    its entry point, reserving its memory through 3i.
-            // 2. Keep the instance pending for `create_thread`, which runs the
-            //    entry point on a new host thread.
-            return unsupported();
+            let entry = INITIAL_CAGES.get(cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+            let mut initial = entry.lifecycle.write().unwrap();
+            let (base, engine, memory) = match &*initial {
+                //regular execution assumes the cage is in the Reserved state. 
+                //This means that its mmemory arena has been reserved with do_mmap.
+                LifecycleState::Reserved(base, engine, memory) => {
+                    (*base, engine.clone(), memory.clone())
+                }
+                LifecycleState::Terminated => return Err(LindError::Other(Errno::ENOENT)),
+                _ => return Err(LindError::Other(Errno::EBUSY)),
+            };
+            let (image, stack_size) =
+                super::execute::prepare_initial(cage_id, exe_path, init_args, engine, memory)?;
+            *initial = LifecycleState::Prepared(base, image, stack_size);
+            return Ok(());
+        }
+        if init_args.options.is_some() {
+            return Err(LindError::Other(Errno::ENOSYS));
         }
         let (LindArgVec::Guest(argv), LindArgVec::Guest(envp)) = (&init_args.argv, &init_args.envp)
         else {
-            // Host vectors (built by Core, e.g. for the initial cage) need a
-            // parser for host byte strings; exec only passes guest vectors.
+            // Staged exec only accepts guest vectors.
             return unsupported();
         };
         // Load the module now so that a failing exec returns its errno to the
@@ -119,7 +186,7 @@ where
         // instantiates the staged module and runs its entry point as the
         // initial thread. The target must be a Wasm cage; switching runtimes
         // on exec is not supported (see lind-boot's exec shim).
-        let ret = exec_apply::<T, U>(target_cage_id, staged.image);
+        let ret = exec_apply::<super::host::HostCtx, super::WasmConfig>(target_cage_id, staged.image);
         if ret < 0 {
             return Err(LindError::from_errno_return(ret));
         }
@@ -145,19 +212,61 @@ where
         if STAGED_EXECS.take(cage_id).is_some() {
             return Ok(());
         }
-        // Core calls this for the cage's last thread once it exited
-        // (`LindCore::thread_exited`), so only the metadata remains.
-        // Stopping threads that still run (exit_group's epoch_kill_all) is
-        // done by RawPOSIX before they exit.
-        release_cage_contexts(cage_id);
-        Ok(())
+        if cage_id >= MAX_CAGEID as u64 {
+            release_cage_contexts(cage_id);
+            return Ok(());
+        }
+        let entry = match INITIAL_CAGES.get(cage_id) {
+            Some(entry) => entry,
+            None => {
+                let placeholder = Arc::new(WasmCage {
+                    lifecycle: RwLock::new(LifecycleState::Terminated),
+                });
+                let placeholder_state = placeholder.lifecycle.write().unwrap();
+                match INITIAL_CAGES.insert_if_absent(cage_id, Arc::clone(&placeholder)) {
+                    Ok(()) => {
+                        // Forked cages have no initial-image entry. Keep the ID
+                        // occupied while their runtime contexts are released.
+                        release_cage_contexts(cage_id);
+                        remove_initial_cage(cage_id, &placeholder)?;
+                        drop(placeholder_state);
+                        return Ok(());
+                    }
+                    Err(entry) => entry,
+                }
+            }
+        };
+        let mut state = entry.lifecycle.write().unwrap();
+        let previous = std::mem::replace(&mut *state, LifecycleState::Terminated);
+        let result = match previous {
+            LifecycleState::Reserved(..) => Ok(()),
+            LifecycleState::Prepared(..) => {
+                if get_stack_arena_base(cage_id as usize).is_some() {
+                    unset_stack_arena_base(cage_id as usize).map_err(|error| {
+                        eprintln!("[lind-wasm] cannot release grate stack arena: {error}");
+                        LindError::Other(Errno::EIO)
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            LifecycleState::Running(_) => {
+                // Core calls this after the cage's last thread exits.
+                release_cage_contexts(cage_id);
+                Ok(())
+            }
+            LifecycleState::Terminated => return Ok(()),
+            LifecycleState::Reserving => unreachable!("reservation holds the lifecycle lock"),
+        };
+        remove_initial_cage(cage_id, &entry)?;
+        result
     }
 
     fn create_thread(
         &self,
         cage_id: CageId,
         thread_id: ThreadId,
-        _args: &LindCloneArgs,
+        args: &LindCloneArgs,
     ) -> LindResult<()> {
         // Only the initial thread of a staged exec image. The new instance's
         // entry point runs as THREAD_START_ID on the execing host thread once
@@ -169,12 +278,33 @@ where
         if STAGED_EXECS.set_main_thread(cage_id, thread_id)? {
             return Ok(());
         }
-        // Threads of running cages are created by `duplicate_thread`.
-        // Implementation steps for initial threads outside exec:
-        // 1. Take the instance prepared by a non-staging `init_cage`.
-        // 2. Spawn a host thread that registers the thread with Core
-        //    (`lind_signal_init`) and runs the entry point.
-        unsupported()
+        if args.flags != 0 || args.stack.is_some() || args.tls.is_some() {
+            return Err(LindError::Other(Errno::EINVAL));
+        }
+        let entry = INITIAL_CAGES.get(cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        let mut state = entry.lifecycle.write().unwrap();
+        let base = match &*state {
+            LifecycleState::Prepared(base, _, _) => *base,
+            LifecycleState::Reserved(..) => return Err(LindError::Other(Errno::EINVAL)),
+            LifecycleState::Running(_) | LifecycleState::Reserving => {
+                return Err(LindError::Other(Errno::EBUSY));
+            }
+            LifecycleState::Terminated => return Err(LindError::Other(Errno::ENOENT)),
+        };
+        let LifecycleState::Prepared(_, image, stack_size) =
+            std::mem::replace(&mut *state, LifecycleState::Running(base))
+        else { unreachable!() };
+        if let Err(error) = std::thread::Builder::new()
+            .name(format!("wasm-{cage_id}-{thread_id}"))
+            .stack_size(stack_size)
+            .spawn(move || super::execute::run_initial(image, cage_id))
+        {
+            eprintln!("[lind-wasm] cannot spawn initial thread: {error}");
+            *state = LifecycleState::Terminated;
+            remove_initial_cage(cage_id, &entry)?;
+            return Err(LindError::Other(Errno::EAGAIN));
+        }
+        Ok(())
     }
 
     fn duplicate_thread(
@@ -228,7 +358,7 @@ where
         // - The fork itself runs after this returns, in the parent's deferred
         //   unwind callback (`fork_call`), so a CLONE_VFORK parent is held
         //   there via `cage::vfork_wait` rather than here.
-        let ret = clone_syscall::<T, U>(
+        let ret = clone_syscall::<super::host::HostCtx, super::WasmConfig>(
             args.clone_args.address,
             source_cage_id,
             source_thread_id as u64,
@@ -243,7 +373,12 @@ where
         Ok(())
     }
 
-    fn terminate_thread(&self, cage_id: CageId, thread_id: ThreadId, status: i32) -> LindResult<()> {
+    fn terminate_thread(
+        &self,
+        cage_id: CageId,
+        thread_id: ThreadId,
+        status: i32,
+    ) -> LindResult<()> {
         // `thread_id` must be the calling thread. `exit_thread` commits it
         // to exit by starting an Asyncify unwind and returns. The scheduling
         // point is the end of the unwind: there the thread is retired with
@@ -254,7 +389,7 @@ where
         //    epoch (as exit_group's epoch_kill_all does).
         // 2. The interrupted thread unwinds and completes its exit as above.
         // 3. Wait until Core no longer lists the thread.
-        exit_thread::<T, U>(cage_id, thread_id as u64, status);
+        exit_thread::<super::host::HostCtx, super::WasmConfig>(cage_id, thread_id as u64, status);
         Ok(())
     }
 
@@ -268,19 +403,49 @@ where
 
     fn do_mmap(
         &self,
-        _cage_id: CageId,
+        cage_id: CageId,
         args: &LindMmapArgs,
         is_reservation: bool,
     ) -> LindResult<HostAddress> {
         if is_reservation {
-            return unsupported();
+            memory::validate_reservation(args, self.reservation_size()?)?;
+            if cage_id >= MAX_CAGEID as u64 {
+                return Err(LindError::Other(Errno::EINVAL));
+            }
+            loop {
+                let entry = Arc::new(WasmCage {
+                    lifecycle: RwLock::new(LifecycleState::Reserving),
+                });
+                let mut state = entry.lifecycle.write().unwrap();
+                if let Err(current) =
+                    INITIAL_CAGES.insert_if_absent(cage_id, Arc::clone(&entry))
+                {
+                    drop(state);
+                    let current_state = current.lifecycle.read().unwrap();
+                    if matches!(*current_state, LifecycleState::Terminated) {
+                        continue;
+                    }
+                    return Err(LindError::Other(Errno::EBUSY));
+                }
+                let (engine, memory) = match super::execute::reserve_initial() {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
+                        *state = LifecycleState::Terminated;
+                        remove_initial_cage(cage_id, &entry)?;
+                        return Err(error);
+                    }
+                };
+                let base = memory.get_memory_base() as u64;
+                *state = LifecycleState::Reserved(base, engine, memory);
+                return Ok(base);
+            }
         }
         memory::mmap_result(unsafe {
             libc::mmap(
                 args.address as *mut libc::c_void,
                 args.length as usize,
                 args.prot,
-                args.flags,
+                args.flags & !(MAP_RUNTIME as i32),
                 args.fd,
                 args.offset,
             )
@@ -296,7 +461,7 @@ where
     }
 }
 
-impl<T, U, S> LindAbiConversion<S> for WasmRuntime<T, U> {
+impl<S> LindAbiConversion<S> for WasmRuntime {
     fn get_runtime_from_lind(
         &self,
         _abi: AbiDescriptor,
@@ -316,7 +481,7 @@ impl<T, U, S> LindAbiConversion<S> for WasmRuntime<T, U> {
     }
 }
 
-impl<T, U> LindIovecAccess for WasmRuntime<T, U> {
+impl LindIovecAccess for WasmRuntime {
     fn set_iovec_base(
         &self,
         _abi: AbiDescriptor,
@@ -336,5 +501,153 @@ impl<T, U> LindIovecAccess for WasmRuntime<T, U> {
         _new_guest_address: GuestAddress,
     ) -> LindResult<()> {
         unsupported()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn initial_lifecycle_serializes_per_cage() {
+        const FIRST: CageId = (MAX_CAGEID - 2) as CageId;
+        const SECOND: CageId = (MAX_CAGEID - 1) as CageId;
+        let entry = Arc::new(WasmCage {
+            lifecycle: RwLock::new(LifecycleState::Reserving),
+        });
+        let mut guard = entry.lifecycle.write().unwrap();
+        assert!(INITIAL_CAGES.insert_if_absent(FIRST, Arc::clone(&entry)).is_ok());
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let args = LindInitArgs {
+                argv: LindArgVec::Host(vec![]),
+                envp: LindArgVec::Host(vec![]),
+                options: None,
+            };
+            ready_tx.send(()).unwrap();
+            result_tx
+                .send(WasmRuntime::new().init_cage(FIRST, "unused", &args, false))
+                .unwrap();
+        });
+        ready_rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&entry) < 3 {
+            assert!(Instant::now() < deadline, "worker did not look up the cage");
+            std::thread::yield_now();
+        }
+
+        let (other_tx, other_rx) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let args = LindInitArgs {
+                argv: LindArgVec::Host(vec![]),
+                envp: LindArgVec::Host(vec![]),
+                options: None,
+            };
+            other_tx
+                .send(WasmRuntime::new().init_cage(SECOND, "unused", &args, false))
+                .unwrap();
+        });
+        assert_eq!(
+            other_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(LindError::Other(Errno::ENOENT))
+        );
+        assert!(matches!(
+            result_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        *guard = LifecycleState::Terminated;
+        assert!(INITIAL_CAGES.remove_if_same(FIRST, &entry));
+        let replacement = Arc::new(WasmCage {
+            lifecycle: RwLock::new(LifecycleState::Terminated),
+        });
+        assert!(INITIAL_CAGES.insert_if_absent(FIRST, Arc::clone(&replacement)).is_ok());
+        assert!(!INITIAL_CAGES.remove_if_same(FIRST, &entry));
+        drop(guard);
+        assert_eq!(
+            result_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(LindError::Other(Errno::ENOENT))
+        );
+        assert!(Arc::ptr_eq(&INITIAL_CAGES.get(FIRST).unwrap(), &replacement));
+        assert!(INITIAL_CAGES.remove_if_same(FIRST, &replacement));
+        worker.join().unwrap();
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn terminated_cage_handles_cannot_remove_reused_ids() {
+        const ID: CageId = (MAX_CAGEID - 3) as CageId;
+        let mut config = wasmtime::Config::new();
+        config.wasm_threads(true);
+        config.shared_memory(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let memory_type = wasmtime::MemoryTypeBuilder::new()
+            .shared(true)
+            .min(0)
+            .max(Some(1))
+            .build()
+            .unwrap();
+        let memory = wasmtime::SharedMemory::new(&engine, memory_type).unwrap();
+        let old = Arc::new(WasmCage {
+            lifecycle: RwLock::new(LifecycleState::Reserved(
+                memory.get_memory_base() as u64,
+                engine,
+                memory,
+            )),
+        });
+        assert!(INITIAL_CAGES.insert_if_absent(ID, Arc::clone(&old)).is_ok());
+
+        WasmRuntime::new().terminate_cage(ID).unwrap();
+        assert!(matches!(*old.lifecycle.read().unwrap(), LifecycleState::Terminated));
+        let replacement = Arc::new(WasmCage {
+            lifecycle: RwLock::new(LifecycleState::Reserving),
+        });
+        assert!(INITIAL_CAGES.insert_if_absent(ID, Arc::clone(&replacement)).is_ok());
+        assert!(!INITIAL_CAGES.remove_if_same(ID, &old));
+        assert!(Arc::ptr_eq(&INITIAL_CAGES.get(ID).unwrap(), &replacement));
+        assert!(INITIAL_CAGES.remove_if_same(ID, &replacement));
+    }
+
+    #[test]
+    fn reservation_waits_for_termination_before_reusing_id() {
+        const ID: CageId = (MAX_CAGEID - 4) as CageId;
+        let old = Arc::new(WasmCage {
+            lifecycle: RwLock::new(LifecycleState::Terminated),
+        });
+        let guard = old.lifecycle.write().unwrap();
+        assert!(INITIAL_CAGES.insert_if_absent(ID, Arc::clone(&old)).is_ok());
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let args = LindMmapArgs {
+                address: 0,
+                length: 1u64 << 32,
+                prot: libc::PROT_NONE,
+                flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                fd: -1,
+                offset: 0,
+            };
+            ready_tx.send(()).unwrap();
+            result_tx.send(WasmRuntime::new().do_mmap(ID, &args, true)).unwrap();
+        });
+        ready_rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&old) < 3 {
+            assert!(Instant::now() < deadline, "reservation did not look up the cage");
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            result_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(INITIAL_CAGES.remove_if_same(ID, &old));
+        drop(guard);
+        match result_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Ok(_) => WasmRuntime::new().terminate_cage(ID).unwrap(),
+            Err(error) => assert_eq!(error, LindError::Other(Errno::ENODEV)),
+        }
+        worker.join().unwrap();
     }
 }

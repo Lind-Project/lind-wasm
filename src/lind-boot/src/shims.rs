@@ -36,6 +36,11 @@
 //!     arg2            = tid
 //!     …
 
+use lind_if::{
+    CageId, Errno, LindArgVec, LindCloneArgs, LindError, LindInitArgs, LindMmapArgs,
+    LindMprotectArgs, LindMunmapArgs, LindResult, LindRuntime, LindThreadDuplicateArgs,
+    SyscallResult, ThreadDuplicateMode, ThreadId, UserPtr,
+};
 use sysdefs::constants::lind_platform_const::{
     RAWPOSIX_CAGEID, UNUSED_ARG, UNUSED_ID, WASMTIME_CAGEID,
 };
@@ -46,32 +51,103 @@ use sysdefs::constants::syscall_const::{
     CLONE3_SYSCALL, EXEC_SYSCALL, EXIT_SYSCALL, MMAP_SYSCALL, MPROTECT_SYSCALL, MUNMAP_SYSCALL,
 };
 use threei::threei_const;
-use lind_if::{
-    CageId, Errno, LindArgVec, LindCloneArgs, LindError, LindInitArgs, LindMmapArgs,
-    LindMprotectArgs, LindMunmapArgs, LindResult, LindRuntime, LindThreadDuplicateArgs,
-    SyscallResult, ThreadDuplicateMode, ThreadId, UserPtr,
-};
 use typemap::datatype_conversion::sc_convert_ptr_to_host;
 
+#[cfg(feature = "lfi")]
+use lind_runtimes::lind_lfi::LfiRuntime;
 use lind_runtimes::lind_mpk::lind_if::MpkRuntime;
 use lind_runtimes::lind_wasm::lind_if::WasmRuntime;
 
-use crate::cli::CliOptions;
-use crate::lind_wasmtime::host::HostCtx;
 
 // ── Runtime dispatch ─────────────────────────────────────────────────────────
 
-/// The Wasm runtime, instantiated with lind-boot's Wasmtime host state and
-/// launch options.
-static WASM_RUNTIME: WasmRuntime<HostCtx, CliOptions> = WasmRuntime::new();
+/// The Wasm runtime used by the unified shims.
+pub(crate) static WASM_RUNTIME: WasmRuntime = WasmRuntime::new();
+#[cfg(feature = "lfi")]
+static LFI_RUNTIME: LfiRuntime = LfiRuntime::new();
 
 /// The Lind-IF runtime of `cage_id`.
 fn lind_runtime(cage_id: u64) -> &'static dyn LindRuntime {
     match threei::get_cage_runtime(cage_id) {
         Some(threei_const::RUNTIME_TYPE_WASMTIME) => &WASM_RUNTIME,
         Some(threei_const::RUNTIME_TYPE_MPK) => &MpkRuntime,
+        #[cfg(feature = "lfi")]
+        Some(threei_const::RUNTIME_TYPE_LFI) => &LFI_RUNTIME,
         runtime => panic!("invalid runtime {runtime:?} for cage {cage_id}"),
     }
+}
+
+/// Prepare the initial image and start its main thread through Lind-IF.
+pub fn start_initial_cage(
+    cage_id: CageId,
+    runtime_type: u64,
+    path: &str,
+    init_args: &LindInitArgs,
+) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let cage = cage::get_cage(cage_id)
+        .ok_or_else(|| anyhow::anyhow!("initial cage {cage_id} does not exist"))?;
+    let runtime = cage::registered_runtime(runtime_type)
+        .ok_or_else(|| anyhow::anyhow!("runtime {runtime_type} is not registered"))?;
+    let previous_type = cage.runtime_type.swap(runtime_type, Ordering::AcqRel);
+    let previous_threei = threei::get_cage_runtime(cage_id);
+    let vmmap_checkpoint = cage::VmmapCheckpoint::new(cage.clone()); //FIXME: WHY IS THIS NEEDED??
+    if previous_threei.is_some_and(|previous| previous != runtime_type) {
+        threei::remove_cage_runtime(cage_id);
+    }
+    threei::set_cage_runtime(cage_id, runtime_type);
+
+    let mut reserved = false;
+    let result = (|| -> LindResult<()> {
+        let length = runtime.reservation_size()?;
+        let base = runtime.do_mmap(
+            cage_id,
+            &LindMmapArgs {
+                address: 0,
+                length,
+                prot: libc::PROT_NONE,
+                flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                fd: -1,
+                offset: 0,
+            },
+            true,//reservation flag. Here we reserve the memory region for the cage
+        )?;
+        reserved = true;
+        cage::initialize_reserved_vmmap(&cage, base, length, runtime.guest_address_bits()?)?;
+        runtime.init_cage(cage_id, path, init_args, false)?;
+        cage::initialize_heap(&cage)?;
+        runtime.create_thread(
+            cage_id,
+            cage::MAIN_THREAD_ID as ThreadId,
+            &LindCloneArgs {
+                flags: 0,
+                stack: None,
+                tls: None,
+            },
+        )?;
+        Ok(())
+    })();
+    if result.is_ok() {
+        vmmap_checkpoint.commit();
+        return Ok(());
+    }
+    if reserved {
+        if let Err(cleanup) = runtime.terminate_cage(cage_id) {
+            eprintln!("initial cage {cage_id} cleanup failed: {cleanup:?}");
+        }
+    }
+    drop(vmmap_checkpoint);
+    cage.runtime_type.store(previous_type, Ordering::Release);
+    if threei::get_cage_runtime(cage_id) != previous_threei {
+        threei::remove_cage_runtime(cage_id);
+    }
+    if let Some(previous) = previous_threei {
+        threei::set_cage_runtime(cage_id, previous);
+    } else {
+        threei::remove_cage_runtime(cage_id);
+    }
+    result.map_err(|error| anyhow::anyhow!("initial cage {cage_id} startup failed: {error:?}"))
 }
 
 fn lind_errno(error: LindError) -> i64 {
@@ -233,7 +309,7 @@ fn clone_on_behalf_of_running_cage() -> i64 {
 extern "C" fn shim_exec_handler(
     cageid: u64,
     arg1: u64,
-    arg1_cageid: u64,  // execing_cageid — whose runtime we dispatch on
+    arg1_cageid: u64, // execing_cageid — whose runtime we dispatch on
     arg2: u64,
     arg2_cageid: u64,
     arg3: u64,
@@ -245,7 +321,15 @@ extern "C" fn shim_exec_handler(
     arg6: u64,
     arg6_cageid: u64,
 ) -> i64 {
-    let _ = (cageid, arg4, arg4_cageid, arg5, arg5_cageid, arg6, arg6_cageid);
+    let _ = (
+        cageid,
+        arg4,
+        arg4_cageid,
+        arg5,
+        arg5_cageid,
+        arg6,
+        arg6_cageid,
+    );
     let execing_cageid = arg1_cageid;
     let runtime = lind_runtime(execing_cageid);
     // Release a parent held by CLONE_VFORK. Linux does so only once exec has
@@ -270,6 +354,7 @@ extern "C" fn shim_exec_handler(
             address: arg3,
             cage_id: arg3_cageid,
         }),
+        options: None,
     };
 
     // Lind-IF exec transaction. The image is staged by the execing cage's
@@ -291,7 +376,8 @@ extern "C" fn shim_exec_handler(
         stack: None,
         tls: None,
     };
-    if let Err(error) = runtime.create_thread(staging_id, cage::MAIN_THREAD_ID as ThreadId, &main_thread)
+    if let Err(error) =
+        runtime.create_thread(staging_id, cage::MAIN_THREAD_ID as ThreadId, &main_thread)
     {
         let _ = runtime.terminate_cage(staging_id);
         return lind_errno(error);
@@ -318,7 +404,7 @@ fn staging_cage_id(target_cage_id: CageId) -> CageId {
 extern "C" fn shim_exit_handler(
     cageid: u64,
     arg1: u64,
-    arg1_cageid: u64,  // exiting_cageid — whose runtime we dispatch on
+    arg1_cageid: u64, // exiting_cageid — whose runtime we dispatch on
     arg2: u64,
     arg2_cageid: u64,
     arg3: u64,
@@ -330,7 +416,18 @@ extern "C" fn shim_exit_handler(
     arg6: u64,
     arg6_cageid: u64,
 ) -> i64 {
-    let _ = (cageid, arg2_cageid, arg3, arg3_cageid, arg4, arg4_cageid, arg5, arg5_cageid, arg6, arg6_cageid);
+    let _ = (
+        cageid,
+        arg2_cageid,
+        arg3,
+        arg3_cageid,
+        arg4,
+        arg4_cageid,
+        arg5,
+        arg5_cageid,
+        arg6,
+        arg6_cageid,
+    );
     let exiting_cageid = arg1_cageid;
     let tid = arg2;
     let runtime = lind_runtime(exiting_cageid);
@@ -477,10 +574,10 @@ fn register_memory_entries() {
 mod memory_dispatch_tests {
     use super::*;
     use cage::{VmmapBitWidth, VmmapOps};
-    use lind_runtimes::lind_mpk::pkeys;
     use lind_runtimes::lind_mpk::CAGE_RESERVATION_SIZE;
-    use std::sync::atomic::Ordering;
+    use lind_runtimes::lind_mpk::pkeys;
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
     use sysdefs::constants::lind_platform_const::INIT_CAGEID;
 
     // RawPOSIX global state (INIT_CAGEID, fd tables) can only be initialized
@@ -493,6 +590,14 @@ mod memory_dispatch_tests {
         START.call_once(|| {
             // Also installs the no-op SIGUSR2 handler used to interrupt threads.
             rawposix::init::rawposix_start(0);
+            WASM_RUNTIME.init_runtime(&lind_if::LindInitRuntimeArgs {
+                cage_manager: std::sync::Arc::new(lind_if::LindCageManager::new(0)),
+                debug: false,
+                enable_fpcast: false,
+                wasmtime_backtrace: false,
+                no_interpose: false,
+                internal_memory_reservation: 10 * 1024 * 1024,
+            }).unwrap();
             register_syscall_entries();
         });
         guard
@@ -502,12 +607,17 @@ mod memory_dispatch_tests {
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut found = false;
         for line in smaps.lines() {
-            if let Some((start, end)) = line.split_whitespace().next().and_then(|s| s.split_once('-')) {
+            if let Some((start, end)) = line
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.split_once('-'))
+            {
                 if let (Ok(start), Ok(end)) =
                     (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16))
                 {
                     found = (start..end).contains(&addr);
                 }
+
             }
             if found {
                 if let Some(key) = line.strip_prefix("ProtectionKey:") {
@@ -516,6 +626,60 @@ mod memory_dispatch_tests {
             }
         }
         panic!("no protection key found for mapping {addr:#x}");
+    }
+
+    #[test]
+    fn wasm_runtime_rejects_reinitialization() {
+        let _guard = start_rawposix();
+        let args = lind_if::LindInitRuntimeArgs {
+            cage_manager: std::sync::Arc::new(lind_if::LindCageManager::new(0)),
+            debug: false,
+            enable_fpcast: false,
+            wasmtime_backtrace: false,
+            no_interpose: false,
+            internal_memory_reservation: 10 * 1024 * 1024,
+        };
+        assert_eq!(
+            WASM_RUNTIME.init_runtime(&args),
+            Err(lind_if::LindError::Other(lind_if::Errno::EBUSY))
+        );
+    }
+
+    #[test]
+    fn wasm_concurrent_reservations_cannot_replace_each_other() {
+        let _guard = start_rawposix();
+        const ID: u64 = 1906;
+        let args = LindMmapArgs {
+            address: 0,
+            length: WASM_RUNTIME.reservation_size().unwrap(),
+            prot: libc::PROT_NONE,
+            flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            fd: -1,
+            offset: 0,
+        };
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                WASM_RUNTIME.do_mmap(ID, &args, true)
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                WASM_RUNTIME.do_mmap(ID, &args, true)
+            });
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| **result == Err(LindError::Other(Errno::EBUSY)))
+                .count(),
+            1
+        );
+        WASM_RUNTIME.terminate_cage(ID).unwrap();
+        WASM_RUNTIME.do_mmap(ID, &args, true).unwrap();
+        WASM_RUNTIME.terminate_cage(ID).unwrap();
     }
 
     fn rawposix_call(handler: threei::RawCallFunc, args: [u64; 6]) -> i64 {
@@ -534,6 +698,145 @@ mod memory_dispatch_tests {
             args[5],
             INIT_CAGEID,
         )
+    }
+
+    #[test]
+    fn initial_startup_failure_restores_core_state() {
+        let _guard = start_rawposix();
+        const ID: u64 = 1908;
+        const TEST_RUNTIME: u64 = threei_const::RUNTIME_TYPE_WASMTIME;
+        const OLD_RUNTIME: u64 = 301;
+        cage::add_cage(ID, cage::Cage::new(ID, ID, "/".into(), OLD_RUNTIME));
+        rawposix::init::register_rawposix_syscall(ID);
+        let core = cage::get_cage(ID).unwrap();
+        cage::init_vmmap(ID, 0x100000, 0, Some(23), VmmapBitWidth::Vmmap32Bit);
+        threei::set_cage_runtime(ID, OLD_RUNTIME);
+
+        let mut args = LindInitArgs {
+            argv: LindArgVec::Host(vec![b"program".to_vec()]),
+            envp: LindArgVec::Host(vec![]),
+            options: Some(lind_if::LindImageOptions {
+                executable_bytes: None,
+                preloads: vec![],
+                thread_stack_size: 1usize << 62,
+            }),
+        };
+        for path in ["invalid", "program"] {
+            if path == "program" {
+                args.options.as_mut().unwrap().executable_bytes = Some(vec![
+                    0, 97, 115, 109, 1, 0, 0, 0, 2, 18, 1, 3, 101, 110, 118, 6, 109,
+                    101, 109, 111, 114, 121, 2, 3, 2, 128, 128, 4,
+                ]);
+            }
+            assert!(start_initial_cage(ID, TEST_RUNTIME, path, &args).is_err());
+            assert_eq!(core.runtime_type.load(Ordering::Acquire), OLD_RUNTIME);
+            assert_eq!(threei::get_cage_runtime(ID), Some(OLD_RUNTIME));
+            let map = core.vmmap.read();
+            assert_eq!(map.host_base, Some(0x100000));
+            assert_eq!(map.heap_start, 23);
+            assert_eq!(map.user_addr_bit_width, VmmapBitWidth::Vmmap32Bit);
+        }
+        threei::remove_cage_runtime(ID);
+        cage::remove_cage(ID);
+    }
+
+    #[test]
+    fn wasm_initial_layout_exists_before_thread_creation() {
+        use cage::VmmapOps;
+        use sysdefs::constants::lind_platform_const::{
+            GRATE_STACK_GUARD_SIZE, GRATE_STACK_SLOT_SIZE, MAX_GRATE_WORKERS, get_stack_arena_base,
+        };
+        let _guard = start_rawposix();
+        const ID: u64 = 1907;
+        let runtime_type = threei_const::RUNTIME_TYPE_WASMTIME;
+        cage::add_cage(ID, cage::Cage::new(ID, ID, "/".into(), runtime_type));
+        rawposix::init::register_rawposix_syscall(ID);
+        threei::set_cage_runtime(ID, runtime_type);
+        let core = cage::get_cage(ID).unwrap();
+        // A module importing a shared memory with a two-page minimum.
+        let wasm_bytes = vec![
+            0, 97, 115, 109, 1, 0, 0, 0, 2, 18, 1, 3, 101, 110, 118, 6, 109, 101, 109, 111, 114,
+            121, 2, 3, 2, 128, 128, 4,
+        ];
+        let length = WASM_RUNTIME.reservation_size().unwrap();
+        let base = WASM_RUNTIME
+            .do_mmap(
+                ID,
+                &LindMmapArgs {
+                    address: 0,
+                    length,
+                    prot: libc::PROT_NONE,
+                    flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    fd: -1,
+                    offset: 0,
+                },
+                true,
+            )
+            .unwrap();
+        cage::initialize_reserved_vmmap(
+            &core,
+            base,
+            length,
+            WASM_RUNTIME.guest_address_bits().unwrap(),
+        )
+        .unwrap();
+        let args = LindInitArgs {
+            argv: LindArgVec::Host(vec![b"program.wasm".to_vec()]),
+            envp: LindArgVec::Host(vec![]),
+            options: Some(lind_if::LindImageOptions {
+                executable_bytes: Some(wasm_bytes),
+                preloads: vec![],
+                thread_stack_size: 64 * 1024 * 1024,
+            }),
+        };
+        let invalid = LindInitArgs {
+            argv: LindArgVec::Host(vec![]),
+            ..args.clone()
+        };
+        assert_eq!(
+            WASM_RUNTIME.init_cage(ID, "program.wasm", &invalid, false),
+            Err(LindError::Other(Errno::EINVAL))
+        );
+        WASM_RUNTIME
+            .init_cage(ID, "program.wasm", &args, false)
+            .unwrap();
+        assert_eq!(
+            WASM_RUNTIME.init_cage(ID, "program.wasm", &args, false),
+            Err(LindError::Other(Errno::EBUSY))
+        );
+        assert_eq!(
+            WASM_RUNTIME.create_thread(ID, 1, &LindCloneArgs { flags: 1, stack: None, tls: None }),
+            Err(LindError::Other(Errno::EINVAL))
+        );
+        let arena = get_stack_arena_base(ID as usize).unwrap();
+        assert_eq!(arena, 2 * 65536);
+        {
+            let map = core.vmmap.read();
+            assert_eq!(
+                map.find_page(0).unwrap().prot,
+                libc::PROT_READ | libc::PROT_WRITE
+            );
+            let stack = map.find_page(arena as usize / 4096).unwrap();
+            assert_eq!(stack.prot, libc::PROT_NONE);
+            assert_eq!(
+                stack.npages * 4096,
+                MAX_GRATE_WORKERS * (GRATE_STACK_GUARD_SIZE + GRATE_STACK_SLOT_SIZE) as usize
+            );
+        }
+        cage::initialize_heap(&core).unwrap();
+        assert!(
+            core.vmmap.read().heap_start * 4096
+                >= arena as usize
+                    + MAX_GRATE_WORKERS * (GRATE_STACK_GUARD_SIZE + GRATE_STACK_SLOT_SIZE) as usize
+        );
+        WASM_RUNTIME.terminate_cage(ID).unwrap();
+        assert_eq!(get_stack_arena_base(ID as usize), None);
+        assert_eq!(
+            WASM_RUNTIME.create_thread(ID, 1, &LindCloneArgs { flags: 0, stack: None, tls: None }),
+            Err(LindError::Other(Errno::ENOENT))
+        );
+        threei::remove_cage_runtime(ID);
+        cage::remove_cage(ID);
     }
 
     #[test]
@@ -663,7 +966,10 @@ mod memory_dispatch_tests {
                 0
             );
             assert_eq!(unsafe { *(host as *const u8) }, 0);
-            assert_eq!(unsafe { libc::munmap(reservation, CAGE_RESERVATION_SIZE) }, 0);
+            assert_eq!(
+                unsafe { libc::munmap(reservation, CAGE_RESERVATION_SIZE) },
+                0
+            );
             if key.is_some() {
                 pkeys::release_reservation(reservation as usize);
             }
@@ -697,13 +1003,21 @@ mod memory_dispatch_tests {
             let mask = cage::convert_signal_mask(libc::SIGUSR1);
             cage.sigset.store(mask, Ordering::Relaxed);
             assert!(cage::lind_send_signal(INIT_CAGEID, libc::SIGUSR1));
-            assert_eq!(read_epoch(), 0, "runtime {runtime} woke for a blocked signal");
+            assert_eq!(
+                read_epoch(),
+                0,
+                "runtime {runtime} woke for a blocked signal"
+            );
             assert!(cage::lind_get_first_signal(INIT_CAGEID).is_none());
             assert!(!cage.pending_signals.read().is_empty());
 
             cage.sigset.store(0, Ordering::Relaxed);
             cage::lind_notify_signal(INIT_CAGEID);
-            assert_eq!(read_epoch(), 0xc0ffee, "runtime {runtime} missed the unblock");
+            assert_eq!(
+                read_epoch(),
+                0xc0ffee,
+                "runtime {runtime} missed the unblock"
+            );
             let (signo, _, _) = cage::lind_get_first_signal(INIT_CAGEID).unwrap();
             assert_eq!(signo, libc::SIGUSR1);
             assert!(cage.pending_signals.read().is_empty());
@@ -725,6 +1039,8 @@ fn register_lind_runtimes() {
     lind_if::register_core(&cage::CORE);
     cage::register_runtime(threei_const::RUNTIME_TYPE_WASMTIME, &WASM_RUNTIME);
     cage::register_runtime(threei_const::RUNTIME_TYPE_MPK, &MpkRuntime);
+    #[cfg(feature = "lfi")]
+    LFI_RUNTIME.register();
 }
 
 /// Register the Lind-IF runtimes with Core and the lifecycle and memory shims
@@ -740,9 +1056,12 @@ pub fn register_syscall_entries() {
         threei_const::RUNTIME_TYPE_WASMTIME, // runtime_id: required by the API, unused by handler_table
         WASMTIME_CAGEID,
         shim_clone_handler as *const () as u64,
-        UNUSED_ID, UNUSED_ARG,
-        UNUSED_ID, UNUSED_ARG,
-        UNUSED_ID, UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
         UNUSED_ID,
     );
 
@@ -754,9 +1073,12 @@ pub fn register_syscall_entries() {
         threei_const::RUNTIME_TYPE_WASMTIME,
         WASMTIME_CAGEID,
         shim_exec_handler as *const () as u64,
-        UNUSED_ID, UNUSED_ARG,
-        UNUSED_ID, UNUSED_ARG,
-        UNUSED_ID, UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
         UNUSED_ID,
     );
 
@@ -768,15 +1090,20 @@ pub fn register_syscall_entries() {
         threei_const::RUNTIME_TYPE_WASMTIME,
         WASMTIME_CAGEID,
         shim_exit_handler as *const () as u64,
-        UNUSED_ID, UNUSED_ARG,
-        UNUSED_ID, UNUSED_ARG,
-        UNUSED_ID, UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
+        UNUSED_ID,
+        UNUSED_ARG,
         UNUSED_ID,
     );
 
     assert!(
         clone_ret == 0 && exec_ret == 0 && exit_ret == 0,
         "[lind-boot] register_syscall_entries failed: clone={} exec={} exit={}",
-        clone_ret, exec_ret, exit_ret
+        clone_ret,
+        exec_ret,
+        exit_ret
     );
 }

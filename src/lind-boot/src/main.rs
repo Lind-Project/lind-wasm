@@ -7,9 +7,10 @@ mod shims;
 
 use crate::{
     cli::CliOptions,
-    lind_wasmtime::{exec_wasm, init_wasmtime, precompile_module},
+    lind_wasmtime::precompile_module,
 };
-use lind_runtimes::lind_mpk::{MpkLaunch, execute_mpk, init_mpk};
+use lind_if::{LindArgVec, LindImageOptions, LindInitArgs, LindInitRuntimeArgs, LindRuntime};
+use lind_runtimes::lind_mpk::lind_if::MpkRuntime;
 use typemap::{BinaryFileType, detect_binary_type};
 
 use clap::Parser;
@@ -91,12 +92,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lind_manager = Arc::new(LindCageManager::new(0));
     lind_manager.increment(); // account for the first cage about to be created
 
-    // Initialize the Wasmtime runtime (one-time setup)
-    init_wasmtime(lind_manager.clone());
-    init_mpk(lind_manager.clone());
+    let runtime_args = LindInitRuntimeArgs {
+        cage_manager: lind_manager.clone(),
+        debug: lindboot_cli.debug,
+        enable_fpcast: lindboot_cli.enable_fpcast,
+        wasmtime_backtrace: lindboot_cli.wasmtime_backtrace,
+        no_interpose: lindboot_cli.no_interpose,
+        internal_memory_reservation: lindboot_cli.lind_internal_memory_reservation,
+    };
+    shims::WASM_RUNTIME.init_runtime(&runtime_args)
+        .map_err(|error| format!("Wasm runtime initialization failed: {error:?}"))?;
+    MpkRuntime.init_runtime(&runtime_args)
+        .map_err(|error| format!("MPK runtime initialization failed: {error:?}"))?;
 
-    // Register the unified clone/exec/exit shims with 3i.  This must happen
-    // after rawposix_start() and before any cage is created.
+    // Register the unified clone/exec/exit shims before creating any cage.
     shims::register_syscall_entries();
 
     // Detect the binary format from the file magic and route to the
@@ -109,35 +118,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let binary_path = std::path::Path::new(lindboot_cli.wasm_file());
     let file_type = detect_binary_type(binary_path);
 
-    let cage_id = CAGE_START_ID as u64;
-    let result = match file_type {
-        BinaryFileType::ElfSo => execute_mpk(
-            MpkLaunch {
-                args: lindboot_cli.args,
-                vars: lindboot_cli.vars,
-                no_interpose: lindboot_cli.no_interpose,
-            },
-            cage_id,
-        ),
+    let runtime_type = match file_type {
+        BinaryFileType::ElfSo => threei::threei_const::RUNTIME_TYPE_MPK,
         BinaryFileType::Wasm | BinaryFileType::CWasm | BinaryFileType::Unknown => {
-            exec_wasm(lindboot_cli, lind_manager, cage_id)
-        },
+            threei::threei_const::RUNTIME_TYPE_WASMTIME
+        }
         BinaryFileType::ElfExe => {
             eprintln!("Error: Executable ELF binaries are not yet supported. Please use a shared object (.so) or Wasm binary (.wasm/.cwasm).");
             std::process::exit(sysdefs::constants::EX_SOFTWARE);
         }
-
     };
-    match result {
-        Ok(code) => std::process::exit(code),
-        Err(e) => {
-            eprintln!("{:?}", e);
-            std::process::exit(sysdefs::constants::EX_SOFTWARE);
-        }
+    //FIXME: This should be cleaner, probably by using a match statement
+    let is_mpk = runtime_type == threei::threei_const::RUNTIME_TYPE_MPK;
+    let init_args = LindInitArgs {
+        argv: LindArgVec::Host(
+            lindboot_cli.args.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
+        ),
+        envp: LindArgVec::Host(
+            lindboot_cli.vars.iter().filter_map(|(key, value)| {
+                let value = match value {
+                    Some(value) => value.clone(),
+                    None if is_mpk => String::new(),
+                    None => std::env::var(key).ok()?,
+                };
+                Some(format!("{key}={value}").into_bytes())
+            }).collect(),
+        ),
+        options: Some(LindImageOptions {
+            executable_bytes: lindboot_cli.wasm_bytes.clone(),
+            preloads: lindboot_cli.preloads.clone(),
+            thread_stack_size: lindboot_cli.thread_stack_size,
+        }),
+    };
+    let path = lindboot_cli.wasm_file().to_owned();
+
+    //FIXME: This configuration should be generic, not runtime specific
+    let cage_id = CAGE_START_ID as u64;
+    if let Err(error) = shims::start_initial_cage(cage_id, runtime_type, &path, &init_args) {
+        eprintln!("{error:?}");
+        std::process::exit(sysdefs::constants::EX_SOFTWARE);
     }
 
-    // after all cage exits, finalize the lind
+    // Each runtime reports cage completion after its last thread retires.
+    // The initial thread has no special role in process-wide shutdown.
+    let exit_code = lind_manager.wait();
     rawposix_shutdown();
-
-    Ok(())
+    std::process::exit(exit_code);
 }

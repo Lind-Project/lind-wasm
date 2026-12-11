@@ -1,4 +1,4 @@
-use crate::cli::CliOptions;
+use super::WasmConfig;
 use std::sync::{Arc, Mutex, OnceLock};
 use sysdefs::constants::lind_platform_const;
 use wasmtime::Table;
@@ -13,7 +13,7 @@ use wasmtime_lind_utils::LindGOT;
 #[derive(Default, Clone)]
 pub struct HostCtx {
     pub lind_environ: Option<Arc<LindEnviron>>,
-    pub lind_fork_ctx: Option<LindCtx<HostCtx, CliOptions>>,
+    pub lind_fork_ctx: Option<LindCtx<HostCtx, WasmConfig>>,
 }
 
 impl HostCtx {
@@ -42,12 +42,12 @@ impl HostCtx {
     }
 }
 
-impl LindHost<HostCtx, CliOptions> for HostCtx {
-    fn get_ctx(&self) -> LindCtx<HostCtx, CliOptions> {
+impl LindHost<HostCtx, WasmConfig> for HostCtx {
+    fn get_ctx(&self) -> LindCtx<HostCtx, WasmConfig> {
         self.lind_fork_ctx.clone().unwrap()
     }
 
-    fn get_ctx_mut(&mut self) -> &mut LindCtx<HostCtx, CliOptions> {
+    fn get_ctx_mut(&mut self) -> &mut LindCtx<HostCtx, WasmConfig> {
         self.lind_fork_ctx.as_mut().unwrap()
     }
 }

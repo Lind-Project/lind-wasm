@@ -1,38 +1,158 @@
-use crate::lind_wasmtime::host::DylinkMetadata;
-use crate::lind_wasmtime::host::{
+use super::host::DylinkMetadata;
+use super::host::{
     cleanup_grate_handler, init_grate_pool, register_grate_handler_for_cage,
     unregister_grate_handler,
 };
-use crate::{cli::CliOptions, lind_wasmtime::host::HostCtx, lind_wasmtime::trampoline::*};
+use super::{WasmConfig, host::HostCtx, trampoline::*};
 use anyhow::{Context, Result, anyhow, bail};
 use cage::signal::{lind_signal_init, signal_may_trigger};
 use cfg_if::cfg_if;
+use lind_if::{CageId, Errno, LindArgVec, LindError, LindInitArgs, LindInitRuntimeArgs, LindResult};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::{ffi::c_void, sync::Mutex};
-use sysdefs::constants::lind_platform_const::{
-    INSTANCE_NUMBER, RAWPOSIX_CAGEID, UNUSED_ARG, UNUSED_ID, WASMTIME_CAGEID,
-    unmark_grate_handler_registered,
-};
-use sysdefs::constants::syscall_const::{CLONE3_SYSCALL, EXEC_SYSCALL, EXIT_SYSCALL};
+use sysdefs::constants::lind_platform_const::unmark_grate_handler_registered;
 use sysdefs::constants::{DEFAULT_STACKSIZE, DylinkErrorCode, GUARD_SIZE, TABLE_START_INDEX};
 use sysdefs::lind_debug_panic;
 use sysdefs::lind_log;
 use threei::threei_const;
 use wasmtime::{
-    AsContext, AsContextMut, Cache, Engine, Export, Func, InstantiateType, Linker, Module,
+    AsContext, AsContextMut, Cache, Engine, Func, Instance, InstantiateType, Linker, Module,
     Precompiled, SharedMemory, Store, Val, ValType, WasmBacktraceDetails,
 };
 use wasmtime_lind_3i::*;
 use wasmtime_lind_common::LindEnviron;
 use wasmtime_lind_dylink::DynamicLoader;
-use wasmtime_lind_multi_process::{
-    CAGE_START_ID, LindCtx, THREAD_START_ID, attach_shared_memory, early_init_stack,
-};
+use wasmtime_lind_multi_process::{LindCtx, THREAD_START_ID, attach_shared_memory, early_init_stack};
 use wasmtime_lind_utils::symbol_table::SymbolMap;
 use wasmtime_lind_utils::{LindCageManager, LindGOT};
+
+static RUNTIME_CONFIG: OnceLock<LindInitRuntimeArgs> = OnceLock::new();
+
+pub(super) fn init_runtime(args: &LindInitRuntimeArgs) -> LindResult<()> {
+    let mut initialized = false;
+    RUNTIME_CONFIG.get_or_init(|| {
+        init_wasmtime();
+        initialized = true;
+        args.clone()
+    });
+    if initialized {
+        Ok(())
+    } else {
+        Err(LindError::Other(Errno::EBUSY))
+    }
+}
+
+struct InitialWasmFailureCleanup {
+    cage_id: CageId,
+    manager: Arc<LindCageManager>,
+    armed: bool,
+}
+
+impl Drop for InitialWasmFailureCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            if std::thread::panicking() {
+                eprintln!("[lind-wasm] initial cage {} worker panicked", self.cage_id);
+            }
+            if wasmtime_lind_multi_process::crashed_thread_exit(
+                self.cage_id,
+                THREAD_START_ID as u64,
+            ) {
+                self.manager.cage_exited(sysdefs::constants::EX_SOFTWARE);
+            }
+        }
+    }
+}
+
+fn initial_strings(vector: &LindArgVec) -> LindResult<Vec<String>> {
+    let LindArgVec::Host(values) = vector else {
+        return Err(LindError::Other(Errno::EINVAL));
+    };
+    values
+        .iter()
+        .map(|value| {
+            if value.contains(&0) {
+                return Err(LindError::Other(Errno::EINVAL));
+            }
+            String::from_utf8(value.clone()).map_err(|_| LindError::Other(Errno::EINVAL))
+        })
+        .collect()
+}
+
+pub(super) fn reserve_initial() -> LindResult<(Engine, SharedMemory)> {
+    let options = RUNTIME_CONFIG.get().ok_or(LindError::Other(Errno::ENODEV))?;
+    (|| -> Result<_> {
+        let config = make_wasmtime_config(
+            options.wasmtime_backtrace,
+            options.enable_fpcast,
+            options.internal_memory_reservation,
+        );
+        let engine = Engine::new(&config)?;
+        let memory_type = wasmtime::MemoryTypeBuilder::new()
+            .shared(true).min(0).max(Some(65536)).build()?;
+        let memory = SharedMemory::new(&engine, memory_type)?;
+        Ok((engine, memory))
+    })().map_err(|error| {
+        eprintln!("[lind-wasm] failed to reserve initial memory: {error:#}");
+        LindError::Other(Errno::ENOMEM)
+    })
+}
+
+pub(super) fn prepare_initial(
+    cage_id: CageId,
+    exe_path: &str,
+    args: &LindInitArgs,
+    engine: Engine,
+    memory: SharedMemory,
+) -> LindResult<(PreparedWasm, usize)> {
+    let runtime = RUNTIME_CONFIG.get().ok_or(LindError::Other(Errno::ENODEV))?;
+    let manager = &runtime.cage_manager;
+    let options = args.options.as_ref().ok_or(LindError::Other(Errno::EINVAL))?;
+    let argv = initial_strings(&args.argv)?;
+    if argv.is_empty() || options.thread_stack_size == 0 {
+        return Err(LindError::Other(Errno::EINVAL));
+    }
+    let vars = initial_strings(&args.envp)?.into_iter().map(|entry| {
+        let (name, value) = entry.split_once('=').ok_or(LindError::Other(Errno::EINVAL))?;
+        Ok((name.to_owned(), Some(value.to_owned())))
+    }).collect::<LindResult<Vec<_>>>()?;
+    let config = WasmConfig {
+        wasmtime_backtrace: runtime.wasmtime_backtrace,
+        enable_fpcast: runtime.enable_fpcast,
+        lind_internal_memory_reservation: runtime.internal_memory_reservation,
+        wasm_bytes: options.executable_bytes.clone(),
+        args: argv,
+        vars,
+        preloads: options.preloads.clone(),
+        thread_stack_size: options.thread_stack_size,
+    };
+    let stack_size = config.thread_stack_size;
+    (|| -> Result<_> {
+        let module = match config.wasm_bytes.as_ref() {
+            Some(bytes) => read_wasm_or_cwasm_bytes(&engine, bytes, exe_path)?,
+            None => read_wasm_or_cwasm(&engine, Path::new(exe_path))?,
+        };
+        prepare_with_lind(config, manager.clone(), engine, module, cage_id, Some(memory), true)
+    })().map(|prepared| (prepared, stack_size)).map_err(|error| {
+        eprintln!("[lind-wasm] failed to prepare initial image: {error:#}");
+        LindError::Other(Errno::ENOEXEC)
+    })
+}
+
+pub(super) fn run_initial(prepared: PreparedWasm, cage_id: CageId) {
+    let mut cleanup = InitialWasmFailureCleanup {
+        cage_id,
+        manager: RUNTIME_CONFIG.get().expect("Wasm runtime not initialized").cage_manager.clone(),
+        armed: true,
+    };
+    match run_prepared_wasm(prepared) {
+        Ok(_) => cleanup.armed = false,
+        Err(error) => eprintln!("[lind-wasm] initial cage execution failed: {error:#}"),
+    }
+}
 
 // ── Wasmtime initialization and execution ────────────────────────────────────
 
@@ -40,18 +160,13 @@ use wasmtime_lind_utils::{LindCageManager, LindGOT};
 ///
 /// This function performs one-time initialization that is shared across all cages:
 ///
-/// 1. Creates the cage manager for tracking active cages
-/// 2. Registers the Wasmtime grate trampoline with 3i for syscall re-entry
-/// 3. Registers syscall handlers (clone/exec/exit) with 3i
-/// 4. Initializes the VMContext pool for runtime re-entry
+/// 1. Registers the Wasmtime grate trampoline with 3i for syscall re-entry
+/// 2. Initializes the VMContext pool for runtime re-entry
 ///
 /// This initialization is performed once at boot time. Subsequent fork() operations
 /// inherit the handler table from RawPOSIX, and exec() operations reuse the existing
 /// runtime infrastructure.
-///
-/// Returns the cage manager, which tracks the number of active cages and allows
-/// the main process to wait for all cages to exit before shutting down.
-pub fn init_wasmtime(lind_manager: Arc<LindCageManager>) {
+fn init_wasmtime() {
     let grate_cleanup_funcptr = cleanup_grate_handler as *const () as usize as u64;
     // Initialize trampoline entry function pointer for wasmtime runtime.
     // This is for grate calls to re-enter wasmtime runtime.
@@ -65,88 +180,6 @@ pub fn init_wasmtime(lind_manager: Arc<LindCageManager>) {
     init_vmctx_pool();
 }
 
-/// Executes a Wasm program in a cage using an initialized Wasmtime runtime.
-///
-/// This function loads and executes a Wasm module in the specified cage. It handles:
-/// - Engine and module loading from disk
-/// - Module instantiation
-/// - Program execution
-/// - Error handling and cleanup
-///
-/// This function can be used both for initial program launch and for exec() within
-/// an existing cage. The cage_id parameter determines which cage runs the module.
-///
-/// Returns the exit code from the Wasm program on success.
-pub fn exec_wasm(
-    lindboot_cli: CliOptions,
-    lind_manager: Arc<LindCageManager>,
-    cage_id: u64,
-) -> anyhow::Result<i32> {
-    // -- Initialize the Wasmtime execution environment --
-    let wt_config = make_wasmtime_config(
-        lindboot_cli.wasmtime_backtrace,
-        lindboot_cli.enable_fpcast,
-        lindboot_cli.lind_internal_memory_reservation,
-    );
-    let engine = Engine::new(&wt_config)
-        .map_err(anyhow::Error::from)
-        .context("failed to create execution engine")?;
-    let module = read_main_wasm_or_cwasm(&engine, &lindboot_cli)?;
-
-    // -- Run the module in the specified cage --
-    let result = execute_with_lind(
-        lindboot_cli,
-        lind_manager.clone(),
-        engine,
-        module,
-        cage_id,
-        None, // the first cage has no memory to inherit
-    );
-
-    match result {
-        Ok(ref ret_vals) => {
-            // we wait until all other cage exits
-            lind_manager.wait();
-            // Interpret the first return value of the Wasm entry point
-            // as the process exit code. If the module does not explicitly
-            // return an i32, we treat it as a successful exit (code = 0).
-            let exit_code = match ret_vals.first() {
-                Some(Val::I32(code)) => *code,
-                _ => 0,
-            };
-            // Propagate the exit code to the main, which will translate it
-            // into the host process exit status.
-            Ok(exit_code)
-        }
-        Err(e) => {
-            // Cage crashed. Same exit as the fork-crash and exec-crash paths,
-            // so child cages see proper termination and resources are freed.
-            if wasmtime_lind_multi_process::crashed_thread_exit(cage_id, THREAD_START_ID as u64) {
-                lind_manager.decrement();
-            }
-            lind_manager.wait();
-            return Err(e);
-        }
-    }
-}
-
-/// Boots the Lind + RawPOSIX + 3i runtime and executes the initial Wasm program
-/// in the first cage.
-///
-/// This is a convenience wrapper that combines `init_wasmtime()` and `exec_wasm()`
-/// for the common case of initializing the runtime and immediately executing the
-/// first program.
-///
-/// This function is the traditional entry point for `lind-boot` when executing
-/// a single Wasm program. For more complex scenarios (e.g., multi-backend support,
-/// grate-based exec), use `init_wasmtime()` and `exec_wasm()` separately.
-pub fn execute_wasmtime(lindboot_cli: CliOptions) -> anyhow::Result<i32> {
-    let lind_manager = Arc::new(LindCageManager::new(0));
-    lind_manager.increment();
-    init_wasmtime(lind_manager.clone());
-    exec_wasm(lindboot_cli, lind_manager, CAGE_START_ID as u64)
-}
-
 /// Executes a Wasm program *within an existing Lind runtime* as part of an `exec()` path.
 ///
 /// This function is not used for the initial launch. Instead, it is invoked only when
@@ -154,8 +187,8 @@ pub fn execute_wasmtime(lindboot_cli: CliOptions) -> anyhow::Result<i32> {
 /// (or the same module with different args/env) into a target cage while keeping the
 /// global Lind/RawPOSIX runtime alive.
 ///
-/// Unlike `execute()`, this function does not call `rawposix_start`, does not create
-/// the initial cage manager, and does not register 3i handlers. The handler table is
+/// This function does not call `rawposix_start`, create the initial cage manager,
+/// or register 3i handlers. The handler table is
 /// already present: forked processes inherit it via RawPOSIX table cloning, and exec
 /// does not require mutating it. The goal here is to perform the minimal work needed
 /// to re-create a Wasmtime engine/store, attach host APIs, instantiate the module
@@ -163,16 +196,39 @@ pub fn execute_wasmtime(lindboot_cli: CliOptions) -> anyhow::Result<i32> {
 ///
 /// `reuse_memory` carries the linear memory the target cage already owns. On the exec
 /// path it is `Some`, so the new image is instantiated on the cage's existing 4 GiB
-/// reservation instead of mapping a second one; the initial boot passes `None` and a
-/// fresh reservation is created.
+/// reservation instead of mapping a second one.
 pub fn execute_with_lind(
-    lind_boot: CliOptions,
+    lind_boot: WasmConfig,
     lind_manager: Arc<LindCageManager>,
     engine: Engine,
     module: Module,
     cageid: u64,
     reuse_memory: Option<SharedMemory>,
 ) -> Result<Vec<Val>> {
+    let image = prepare_with_lind(lind_boot, lind_manager, engine, module, cageid, reuse_memory, false)?;
+    run_prepared_wasm(image)
+}
+
+pub(super) struct PreparedWasm {
+    args: Vec<String>,
+    store: Store<HostCtx>,
+    linker: Arc<Mutex<Linker<HostCtx>>>,
+    module: Module,
+    modules: Vec<(String, String, Module)>,
+    dylink_metadata: DylinkMetadata,
+    cageid: u64,
+    initial_memory_prepared: bool,
+}
+
+fn prepare_with_lind(
+    lind_boot: WasmConfig,
+    lind_manager: Arc<LindCageManager>,
+    engine: Engine,
+    module: Module,
+    cageid: u64,
+    reuse_memory: Option<SharedMemory>,
+    initial_cage: bool,
+) -> Result<PreparedWasm> {
     // Instantiation and reactor initialization may issue memory syscalls.
     threei::set_cage_runtime(cageid, threei_const::RUNTIME_TYPE_WASMTIME);
 
@@ -272,17 +328,58 @@ pub fn execute_with_lind(
         cageid as i32,
         &dylink_metadata,
         reuse_memory,
+        initial_cage,
     )?;
+
+    if initial_cage {
+        if dylink_enabled {
+            early_init_stack(
+                cageid,
+                GUARD_SIZE as i32,
+                (GUARD_SIZE + DEFAULT_STACKSIZE) as i32,
+            )?;
+        }
+        Instance::prepare_lind_initial_memory(&module, cageid, None)?;
+    }
+
+    Ok(PreparedWasm {
+        args,
+        store: wstore,
+        linker,
+        module,
+        modules,
+        dylink_metadata,
+        cageid,
+        initial_memory_prepared: initial_cage,
+    })
+}
+
+fn run_prepared_wasm(image: PreparedWasm) -> Result<Vec<Val>> {
+    let PreparedWasm {
+        args,
+        store: mut wstore,
+        mut linker,
+        module,
+        modules,
+        mut dylink_metadata,
+        cageid,
+        initial_memory_prepared,
+    } = image;
+    //FIXME: This is still a hack
+    cage::get_cage(cageid)
+        .ok_or_else(|| anyhow!("cage {cageid} not found before Wasm entry"))?
+        .finish_initialization();
 
     if dylink_metadata.dylink_enabled {
         let lind_got = dylink_metadata.got.as_ref().unwrap();
 
-        early_init_stack(
-            cageid,
-            GUARD_SIZE as i32,
-            (GUARD_SIZE + DEFAULT_STACKSIZE) as i32,
-        )
-        .unwrap();
+        if !initial_memory_prepared {
+            early_init_stack(
+                cageid,
+                GUARD_SIZE as i32,
+                (GUARD_SIZE + DEFAULT_STACKSIZE) as i32,
+            )?;
+        }
 
         // For each module (including the main module),
         // register its GOT imports with the shared LindGOT instance.
@@ -375,6 +472,7 @@ pub fn execute_with_lind(
             cageid as u64,
             &args,
             dylink_metadata,
+            initial_memory_prepared,
         )
         .with_context(|| format!("failed to run main module"))
     });
@@ -413,10 +511,11 @@ fn attach_api(
     got_table: Option<Arc<Mutex<LindGOT>>>,
     modules: &Vec<(String, String, Module)>,
     lind_manager: Arc<LindCageManager>,
-    lindboot_cli: CliOptions,
+    lindboot_cli: WasmConfig,
     cageid: i32,
     dylink_metadata: &DylinkMetadata,
     reuse_memory: Option<SharedMemory>,
+    initial_cage: bool,
 ) -> Result<()> {
     // Initialize argv/environ data and attach all Lind host functions
     // (syscall dispatch, debug, signals, and argv/environ) to the linker.
@@ -470,6 +569,7 @@ fn attach_api(
         true,
         cageid,
         reuse_memory,
+        initial_cage,
     )?;
 
     // Define the __c_longjmp tag for wasm EH-based setjmp/longjmp.
@@ -538,6 +638,7 @@ fn load_main_module(
     cageid: u64,
     args: &[String],
     mut dylink_metadata: DylinkMetadata,
+    initial_memory_prepared: bool,
 ) -> Result<Vec<Val>> {
     let mut linker_guard = linker.lock().unwrap();
 
@@ -548,7 +649,11 @@ fn load_main_module(
         .instantiate_with_lind(
             &mut *store,
             &module,
-            InstantiateType::InstantiateFirst(cageid),
+            if initial_memory_prepared {
+                InstantiateType::InstantiatePrepared(cageid)
+            } else {
+                InstantiateType::InstantiateFirst(cageid)
+            },
         )
         .map_err(anyhow::Error::from)
         .context(format!("failed to instantiate"))?;
@@ -838,7 +943,7 @@ fn load_library_module(
 ///
 /// This only needs a Wasmtime `Engine` — no runtime, cages, or 3i. The output
 /// path is the input path with the extension replaced by `.cwasm`.
-pub fn precompile_module(cli: &CliOptions) -> Result<()> {
+pub fn precompile_module(cli: &WasmConfig) -> Result<()> {
     let wasm_path = Path::new(cli.wasm_file());
     let cwasm_path = wasm_path.with_extension("cwasm");
 
@@ -861,18 +966,6 @@ pub fn precompile_module(cli: &CliOptions) -> Result<()> {
 
     eprintln!("OK: {}", cwasm_path.display());
     Ok(())
-}
-
-/// Load the main Wasm module using the source selected by `CliOptions`.
-///
-/// The default is path-based loading from `WASM_FILE`. If `cli.wasm_bytes` is
-/// present, those in-memory bytes take precedence while `WASM_FILE` remains the
-/// guest-visible argv[0].
-fn read_main_wasm_or_cwasm(engine: &Engine, cli: &CliOptions) -> Result<Module> {
-    match cli.wasm_bytes.as_ref() {
-        Some(bytes) => read_wasm_or_cwasm_bytes(engine, bytes, cli.wasm_file()),
-        None => read_wasm_or_cwasm(engine, Path::new(cli.wasm_file())),
-    }
 }
 
 /// Load a Wasm module from raw bytes, supporting both `.wasm` and precompiled `.cwasm` bytes.

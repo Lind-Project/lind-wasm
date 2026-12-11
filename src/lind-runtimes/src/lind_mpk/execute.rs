@@ -1,41 +1,30 @@
-
-
-
-
-
-use wasmtime_lind_multi_process::THREAD_START_ID;
-use crate::lind_mpk::loader::{
-    auxv,
-    build_process_auxv,
-    mpk_load_ldso_and_binary_with_info,
-    ProcessAuxv,
-};
-use crate::lind_mpk::syscalls::{
-    LIND_MANAGER, NO_INTERPOSE,
-    mpk_make_threei_call_wrapper,
-    register_arch_prctl_syscall_handler, register_mmap_syscall_handler,
-    register_set_tid_address_syscall_handler,
-};
 use crate::lind_mpk::RuntimeInfo::{
-    MPKSupervisorContext, MPKSupervisorCtxStack,
-    mpk_runtime_info, set_mpk_runtime_info, MPKRuntimeInfo, MpkCageThreadInfo, MpkThreadInfo, LIND_MPK_MAX_CONTEXTS,
-    allocate_stack_in_vmmap,
-    allocate_context_pages, prepare_bootstrap_tcb,
-    current_ctx_stack, current_context_stack,
+    LIND_MPK_MAX_CONTEXTS, MPKSupervisorContext, MPKSupervisorCtxStack,
+    MpkCageThreadInfo, MpkThreadInfo, allocate_context_pages, allocate_stack_in_vmmap,
+    current_context_stack, current_ctx_stack, mpk_running_cage, prepare_bootstrap_tcb,
+    replace_mpk_image, remove_mpk_cage, InitialMpkState, MpkCage, MpkImage,
 };
 use crate::lind_mpk::gs_fork::{
-    record_guest_stack, release_cage_memory, set_gs_base, CAGE_RESERVATION_SIZE, GS_FORK_ARENA_SIZE,
+    CAGE_RESERVATION_SIZE, GS_FORK_ARENA_SIZE, record_guest_stack, release_cage_memory, set_gs_base,
 };
-use typemap::datatype_conversion::sc_convert_ptr_to_host;
+use crate::lind_mpk::loader::{
+    LoadedImagesInfo, ProcessAuxv, auxv, build_process_auxv, mpk_load_ldso_and_binary_with_info,
+};
+use crate::lind_mpk::syscalls::{
+    LIND_MANAGER, NO_INTERPOSE, mpk_make_threei_call_wrapper, register_arch_prctl_syscall_handler,
+    register_mmap_syscall_handler, register_set_tid_address_syscall_handler,
+};
 use anyhow::{Context, bail};
 use cage::{VmmapBitWidth, get_cage, lind_signal_init};
 use libc::{c_char, c_int, c_ulong, c_void};
 use std::arch::asm;
-use std::sync::atomic::{Ordering, AtomicU64};
 use std::env;
 use std::ffi::CStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use sysdefs::constants::fs_const::PAGESHIFT;
 use sysdefs::constants::syscall_const::{CLONE3_SYSCALL, EXEC_SYSCALL, EXIT_SYSCALL};
+use typemap::datatype_conversion::sc_convert_ptr_to_host;
+use wasmtime_lind_multi_process::THREAD_START_ID;
 /// Minimal reproduction of the `link_map` struct from `<link.h>`.
 /// The libc crate does not expose this type, so we define only the fields we
 /// actually need. The layout matches the glibc ABI on x86-64 Linux.
@@ -48,17 +37,21 @@ struct LinkMap {
     l_prev: *mut LinkMap,
 }
 
-use std::sync::Arc;
-use wasmtime_lind_utils::LindCageManager;
-use sysdefs::constants::lind_platform_const::{UNUSED_ID,  UNUSED_ARG, WASMTIME_CAGEID, RAWPOSIX_CAGEID};
-use wasmtime_lind_multi_process::CAGE_START_ID;
-use threei::threei_const;
 use crate::lind_mpk::trampoline::{
-    grate_callback_trampoline, register_mpk_handler_for_cage, jmp_into_cage_prepared_gs_naked,
+    grate_callback_trampoline, jmp_into_cage_prepared_gs_naked, register_mpk_handler_for_cage,
 };
+use std::sync::Arc;
+use sysdefs::constants::lind_platform_const::{
+    RAWPOSIX_CAGEID, UNUSED_ARG, UNUSED_ID, WASMTIME_CAGEID,
+};
+use threei::threei_const;
+use wasmtime_lind_multi_process::CAGE_START_ID;
+use wasmtime_lind_utils::LindCageManager;
 
 // Import type aliases from RuntimeInfo module
-use crate::lind_mpk::RuntimeInfo::{DlAllocateTlsF, InterposeHandlers, interpose_handlers, set_interpose_handlers};
+use crate::lind_mpk::RuntimeInfo::{
+    DlAllocateTlsF, InterposeHandlers, interpose_handlers, set_interpose_handlers,
+};
 
 // dlinfo request codes not yet exposed by the libc crate.
 const RTLD_DI_LMID: c_int = 1;
@@ -67,7 +60,7 @@ const RTLD_DI_LINKMAP: c_int = 2;
 // 4 GB virtual address space reserved for each cage with MAP_NORESERVE
 // (no swap space is committed until pages are actually touched).
 pub(super) use super::MPK_MEMORY_SIZE;
-const MPK_HEAP_START_OFFSET: usize = 3 * 1024 * 1024 * 1024;
+pub(crate) const MPK_HEAP_START_OFFSET: usize = 3 * 1024 * 1024 * 1024;
 const MPK_MEMORY_ALIGNMENT: usize = 1024 * 1024 * 1024;
 
 /// Reserves `CAGE_RESERVATION_SIZE` bytes, 1 GiB aligned: `MPK_MEMORY_SIZE`
@@ -125,18 +118,22 @@ pub(super) fn mmap_aligned_cage_memory() -> anyhow::Result<*mut c_void> {
         bail!("failed to trim prefix from aligned cage memory mapping: {error}");
     }
 
-    if suffix_size > 0
-        && unsafe { libc::munmap(suffix_addr as *mut c_void, suffix_size) } != 0
-    {
+    if suffix_size > 0 && unsafe { libc::munmap(suffix_addr as *mut c_void, suffix_size) } != 0 {
         let error = std::io::Error::last_os_error();
-        if unsafe { libc::munmap(aligned_addr as *mut c_void, CAGE_RESERVATION_SIZE + suffix_size) } != 0 {
+        if unsafe {
+            libc::munmap(
+                aligned_addr as *mut c_void,
+                CAGE_RESERVATION_SIZE + suffix_size,
+            )
+        } != 0
+        {
             bail!(
                 "failed to trim suffix from aligned cage memory mapping: {error}; also failed to release remaining mapping: {}",
                 std::io::Error::last_os_error()
             );
         }
         bail!("failed to trim suffix from aligned cage memory mapping: {error}");
-    }//0x7ffdff5a9020
+    } //0x7ffdff5a9020
 
     let arena = (aligned_addr + MPK_MEMORY_SIZE) as *mut c_void;
     if unsafe { libc::mprotect(arena, GS_FORK_ARENA_SIZE, libc::PROT_NONE) } != 0 {
@@ -167,7 +164,7 @@ type ExitFn = unsafe extern "C" fn(c_int) -> !;
 // Size of the supervisor stack for each thread's syscall interposition.
 // The first page is PROT_NONE as a guard against supervisor stack overflow.
 const SUPERVISOR_STACK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB usable
-const SUPERVISOR_STACK_GUARD: usize = 4096;            // one guard page
+const SUPERVISOR_STACK_GUARD: usize = 4096; // one guard page
 
 // arch_prctl code for setting the GS base register.
 // Not always exported by the libc crate, so defined explicitly.
@@ -193,12 +190,18 @@ pub(super) fn setup_gs_context(
         )
     };
     if ret != 0 {
-        bail!("arch_prctl(ARCH_GET_FS) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "arch_prctl(ARCH_GET_FS) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     let (context_pages, context_pages_size, gs_ptr) = allocate_context_pages()?;
     unsafe {
-        std::ptr::write(gs_ptr, MPKSupervisorCtxStack::new(os_tid as u64, interpose_handlers()));
+        std::ptr::write(
+            gs_ptr,
+            MPKSupervisorCtxStack::new(os_tid as u64, interpose_handlers()),
+        );
         (*gs_ptr).contexts[0].cage_id = cageid;
         (*gs_ptr).contexts[1].fs_base = fs_base;
     }
@@ -208,7 +211,7 @@ pub(super) fn setup_gs_context(
 }
 
 /// Allocates a supervisor stack and returns a `MpkThreadInfo` to be registered
-/// in `MPKRuntimeInfo::threads`. GS context setup is performed separately by
+/// in `the MPK cage thread map`. GS context setup is performed separately by
 /// `setup_gs_context` and can also be called independently.
 ///
 /// The context stack is created with the process-wide interposition handlers
@@ -218,14 +221,17 @@ pub(super) fn setup_gs_context(
 /// Steps:
 /// 1. `mmap` a region with a `PROT_NONE` guard page at the bottom.
 /// 2. `arch_prctl(ARCH_SET_GS, gs_ptr)` — installs GS for the calling thread only.
-/// 3. Return `MpkThreadInfo`; the caller inserts it into `MPKRuntimeInfo::threads` keyed
+/// 3. Return `MpkThreadInfo`; the caller inserts it into `the MPK cage thread map` keyed
 ///    by the current OS thread ID so it is freed when the cage or thread exits.
 ///
 /// For fork-based cage isolation, child processes inherit the parent thread's GS value
 /// and a copy of the mapped regions via fork's address-space duplication, so no
 /// additional call is needed in the forked child.  For CLONE_VM in-process threads,
 /// each new thread must call this function before its first intercepted syscall.
-pub(super) fn setup_supervisor_stack(cageid: u64, os_tid: libc::pid_t) -> anyhow::Result<MpkThreadInfo> {
+pub(super) fn setup_supervisor_stack(
+    cageid: u64,
+    os_tid: libc::pid_t,
+) -> anyhow::Result<MpkThreadInfo> {
     crate::lind_mpk::host_rseq::disable_for_current_thread()
         .context("failed to unregister host rseq before entering an MPK cage")?;
     let (gs_ptr, context_pages, context_pages_size) = setup_gs_context(cageid, os_tid)?;
@@ -244,10 +250,11 @@ pub(super) fn setup_supervisor_stack(cageid: u64, os_tid: libc::pid_t) -> anyhow
     };
     if stack_base == libc::MAP_FAILED {
         current_ctx_stack.set(std::ptr::null_mut());
-        unsafe {
-            libc::munmap(context_pages as *mut c_void, context_pages_size)
-        };
-        bail!("mmap for supervisor stack failed: {}", std::io::Error::last_os_error());
+        unsafe { libc::munmap(context_pages as *mut c_void, context_pages_size) };
+        bail!(
+            "mmap for supervisor stack failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     // Guard page: lowest page is PROT_NONE to catch supervisor stack overflow.
@@ -255,10 +262,11 @@ pub(super) fn setup_supervisor_stack(cageid: u64, os_tid: libc::pid_t) -> anyhow
     if ret != 0 {
         current_ctx_stack.set(std::ptr::null_mut());
         unsafe { libc::munmap(stack_base, total_size) };
-        unsafe {
-            libc::munmap(context_pages as *mut c_void, context_pages_size)
-        };
-        bail!("mprotect for supervisor stack guard failed: {}", std::io::Error::last_os_error());
+        unsafe { libc::munmap(context_pages as *mut c_void, context_pages_size) };
+        bail!(
+            "mprotect for supervisor stack guard failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     // Stack top is at the high end of the allocation (x86-64 stack grows down).
@@ -267,8 +275,10 @@ pub(super) fn setup_supervisor_stack(cageid: u64, os_tid: libc::pid_t) -> anyhow
     mpk_debug(format!(
         "supervisor stack (tid {}): guard=[{:p}..{:#x}], usable=[{:#x}..{:#x}], gs_data={:#x}",
         current_tid(),
-        stack_base, stack_base as usize + SUPERVISOR_STACK_GUARD,
-        stack_base as usize + SUPERVISOR_STACK_GUARD, stack_top,
+        stack_base,
+        stack_base as usize + SUPERVISOR_STACK_GUARD,
+        stack_base as usize + SUPERVISOR_STACK_GUARD,
+        stack_top,
         gs_ptr as usize,
     ));
 
@@ -288,7 +298,6 @@ pub(super) fn setup_supervisor_stack(cageid: u64, os_tid: libc::pid_t) -> anyhow
         child_tid: std::sync::atomic::AtomicU64::new(0),
     })
 }
-
 
 /// Returns the OS-level thread ID of the calling thread (Linux `gettid`).
 pub(super) fn current_tid() -> libc::pid_t {
@@ -338,7 +347,10 @@ fn write_initial_stack_to_context_stack(
 /// thread's context-stack page, so guest code can reach the context stack
 /// before glibc installs its own TLS via arch_prctl(ARCH_SET_FS). The dummy
 /// TCB is writable and zeroed, and tagged with the cage's key `pkey`.
-fn initialize_bootstrap_tls(gs_data: *mut MPKSupervisorCtxStack, pkey: Option<u32>) -> anyhow::Result<()> {
+fn initialize_bootstrap_tls(
+    gs_data: *mut MPKSupervisorCtxStack,
+    pkey: Option<u32>,
+) -> anyhow::Result<()> {
     let fs_base = prepare_bootstrap_tcb(gs_data, pkey)?;
     unsafe {
         (*gs_data).contexts[0].fs_base = fs_base;
@@ -355,8 +367,7 @@ fn cage_pkru(memory_base: *mut c_void) -> (u32, u32) {
 }
 
 fn merge_host_ld_env_vars(vars: &mut Vec<(String, Option<String>)>) {
-    let existing: std::collections::HashSet<String> =
-        vars.iter().map(|(k, _)| k.clone()).collect();
+    let existing: std::collections::HashSet<String> = vars.iter().map(|(k, _)| k.clone()).collect();
 
     for (key, value) in std::env::vars() {
         if key.starts_with("LD_") && !existing.contains(&key) {
@@ -374,15 +385,13 @@ fn ensure_ld_library_path_contains_lib_elf(vars: &mut Vec<(String, Option<String
         if !has_elf_lib_dir {
             if current.is_empty() {
                 current.push_str(ELF_LIB_DIR);
-            }
-            else {
+            } else {
                 current.push(':');
                 current.push_str(ELF_LIB_DIR);
             }
             *value = Some(current);
         }
-    }
-    else {
+    } else {
         vars.push(("LD_LIBRARY_PATH".to_string(), Some(ELF_LIB_DIR.to_string())));
     }
 }
@@ -573,10 +582,8 @@ unsafe fn write_process_entry_stack(
 
     // Keep the final entry RSP 16-byte aligned while preserving strict
     // argc/argv/envp/auxv adjacency expected by ELF process startup.
-    let entry_region_words = 1
-        + (arg_ptrs.len() + 1)
-        + (env_ptrs.len() + 1)
-        + (aux_entries.len() + 1) * 2;
+    let entry_region_words =
+        1 + (arg_ptrs.len() + 1) + (env_ptrs.len() + 1) + (aux_entries.len() + 1) * 2;
 
     let entry_region_bytes = entry_region_words * std::mem::size_of::<usize>();
     let tentative_entry_rsp = cursor
@@ -620,13 +627,13 @@ unsafe fn write_process_entry_stack(
 
     mpk_debug(format!(
         "entry stack layout: argc@{:#x} argv@{:#x} envp@{:#x} auxv@{:#x} rsp={:#x}",
-        cursor,
-        argv as usize,
-        envp as usize,
-        auxp as usize,
-        cursor,
+        cursor, argv as usize, envp as usize, auxp as usize, cursor,
     ));
-    debug_assert_eq!(cursor & 0xf, 0, "entry stack pointer must be 16-byte aligned");
+    debug_assert_eq!(
+        cursor & 0xf,
+        0,
+        "entry stack pointer must be 16-byte aligned"
+    );
 
     cursor
 }
@@ -661,7 +668,7 @@ extern "C" fn lind_syscall_handler(
     a6: i64,
     _nargs: i32,
     number: i64,
-    cage_id: u64
+    cage_id: u64,
 ) -> i64 {
     let nargs = _nargs.clamp(0, 6) as usize;
 
@@ -678,7 +685,7 @@ extern "C" fn lind_syscall_handler(
         let retval = threei::make_syscall(
             cage_id as u64, // self_cageid
             number as u64,
-            0,                    // _syscall_name: unused for native
+            0,              // _syscall_name: unused for native
             cage_id as u64, // target_cageid
             arg1,
             a1_cid,
@@ -705,8 +712,9 @@ extern "C" fn lind_syscall_handler(
     retval
 }
 
-
-pub fn init_mpk(lind_manager: Arc<LindCageManager>) {
+pub fn init_mpk(lind_manager: Arc<LindCageManager>) -> lind_if::LindResult<()> {
+    LIND_MANAGER.set(lind_manager)
+        .map_err(|_| lind_if::LindError::Other(lind_if::Errno::EBUSY))?;
     cage::memory::vmmap::set_debug_context_provider(
         crate::lind_mpk::RuntimeInfo::current_vmmap_debug_context,
     );
@@ -722,8 +730,6 @@ pub fn init_mpk(lind_manager: Arc<LindCageManager>) {
     };
     cage::memory::set_cage_map_hook(crate::lind_mpk::pkeys::cage_map_hook);
     cage::memory::set_cage_mmap_hook(crate::lind_mpk::pkeys::cage_mmap_hook);
-    // Publish the manager globally so mpk_clone_syscall_entry can reach it.
-    LIND_MANAGER.set(lind_manager).ok();
     set_interpose_handlers(InterposeHandlers {
         handler: Some(lind_syscall_handler),
         make_threei_call: Some(mpk_make_threei_call_wrapper),
@@ -735,16 +741,11 @@ pub fn init_mpk(lind_manager: Arc<LindCageManager>) {
         .expect("failed to register MPK arch_prctl syscall handler");
     register_set_tid_address_syscall_handler()
         .expect("failed to register MPK set_tid_address syscall handler");
-    register_mmap_syscall_handler()
-        .expect("failed to register MPK mmap syscall handler");
+    register_mmap_syscall_handler().expect("failed to register MPK mmap syscall handler");
     crate::lind_mpk::signals::register_os_signal_handlers(mpk_available)
         .expect("failed to register MPK process signal handlers");
 
-    threei::register_trampoline(
-        threei_const::RUNTIME_TYPE_MPK,
-        grate_callback_trampoline,
-        0,
-    );
+    threei::register_trampoline(threei_const::RUNTIME_TYPE_MPK, grate_callback_trampoline, 0);
 
     // Frees MpkThreadInfos queued by mpk_exit_syscall_entry_inner once their OS
     // thread has actually exited (see RuntimeInfo::queue_thread_info_for_reap).
@@ -754,8 +755,8 @@ pub fn init_mpk(lind_manager: Arc<LindCageManager>) {
         .expect("failed to spawn mpk-thread-reaper thread");
 
     mpk_debug("lind-mpk initialized successfully");
+    Ok(())
 }
-
 
 /// A NULL-terminated array of guest string pointers (argv/envp). `ptr` is
 /// already converted to a host address; its entries are guest addresses of
@@ -835,29 +836,43 @@ pub(crate) fn prepare_mpk_exec(
     merge_host_ld_env_vars(&mut vars);
     ensure_ld_library_path_contains_lib_elf(&mut vars);
 
-    mpk_debug(format!("parsed {} args, {} env vars", args.len(), vars.len()));
+    mpk_debug(format!(
+        "parsed {} args, {} env vars",
+        args.len(),
+        vars.len()
+    ));
 
-    Ok(PreparedMpkExec { so_path, args, vars })
+    Ok(PreparedMpkExec {
+        so_path,
+        args,
+        vars,
+    })
 }
 
 /// Second half of MPK exec: tears down the cage's old namespace and memory
 /// and jumps into the prepared program. Does not return on success.
 pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyhow::Result<i32> {
     mpk_debug(format!("exec_mpk_internal for cage {}", cage_id));
-    let PreparedMpkExec { so_path, args, vars } = prepared;
+    let PreparedMpkExec {
+        so_path,
+        args,
+        vars,
+    } = prepared;
 
     // Step 2: Tear down the existing namespace context now that arguments are safely copied.
-    let cage = get_cage(cage_id)
-        .ok_or_else(|| anyhow::anyhow!("cage {} not found", cage_id))?;
+    let cage = get_cage(cage_id).ok_or_else(|| anyhow::anyhow!("cage {} not found", cage_id))?;
     let current_os_tid = current_context_os_tid(); //the os tid of the forked off child
     let new_os_tid = current_tid();
     // Exec runs on this thread's supervisor stack, so the thread's
     // MpkThreadInfo must survive replacing the cage's runtime info below.
     let old_thread_info: Option<Arc<MpkThreadInfo>> = {
-        let mpk_info = mpk_runtime_info(cage_id)
-            .ok_or_else(|| anyhow::anyhow!("cage {} does not have MPKRuntimeInfo; cannot exec", cage_id))?;
+        let mpk_info = mpk_running_cage(cage_id).ok_or_else(|| {
+            anyhow::anyhow!("cage {} does not have MPK cage state; cannot exec", cage_id)
+        })?;
         mpk_info
-            .threads
+            .running()
+            .ok_or_else(|| anyhow::anyhow!("cage {cage_id} is not running"))?
+            .1
             .read()
             .get(&current_os_tid)
             .map(|thread| Arc::clone(&thread.thread_info))
@@ -871,49 +886,56 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
         current_os_tid, old_grate_cage_ids, new_os_tid
     ));
     {
-        if let Some(mpk_info) = mpk_runtime_info(cage_id) {
-            if mpk_info.pid == 0 {
+        if let Some(mpk_info) = mpk_running_cage(cage_id) {
+            let (image, threads) = mpk_info.running()
+                .ok_or_else(|| anyhow::anyhow!("cage {cage_id} is not running"))?;
+            // Release old guest stack/TLS bookkeeping while its memory is
+            // still mapped; `old_thread_info` retains the supervisor stack.
+            threads.write().clear();
+            if image.pid == 0 {
                 mpk_debug("tearing down old namespace context");
                 unsafe {
-                    if !mpk_info.loader_libc_handle.is_null() {
-                        libc::dlclose(mpk_info.loader_libc_handle);
+                    if !image.loader_libc_handle.is_null() {
+                        libc::dlclose(image.loader_libc_handle);
                     }
-                    if !mpk_info.loader_cage_handle.is_null() {
-                        libc::dlclose(mpk_info.loader_cage_handle);
+                    if !image.loader_cage_handle.is_null() {
+                        libc::dlclose(image.loader_cage_handle);
                     }
                 }
                 // Unmap the old cage memory only when running in the same process
                 // (cage_pid == 0).  For forked children (cage_pid != 0) the memory
                 // lives in the child's address space and is reclaimed when we kill it.
-                if !mpk_info.memory_base.is_null() && mpk_info.memory_size > 0 {
+                if !image.memory_base.is_null() && image.memory_size > 0 {
                     mpk_debug("unmapping old cage memory region");
-                    release_cage_memory(cage_id, mpk_info.memory_base as usize);
+                    release_cage_memory(cage_id, image.memory_base as usize);
                 }
                 mpk_debug("old namespace context torn down");
-            }
-            else {
+            } else {
                 mpk_debug("old namespace context belongs to a forked child; not tearing down");
             }
-            
+
             let my_pid = unsafe { libc::getpid() };
-            let cage_pid = mpk_info.pid;
+            let cage_pid = image.pid;
             // If the cage has a non-zero PID and it's different from our own,
             // kill that process (it's a forked child)
             if cage_pid != 0 {
                 assert!(
                     cage_pid != my_pid,
                     "mpk_exec_internal: Cannot kill self (cage_pid={}, my_pid={})",
-                    cage_pid, my_pid
+                    cage_pid,
+                    my_pid
                 );
-                
-                mpk_debug(format!("mpk_exec_internal: killing child process {}", cage_pid));
+
+                mpk_debug(format!(
+                    "mpk_exec_internal: killing child process {}",
+                    cage_pid
+                ));
                 unsafe {
                     libc::kill(cage_pid, libc::SIGKILL);
                 }
             }
-        }
-        else {
-            bail!("cage {} does not have MPKRuntimeInfo; cannot exec", cage_id);
+        } else {
+            bail!("cage {} does not have MPK cage state; cannot exec", cage_id);
         }
     }
 
@@ -925,7 +947,7 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
 
     // Step 5: Reuse this thread's supervisor stack and context stack, or set
     // them up if the thread has none yet. The MpkThreadInfo is registered in
-    // MPKRuntimeInfo::threads below.
+    // the MPK cage thread map below.
     let thread_info = match old_thread_info {
         Some(thread_info) => {
             thread_info.reset_for_exec(cage_id, new_os_tid);
@@ -950,9 +972,15 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
         if *grate_cage_id == cage_id {
             continue;
         }
-        let grate_mpk_info = mpk_runtime_info(*grate_cage_id)
-            .ok_or_else(|| anyhow::anyhow!("grate cage {} not found or not using MPK during exec", grate_cage_id))?;
-        let mut grate_threads = grate_mpk_info.threads.write();
+        let grate_mpk_info = mpk_running_cage(*grate_cage_id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "grate cage {} not found or not using MPK during exec",
+                grate_cage_id
+            )
+        })?;
+        let (grate_image, grate_thread_map) = grate_mpk_info.running()
+            .ok_or_else(|| anyhow::anyhow!("grate cage {grate_cage_id} is not running"))?;
+        let mut grate_threads = grate_thread_map.write();
         let mut grate_thread: MpkCageThreadInfo = MpkCageThreadInfo {
             thread_info: Arc::clone(&thread_info),
             grate_cage_id: *grate_cage_id,
@@ -964,7 +992,7 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
             dtv_size: 0,
         };
         grate_thread.allocate_grate_stack()?;
-        grate_thread.initialize_grate_tls(&grate_mpk_info)?;
+        grate_thread.initialize_grate_tls(&grate_image)?;
         grate_threads.insert(new_os_tid, grate_thread);
         mpk_debug(format!(
             "exec: restored grate stack for cage {} and tid {}",
@@ -1009,61 +1037,73 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
     };
 
     // Step 8: Update RuntimeInfo.
-    let mpk_info = MPKRuntimeInfo::new(
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        dl_allocate_tls,
-        0,
-        memory_base,
-        MPK_MEMORY_SIZE,
-        Some((new_os_tid, MpkCageThreadInfo {
-            thread_info: Arc::clone(&thread_info),
-            grate_cage_id: cage_id,
-            fs_base: 0,
-            stack_addr: std::sync::atomic::AtomicUsize::new(0),
-            stack_base: 0,
-            stack_size: 0,
-            dtv: std::ptr::null_mut(),
-            dtv_size: 0,
-        })),
-    );
     let (pkey, pkru) = cage_pkru(memory_base);
-    mpk_info.pkru.store(pkru, Ordering::Relaxed);
-    set_mpk_runtime_info(cage_id, mpk_info);
+    let image = MpkImage {
+        loader_cage_handle: std::ptr::null_mut(),
+        loader_libc_handle: std::ptr::null_mut(),
+        dl_allocate_tls,
+        pid: 0,
+        memory_base,
+        memory_size: MPK_MEMORY_SIZE,
+        pkru,
+    };
+    let cage_thread = MpkCageThreadInfo {
+        thread_info: Arc::clone(&thread_info),
+        grate_cage_id: cage_id,
+        fs_base: 0,
+        stack_addr: std::sync::atomic::AtomicUsize::new(0),
+        stack_base: 0,
+        stack_size: 0,
+        dtv: std::ptr::null_mut(),
+        dtv_size: 0,
+    };
+    if let Err(error) = replace_mpk_image(cage_id, image, (new_os_tid, cage_thread)) {
+        crate::lind_mpk::pkeys::release_reservation(memory_base as usize);
+        unsafe { libc::munmap(memory_base, CAGE_RESERVATION_SIZE) };
+        return Err(error);
+    }
     crate::lind_mpk::signals::register_mpk_memory_region(
         cage_id,
         memory_base as usize,
         MPK_MEMORY_SIZE,
     );
-    cage.runtime_type.store(threei_const::RUNTIME_TYPE_MPK, Ordering::Release);
-    mpk_debug(format!("updated MPKRuntimeInfo for cage {} (main tid={})", cage_id, new_os_tid));
+    cage.runtime_type
+        .store(threei_const::RUNTIME_TYPE_MPK, Ordering::Release);
+    mpk_debug(format!(
+        "updated MPK cage state for cage {} (main tid={})",
+        cage_id, new_os_tid
+    ));
 
-    let epoch_pointer: *mut u64 = MPK_EPOCH.as_ptr();  
+    let epoch_pointer: *mut u64 = MPK_EPOCH.as_ptr();
     lind_signal_init(
         cage_id,
         epoch_pointer,
         THREAD_START_ID, //this is the first thread of the new cage
-        true, /* this is the main thread */
+        true,            /* this is the main thread */
     );
-    mpk_debug(format!("initialized lind signal handling for cage {}", cage_id));
+    mpk_debug(format!(
+        "initialized lind signal handling for cage {}",
+        cage_id
+    ));
 
     // Note: register_mpk_handler_for_cage does not need to be called.
 
     // Step 9: Allocate a stack for the guest inside the cage's own vmmap,
     // write argc/argv/envp entry layout, then jump into ld.so.
     let (_, cage_stack_top) = allocate_stack_in_vmmap(cage_id, CAGE_STACK_GUARD, CAGE_STACK_SIZE)?;
-    record_guest_stack(new_os_tid, cage_stack_top - CAGE_STACK_SIZE, CAGE_STACK_SIZE);
-    let entry_rsp = unsafe {
-        write_process_entry_stack(cage_stack_top, &args, &vars, &so_path, &process_auxv)
-    };
+    record_guest_stack(
+        new_os_tid,
+        cage_stack_top - CAGE_STACK_SIZE,
+        CAGE_STACK_SIZE,
+    );
+    let entry_rsp =
+        unsafe { write_process_entry_stack(cage_stack_top, &args, &vars, &so_path, &process_auxv) };
     // A GS-forked cage that execs runs a program of its own: no offset.
     set_gs_base(0);
 
     mpk_debug(format!(
         "jumping to ld.so entrypoint {:#x} on cage stack rsp={:#x} (binary_entry={:#x})",
-        loaded.ldso_entrypoint,
-        entry_rsp,
-        loaded.binary_entrypoint,
+        loaded.ldso_entrypoint, entry_rsp, loaded.binary_entrypoint,
     ));
 
     write_initial_stack_to_context_stack(thread_info.gs_data, cage_id, entry_rsp as u64, pkru)?;
@@ -1072,6 +1112,7 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
     // The jump abandons any grate dispatch frames that led to this exec.
     threei::abandon_grate_dispatches();
 
+    cage.finish_initialization();
     jmp_into_cage_prepared_gs_naked(loaded.ldso_entrypoint);
     unreachable!("jmp_into_cage_prepared_gs_naked returned unexpectedly");
 }
@@ -1087,161 +1128,312 @@ pub struct MpkLaunch {
     pub no_interpose: bool,
 }
 
-pub fn execute_mpk(launch: MpkLaunch, cage_id: u64) -> anyhow::Result<i32> {
-    let so_path = launch.args[0].as_str();
+pub(crate) struct PreparedMpkInitial {
+    launch: MpkLaunch,
+    so_path: String,
+    reservation: Arc<InitialMpkReservation>,
+    loaded: LoadedImagesInfo,
+    process_auxv: ProcessAuxv,
+}
 
-    // Propagate the --no-interpose flag globally before any interpose call.
-    NO_INTERPOSE.store(launch.no_interpose, Ordering::Release);
-    if launch.no_interpose {
-        mpk_debug("--no-interpose: syscall interposition disabled");
-        // Context stacks are created with null handlers, so the guest
-        // trampolines issue raw syscalls.
-        set_interpose_handlers(InterposeHandlers::default());
+impl PreparedMpkInitial {
+    pub(crate) fn set_argv0(&mut self, value: String) {
+        self.launch.args[0] = value;
+    }
+}
+
+pub(crate) struct InitialMpkReservation(std::sync::atomic::AtomicUsize);
+
+impl InitialMpkReservation {
+    pub(crate) fn new() -> anyhow::Result<Self> {
+        Ok(Self(std::sync::atomic::AtomicUsize::new(
+            mmap_aligned_cage_memory()? as usize,
+        )))
     }
 
-    mpk_debug(format!("starting execute_mpk for {}, cwd={}", so_path, std::env::current_dir().unwrap().display()));
-    
-    // step 0: locate the .so file and canonicalize it.
-    let canonical_so_path = std::fs::canonicalize(&so_path)
-        .context("failed to canonicalize .so path")?;
+    pub(crate) fn base(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for InitialMpkReservation {
+    fn drop(&mut self) {
+        let base = self.0.swap(0, Ordering::AcqRel);
+        if base != 0 {
+            if unsafe {
+                libc::munmap(base as *mut c_void, CAGE_RESERVATION_SIZE)
+            } != 0
+            {
+                eprintln!(
+                    "[lind-mpk] failed to release initial cage reservation: {}",
+                    std::io::Error::last_os_error()
+                );
+            } else {
+                crate::lind_mpk::pkeys::release_reservation(base);
+            }
+        }
+    }
+}
+
+/// Prepare the initial image without creating its guest thread.
+pub(crate) fn prepare_initial_mpk(
+    launch: MpkLaunch,
+    cage_id: u64,
+    reservation: Arc<InitialMpkReservation>,
+) -> anyhow::Result<PreparedMpkInitial> {
+    let so_path = launch.args.first().context("missing MPK program path")?;
+    let canonical_so_path =
+        std::fs::canonicalize(so_path).context("failed to canonicalize .so path")?;
     let so_path = canonical_so_path
         .to_str()
         .context("invalid UTF-8 in .so path")?
         .to_owned();
-    // Step 1: Allocate the supervisor stack and set GS.
-    // Returns MpkThreadInfo which is registered in MPKRuntimeInfo::threads below.
-    let thread_info = match setup_supervisor_stack(cage_id, current_tid()) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
 
-    // Step 2: Map 4 GB for the cage's virtual address space with MAP_NORESERVE,
-    // then load ld.so + binary into vmmap and store MPKRuntimeInfo.
-    mpk_debug("mapping 4 GB cage memory with MAP_NORESERVE");
-    let memory_base = mmap_aligned_cage_memory()?;
-    mpk_debug(format!("cage memory mapped at {memory_base:p}"));
+    let cage = get_cage(cage_id).ok_or_else(|| anyhow::anyhow!("cage {} not found", cage_id))?;
+    let loaded = mpk_load_ldso_and_binary_with_info(
+        DEFAULT_LDSO_PATH,
+        &so_path,
+        &mut cage.vmmap.write(),
+    )?;
+    let process_auxv = build_process_auxv(&so_path, &loaded)?;
+    Ok(PreparedMpkInitial {
+        launch,
+        so_path,
+        reservation,
+        loaded,
+        process_auxv,
+    })
+}
 
-    // Get the cage, initialize its vmmap, and store MPKRuntimeInfo.
-    let cage = get_cage(cage_id)
-        .ok_or_else(|| anyhow::anyhow!("cage {} not found", cage_id))?;
-    let heap_start_page = MPK_HEAP_START_OFFSET >> PAGESHIFT;
-    cage::init_vmmap(
+pub(super) fn enter_initial_mpk(
+    image: PreparedMpkInitial,
+    cage_id: u64,
+    entry: Arc<MpkCage>,
+    ready: &std::sync::mpsc::Sender<lind_if::LindResult<()>>,
+) -> anyhow::Result<i32> {
+    let mut startup = InitialMpkCageCleanup {
         cage_id,
-        memory_base as usize,
-        memory_base as usize,
-        Some(heap_start_page),
-        VmmapBitWidth::Vmmap64Bit,
-    );
-    let loaded = {
-        let mut vmmap = cage.vmmap.write();
-        match mpk_load_ldso_and_binary_with_info(DEFAULT_LDSO_PATH, &so_path, &mut vmmap) {
-            Ok(v) => v,
-            Err(e) => {
-                crate::lind_mpk::pkeys::release_reservation(memory_base as usize);
-                unsafe { libc::munmap(memory_base, CAGE_RESERVATION_SIZE) };
-                return Err(e);
-            }
-        }
+        entry,
+        armed: true,
     };
+    let entry = &startup.entry;
+    let mut lifecycle = entry.lifecycle.write().unwrap();
+    anyhow::ensure!(
+        matches!(*lifecycle, InitialMpkState::Starting),
+        "MPK cage {cage_id} was terminated before startup"
+    );
+    let thread_info = setup_supervisor_stack(cage_id, current_tid())?;
+    let cage = get_cage(cage_id).ok_or_else(|| anyhow::anyhow!("cage {} not found", cage_id))?;
+    let memory_base = image.reservation.base() as *mut c_void;
+    let loaded = image.loaded;
     let dl_allocate_tls: DlAllocateTlsF =
         unsafe { std::mem::transmute(loaded.dl_allocate_tls_ptr as usize) };
-    let process_auxv = match build_process_auxv(&so_path, &loaded) {
-        Ok(v) => v,
-        Err(e) => {
-            crate::lind_mpk::pkeys::release_reservation(memory_base as usize);
-            unsafe { libc::munmap(memory_base, CAGE_RESERVATION_SIZE) };
-            return Err(e);
-        }
-    };
 
     let tid = current_tid();
     thread_info.register_cage(cage_id);
-    let mpk_info = MPKRuntimeInfo::new(
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        dl_allocate_tls,
-        0,
-        memory_base,
-        MPK_MEMORY_SIZE,
-        Some((tid, MpkCageThreadInfo {
-            thread_info: Arc::new(thread_info),
-            grate_cage_id: cage_id,
-            stack_addr: std::sync::atomic::AtomicUsize::new(0),
-            stack_base: 0,
-            stack_size: 0,
-            fs_base: 0, //TODO: register new TLS data for new thread in handling grates
-            dtv: std::ptr::null_mut(),
-            dtv_size: 0,
-        })),
-    );
+    let gs_data = thread_info.gs_data;
     let (pkey, pkru) = cage_pkru(memory_base);
-    mpk_info.pkru.store(pkru, Ordering::Relaxed);
-    set_mpk_runtime_info(cage_id, mpk_info);
+    let running_image = MpkImage {
+        loader_cage_handle: std::ptr::null_mut(),
+        loader_libc_handle: std::ptr::null_mut(),
+        dl_allocate_tls,
+        pid: 0,
+        memory_base,
+        memory_size: MPK_MEMORY_SIZE,
+        pkru,
+    };
+    let mut threads = std::collections::HashMap::new();
+    threads.insert(tid, MpkCageThreadInfo {
+        thread_info: Arc::new(thread_info),
+        grate_cage_id: cage_id,
+        stack_addr: std::sync::atomic::AtomicUsize::new(0),
+        stack_base: 0,
+        stack_size: 0,
+        fs_base: 0,
+        dtv: std::ptr::null_mut(),
+        dtv_size: 0,
+    });
+    image.reservation.0.store(0, Ordering::Release);
+    let mut cleanup = InitialMpkRuntimeCleanup {
+        cage_id,
+        image: running_image,
+        armed: true,
+    };
     crate::lind_mpk::signals::register_mpk_memory_region(
         cage_id,
         memory_base as usize,
         MPK_MEMORY_SIZE,
     );
-    cage.runtime_type.store(threei_const::RUNTIME_TYPE_MPK, Ordering::Release);
-    mpk_debug(format!("MPKRuntimeInfo stored in cage {} (main tid={})", cage_id, tid));
+    cage.runtime_type
+        .store(threei_const::RUNTIME_TYPE_MPK, Ordering::Release);
+    mpk_debug(format!(
+        "MPK cage state stored in cage {} (main tid={})",
+        cage_id, tid
+    ));
 
     // Step 3: Notify threei of the cage runtime type
     // (syscall handler registration is now done once at boot by shims::register_syscall_entries)
     threei::set_cage_runtime(cage_id, threei_const::RUNTIME_TYPE_MPK);
     register_mpk_handler_for_cage(cage_id)?;
 
-
     // Step 4: initialize signalling
 
     // MPK has no Wasmtime epoch; pass a pointer to a static zero so
     // lind_signal_init stores a valid (disabled) epoch handler address.
-    let epoch_pointer: *mut u64 = MPK_EPOCH.as_ptr();  
+    let epoch_pointer: *mut u64 = MPK_EPOCH.as_ptr();
     lind_signal_init(
         cage_id,
         epoch_pointer,
         THREAD_START_ID, //this is the first thread of the new cage
-        true, /* this is the main thread */
+        true,            /* this is the main thread */
     );
-
 
     // Step 5: Allocate a stack for the guest inside the cage's own vmmap and
     // write argc/argv/envp entry layout.
     let (_, cage_stack_top) = allocate_stack_in_vmmap(cage_id, CAGE_STACK_GUARD, CAGE_STACK_SIZE)?;
     record_guest_stack(tid, cage_stack_top - CAGE_STACK_SIZE, CAGE_STACK_SIZE);
-    let mut launch_vars = launch.vars.clone();
+    let mut launch_vars = image.launch.vars.clone();
     merge_host_ld_env_vars(&mut launch_vars);
     ensure_ld_library_path_contains_lib_elf(&mut launch_vars);
 
     let entry_rsp = unsafe {
         write_process_entry_stack(
             cage_stack_top,
-            &launch.args,
+            &image.launch.args,
             &launch_vars,
-            &so_path,
-            &process_auxv,
+            &image.so_path,
+            &image.process_auxv,
         )
     };
 
     mpk_debug(format!(
         "jumping to ld.so entrypoint {:#x} on cage stack rsp={:#x} (binary_entry={:#x})",
-        loaded.ldso_entrypoint,
-        entry_rsp,
-        loaded.binary_entrypoint,
+        loaded.ldso_entrypoint, entry_rsp, loaded.binary_entrypoint,
     ));
 
-    let gs_data = {
-        let mpk_info = mpk_runtime_info(cage_id)
-            .ok_or_else(|| anyhow::anyhow!("cage {} runtime is not MPK", cage_id))?;
-        let threads = mpk_info.threads.read();
-        let thread = threads
-            .get(&tid)
-            .ok_or_else(|| anyhow::anyhow!("thread {} has no MPK thread info", tid))?;
-        thread.thread_info.gs_data
-    };
     write_initial_stack_to_context_stack(gs_data, cage_id, entry_rsp as u64, pkru)?;
     initialize_bootstrap_tls(gs_data, Some(pkey))?;
 
     // Step 6: Transfer control to the loader entrypoint; execution returns via guest exit paths.
+    ready
+        .send(Ok(()))
+        .map_err(|error| anyhow::anyhow!("initial MPK startup receiver disappeared: {error}"))?;
+    *lifecycle = InitialMpkState::Running {
+        image: running_image,
+        threads: Arc::new(cage::RwLock::new(threads)),
+    };
+    // Guest entry does not unwind this Rust frame. From here, normal cage
+    // teardown owns cleanup rather than the startup-failure guard.
+    cleanup.armed = false;
+    drop(cleanup);
+    drop(lifecycle);
+    startup.armed = false;
+    drop(startup);
+    drop(image);
+    cage.finish_initialization();
     jmp_into_cage_prepared_gs_naked(loaded.ldso_entrypoint);
     unreachable!("jmp_into_cage_prepared_gs_naked returned unexpectedly");
+}
+
+/// Removes a failed startup's entry after the lifecycle guard is released.
+struct InitialMpkCageCleanup {
+    cage_id: u64,
+    entry: Arc<MpkCage>,
+    armed: bool,
+}
+
+impl Drop for InitialMpkCageCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.entry.lifecycle.write().unwrap_or_else(|poisoned| {
+                eprintln!("[lind-mpk] cage {} lifecycle lock poisoned during startup", self.cage_id);
+                poisoned.into_inner()
+            });
+            if !matches!(*state, InitialMpkState::Terminating | InitialMpkState::Terminated { .. }) {
+                state.terminate();
+                if !remove_mpk_cage(self.cage_id, &self.entry) {
+                    eprintln!("[lind-mpk] cage {} changed during startup cleanup", self.cage_id);
+                }
+            }
+        }
+    }
+}
+
+/// Rolls back startup after reservation ownership transfers to the runtime table.
+/// An early return (including `?`) or panic unwinding drops this guard and
+/// releases the partially registered runtime state. Disarmed before guest entry;
+/// process exit and abort do not run Rust destructors.
+struct InitialMpkRuntimeCleanup {
+    cage_id: u64,
+    image: MpkImage,
+    armed: bool,
+}
+
+impl Drop for InitialMpkRuntimeCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(cage) = get_cage(self.cage_id) {
+                cage.epoch_handler.remove(&THREAD_START_ID);
+                cage.os_tid_map.remove(&THREAD_START_ID);
+            }
+            crate::lind_mpk::gs_fork::forget_guest_stack(current_tid());
+            current_ctx_stack.set(std::ptr::null_mut());
+            crate::lind_mpk::syscalls::release_cage_runtime(self.cage_id, Some(self.image));
+            threei::remove_cage_runtime(self.cage_id);
+        }
+    }
+}
+
+pub fn configure_initial_mpk(no_interpose: bool) {
+    NO_INTERPOSE.store(no_interpose, Ordering::Release);
+    if no_interpose {
+        mpk_debug("--no-interpose: syscall interposition disabled");
+        set_interpose_handlers(InterposeHandlers::default());
+    }
+}
+
+#[cfg(test)]
+mod startup_cleanup_tests {
+    use super::*;
+    use crate::lind_mpk::RuntimeInfo::{insert_mpk_cage, mpk_cage};
+    use sysdefs::constants::lind_platform_const::MAX_CAGEID;
+
+    #[test]
+    fn failed_startup_removes_its_entry_but_not_a_replacement() {
+        let id = (MAX_CAGEID - 12) as u64;
+        let entry = Arc::new(MpkCage::new(InitialMpkState::Starting));
+        assert!(insert_mpk_cage(id, Arc::clone(&entry)).is_ok());
+        drop(InitialMpkCageCleanup {
+            cage_id: id,
+            entry: Arc::clone(&entry),
+            armed: true,
+        });
+        assert!(mpk_cage(id).is_none());
+        assert!(matches!(*entry.lifecycle.read().unwrap(), InitialMpkState::Terminated { .. }));
+
+        let replacement = Arc::new(MpkCage::new(InitialMpkState::Reserving));
+        assert!(insert_mpk_cage(id, Arc::clone(&replacement)).is_ok());
+        drop(InitialMpkCageCleanup {
+            cage_id: id,
+            entry,
+            armed: true,
+        });
+        assert!(Arc::ptr_eq(&mpk_cage(id).unwrap(), &replacement));
+        assert!(remove_mpk_cage(id, &replacement));
+    }
+
+    #[test]
+    fn failed_startup_does_not_remove_a_terminating_cage() {
+        let id = (MAX_CAGEID - 14) as u64;
+        let entry = Arc::new(MpkCage::new(InitialMpkState::Terminating));
+        assert!(insert_mpk_cage(id, Arc::clone(&entry)).is_ok());
+        drop(InitialMpkCageCleanup {
+            cage_id: id,
+            entry: Arc::clone(&entry),
+            armed: true,
+        });
+        assert!(Arc::ptr_eq(&mpk_cage(id).unwrap(), &entry));
+        assert!(matches!(*entry.lifecycle.read().unwrap(), InitialMpkState::Terminating));
+        assert!(remove_mpk_cage(id, &entry));
+    }
 }

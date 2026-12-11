@@ -3,13 +3,25 @@ name = "lind-runtimes"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+lfi = ["dep:cc"]
+asyncify-setjmp = ["wasmtime/asyncify-setjmp"]
+disable_signals = ["cage/disable_signals", "wasmtime-lind-multi-process/disable_signals"]
+debug-grate-calls = ["wasmtime-lind-3i/debug-grate-calls"]
+lind-logging = ["sysdefs/lind-logging"]
+
+[build-dependencies]
+cc = { version = "1.0", optional = true }
+
 # Built from the wasmtime workspace (crates/lind-runtimes), where the
 # wasmtime-lind-* path dependencies below resolve.
 [dependencies]
 anyhow = "1.0"
+cfg-if = "1.0"
 cage = { path = "../cage" }
 goblin = "0.10"
 libc = "0.2"
+rustix = "1"
 lind-if = { path = "../lind-if" }
 rawposix = { path = "../rawposix" }
 sysdefs = { path = "../sysdefs" }
@@ -17,3 +29,8 @@ threei = { path = "../threei" }
 typemap = { path = "../typemap" }
 wasmtime-lind-multi-process = { path = "../lind-multi-process" }
 wasmtime-lind-utils = { path = "../lind-utils" }
+wasmtime-lind-3i = { path = "../lind-3i" }
+wasmtime-lind-common = { path = "../lind-common" }
+wasmtime-lind-dylink = { path = "../lind-dylink" }
+wasmtime = { path = "../wasmtime", features = ["cranelift", "pooling-allocator", "gc-null", "threads", "demangle", "addr2line", "cache", "anyhow"], default-features = false }
+wasmtime-wasi = { version = "23.0.0", features = ["preview1"], default-features = false }

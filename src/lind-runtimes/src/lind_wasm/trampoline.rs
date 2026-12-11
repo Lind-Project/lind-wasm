@@ -1,4 +1,4 @@
-use crate::lind_wasmtime::host::submit_grate_request;
+use super::host::submit_grate_request;
 use threei::threei_const;
 use wasmtime_lind_3i::*;
 

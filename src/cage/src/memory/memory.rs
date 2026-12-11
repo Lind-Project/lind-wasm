@@ -5,6 +5,7 @@
 //! address translation and validation related to vmmap
 use crate::cage::{get_cage, with_cage, Cage};
 use crate::memory::{VmmapBitWidth, VmmapOps};
+use std::sync::Arc;
 use sysdefs::constants::err_const::{get_errno, Errno};
 use sysdefs::constants::fs_const::{
     MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE, PAGESHIFT, PAGESIZE, PROT_NONE, PROT_READ, PROT_WRITE,
@@ -230,6 +231,155 @@ pub fn init_vmmap(
         vmmap.set_heap_start(heap_start.unwrap());
     }
     vmmap.user_addr_bit_width = user_addr_bit_width;
+}
+
+/// Restores a cage's vmmap if startup fails before its initial thread starts.
+/// The caller must ensure that no guest thread is running in this cage.
+/// //FIXME: I call bullshit, for exec we have the planned staging cage mechanism. That will also handle restoring the vmmap if the exec fails.
+pub struct VmmapCheckpoint {
+    cage: Arc<Cage>,
+    previous: Option<crate::memory::Vmmap>,
+}
+
+impl VmmapCheckpoint {
+    pub fn new(cage: Arc<Cage>) -> Self {
+        let previous = cage.vmmap.read().clone();
+        Self {
+            cage,
+            previous: Some(previous),
+        }
+    }
+
+    pub fn commit(mut self) {
+        self.previous = None;
+    }
+}
+
+impl Drop for VmmapCheckpoint {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            *self.cage.vmmap.write() = previous;
+        }
+    }
+}
+
+/// Initialize Core's empty vmmap from the runtime-owned reservation.
+pub fn initialize_reserved_vmmap(
+    cage: &Cage,
+    host_base: u64,
+    length: u64,
+    address_bits: u8,
+) -> lind_if::LindResult<()> {
+    use lind_if::{Errno, LindError};
+    let invalid = || LindError::Other(Errno::EINVAL);
+    let host = usize::try_from(host_base).map_err(|_| invalid())?;
+    let end = usize::try_from(length).map_err(|_| invalid())?;
+    if end == 0
+        || end % PAGESIZE as usize != 0
+        || host % PAGESIZE as usize != 0
+        || host.checked_add(end).is_none()
+    {
+        return Err(invalid());
+    }
+    let (bit_width, guest) = match address_bits {
+        32 if length <= 1u64 << 32 => (VmmapBitWidth::Vmmap32Bit, 0),
+        64 => (VmmapBitWidth::Vmmap64Bit, host),
+        _ => return Err(invalid()),
+    };
+    let mut vmmap = cage.vmmap.write();
+    vmmap.clear();
+    vmmap.set_bases(host, guest);
+    vmmap.start_address = 0;
+    vmmap.end_address = end >> PAGESHIFT;
+    vmmap.user_addr_bit_width = bit_width;
+    Ok(())
+}
+
+/// Choose the initial heap from the gaps left by the loaded image and its
+/// reserved regions. A zero address is not a usable initial program break.
+pub fn initialize_heap(cage: &Cage) -> lind_if::LindResult<()> {
+    let mut vmmap = cage.vmmap.write();
+    let mut next = vmmap.start_address.max(1);
+    let mut best = (0, 0);
+    for (_, entry) in vmmap.double_ended_iter() {
+        let start = entry.page_num.min(vmmap.end_address);
+        if start > next && start - next > best.1 {
+            best = (next, start - next);
+        }
+        next = next.max(entry.page_num.saturating_add(entry.npages));
+    }
+    if vmmap.end_address.saturating_sub(next) > best.1 {
+        best = (next, vmmap.end_address - next);
+    }
+    if best.1 == 0 {
+        return Err(lind_if::LindError::Other(lind_if::Errno::ENOMEM));
+    }
+    vmmap.set_heap_start(best.0);
+    Ok(())
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    use crate::memory::MemoryBackingType;
+    use lind_if::{Errno, LindError};
+
+    #[test]
+    fn invalid_reservation_does_not_change_vmmap() {
+        let cage = Cage::new(1, 1, "/".into(), 0);
+        let original = cage.vmmap.read().clone();
+        for (base, length, bits) in [
+            (1, 4096, 32),
+            (0x100000, (1u64 << 32) + 4096, 32),
+            (0x100000, 0, 32),
+            (0x100000, 4096, 48),
+        ] {
+            assert_eq!(
+                initialize_reserved_vmmap(&cage, base, length, bits),
+                Err(LindError::Other(Errno::EINVAL))
+            );
+            assert_eq!(*cage.vmmap.read(), original);
+        }
+        initialize_reserved_vmmap(&cage, 0x100000, 1u64 << 32, 32).unwrap();
+        let map = cage.vmmap.read();
+        assert_eq!(map.host_base, Some(0x100000));
+        assert_eq!(map.guest_base, 0);
+        assert_eq!(map.end_address, (1usize << (32 - PAGESHIFT)));
+        assert_eq!(map.user_addr_bit_width, VmmapBitWidth::Vmmap32Bit);
+    }
+
+    #[test]
+    fn heap_uses_largest_free_gap_not_the_top_of_the_stack() {
+        let cage = Cage::new(1, 1, "/".into(), 0);
+        initialize_reserved_vmmap(&cage, 0x100000, 100 * 4096, 64).unwrap();
+        {
+            let mut map = cage.vmmap.write();
+            assert_eq!(map.guest_base, 0x100000);
+            for (page, count) in [(0, 1), (10, 10), (90, 10)] {
+                map.add_entry(crate::memory::VmmapEntry::new(
+                    page,
+                    count,
+                    PROT_NONE,
+                    PROT_NONE,
+                    0,
+                    false,
+                    0,
+                    0,
+                    1,
+                    MemoryBackingType::Anonymous,
+                ));
+            }
+        }
+        initialize_heap(&cage).unwrap();
+        assert_eq!(cage.vmmap.read().heap_start, 20);
+    }
+
+    #[test]
+    fn full_reservation_has_no_heap_space() {
+        let cage = Cage::new(1, 1, "/".into(), 0);
+        initialize_reserved_vmmap(&cage, 0x100000, 4096, 32).unwrap();
+        assert_eq!(initialize_heap(&cage), Err(LindError::Other(Errno::ENOMEM)));
+    }
 }
 
 /// Validates and converts a virtual memory address to a physical address with protection checks

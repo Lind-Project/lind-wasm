@@ -101,3 +101,18 @@ impl CliOptions {
         &self.args[0]
     }
 }
+
+impl From<&CliOptions> for lind_runtimes::lind_wasm::WasmConfig {
+    fn from(cli: &CliOptions) -> Self {
+        Self {
+            wasmtime_backtrace: cli.wasmtime_backtrace,
+            enable_fpcast: cli.enable_fpcast,
+            lind_internal_memory_reservation: cli.lind_internal_memory_reservation,
+            wasm_bytes: cli.wasm_bytes.clone(),
+            args: cli.args.clone(),
+            vars: cli.vars.clone(),
+            preloads: cli.preloads.clone(),
+            thread_stack_size: cli.thread_stack_size,
+        }
+    }
+}
