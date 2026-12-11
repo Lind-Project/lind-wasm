@@ -501,6 +501,8 @@ fn copy_nonzero_pages(src: usize, dst: usize, len: usize, buf: &mut [u8]) {
         let want = buf.len().min(len - offset);
         let read = read_own_memory(src + offset, &mut buf[..want]) & !(PAGE_SIZE - 1);
         if read == 0 {
+            // FIXME: Skipping unreadable pages can lose contents in the child;
+            // preserve them or report a duplication error instead.
             offset += PAGE_SIZE;
             continue;
         }
@@ -532,11 +534,13 @@ fn duplicate_cage_memory(vmmap: &Vmmap, delta: usize) -> anyhow::Result<()> {
         let len = entry.npages << PAGESHIFT;
         let dst = src.wrapping_add(delta);
         if entry.prot == PROT_NONE {
+            // FIXME: Preserve the contents and backing of inaccessible mappings,
+            // including MAP_SHARED mappings, before restoring PROT_NONE.
             unsafe { libc::mprotect(dst as *mut c_void, len, libc::PROT_NONE) };
             continue;
         }
         if entry.flags & MAP_SHARED as i32 != 0 {
-            // Shared mappings stay shared between parent and child.
+            // Try to preserve the shared backing between parent and child.
             let ret = unsafe {
                 libc::syscall(
                     libc::SYS_mremap,
@@ -556,7 +560,11 @@ fn duplicate_cage_memory(vmmap: &Vmmap, delta: usize) -> anyhow::Result<()> {
                 "aliasing shared mapping {src:#x} failed ({}); copying it",
                 std::io::Error::last_os_error()
             ));
+            // FIXME: Copying loses shared backing identity; preserve it or
+            // fail duplication rather than creating a private snapshot.
         }
+        // FIXME: Copying a MAP_PRIVATE file mapping into the anonymous child
+        // reservation loses its file backing, even though vmmap retains it.
         let readable = entry.prot & PROT_READ != 0;
         if !readable {
             unsafe { libc::mprotect(src as *mut c_void, len, entry.prot | PROT_READ) };
