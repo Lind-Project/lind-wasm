@@ -102,10 +102,7 @@ pub fn encode_wait_status(st: ExitStatus) -> i32 {
 /// or signal termination initiated).  Returns false if the cage is alive
 /// or does not exist.
 pub fn is_cage_dead(cageid: u64) -> bool {
-    match get_cage(cageid) {
-        Some(c) => c.is_dead.load(Ordering::Acquire),
-        None => false,
-    }
+    with_cage(cageid, |c| c.is_dead.load(Ordering::Acquire)).unwrap_or(false)
 }
 
 ///

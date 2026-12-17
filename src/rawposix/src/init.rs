@@ -337,7 +337,7 @@ pub fn rawposix_shutdown() {
     }
 
     for cage in EXITING_TABLE.iter() {
-        sysdefs::constants::lind_platform_const::unset_stack_arena_base(*cage as usize);
+        sysdefs::constants::lind_platform_const::unset_stack_arena_base(cage as usize);
     }
 
     EXITING_TABLE.clear();

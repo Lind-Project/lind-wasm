@@ -6,6 +6,8 @@ use dashmap::DashMap;
 use dashmap::DashSet;
 use lazy_static::lazy_static;
 use once_cell::sync::Lazy;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
 use sysdefs::constants::err_const::Errno;
 use sysdefs::constants::fs_const::PAGESIZE;
@@ -95,7 +97,7 @@ pub struct TrampolineEntry {
 /// Each runtime may also carry an associated cleanup function pointer.
 lazy_static! {
     // <runtime_id, TrampolineEntry>
-    pub static ref TRAMPOLINE_TABLE: DashMap<u64, TrampolineEntry> = DashMap::new();
+    static ref TRAMPOLINE_TABLE: DashMap<u64, TrampolineEntry> = DashMap::new();
 }
 
 /// `register_trampoline` registers a trampoline function for the given runtime ID.
@@ -107,6 +109,13 @@ pub fn register_trampoline(runtime: u64, f: GrateTrampolineFn, cleanup_funcptr: 
             cleanup_funcptr,
         },
     );
+    ROUTE_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Remove a runtime registration and invalidate cached routes.
+pub fn unregister_trampoline(runtime: u64) {
+    TRAMPOLINE_TABLE.remove(&runtime);
+    ROUTE_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// `get_runtime_trampoline` retrieves the trampoline function associated with the given runtime ID.
@@ -138,7 +147,7 @@ pub fn get_runtime_cleanup_funcptr(runtime: u64) -> Option<u64> {
 lazy_static! {
     // The table is pre-allocated to `MAX_CAGEID` entries, all initialized to `None`.
     // <cageid, runtimeid>
-    pub static ref GRATE_RUNTIME_TABLE: RwLock<Vec<Option<u64>>> =
+    static ref GRATE_RUNTIME_TABLE: RwLock<Vec<Option<u64>>> =
         RwLock::new(vec![None; lind_platform_const::MAX_CAGEID as usize]);
 }
 
@@ -155,7 +164,10 @@ pub fn set_cage_runtime(cageid: u64, runtime: u64) {
     let mut table = GRATE_RUNTIME_TABLE.write().unwrap();
 
     match table[idx] {
-        None => table[idx] = Some(runtime),
+        None => {
+            table[idx] = Some(runtime);
+            ROUTE_GENERATION.fetch_add(1, Ordering::Release);
+        }
         Some(existing) if existing == runtime => {}
         Some(existing) => panic!(
             "set_cage_runtime mismatch for cageid {}: existing runtime {} != new runtime {}",
@@ -196,7 +208,64 @@ pub fn remove_cage_runtime(cageid: u64) -> Option<u64> {
 
     let old = table[idx];
     table[idx] = None;
+    ROUTE_GENERATION.fetch_add(1, Ordering::Release);
     old
+}
+
+// Only cache the runtime function, never the handler or a cage reference.
+// Both registries are private so every mutation invalidates existing routes.
+// A miss uses the generation from BEFORE lookup: a racing update must never
+// stamp a stale result with the new generation.
+static ROUTE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct Route {
+    generation: u64,
+    grateid: u64,
+    trampoline: GrateTrampolineFn,
+}
+
+thread_local! {
+    // Direct mapped so short forwarding chains can keep several routes hot.
+    static ROUTES: [Cell<Option<Route>>; 4] = const { [const { Cell::new(None) }; 4] };
+}
+
+fn resolve_trampoline(grateid: u64) -> GrateTrampolineFn {
+    ROUTES.with(|routes| {
+        let slot = &routes[grateid as usize % routes.len()];
+        let generation = ROUTE_GENERATION.load(Ordering::Acquire);
+        if let Some(route) = slot.get() {
+            if route.generation == generation && route.grateid == grateid {
+                return route.trampoline;
+            }
+        }
+        let trampoline = lookup_trampoline(grateid);
+        slot.set(Some(Route {
+            generation,
+            grateid,
+            trampoline,
+        }));
+        trampoline
+    })
+}
+
+#[cold]
+fn lookup_trampoline(grateid: u64) -> GrateTrampolineFn {
+    let runtimeid = match get_cage_runtime(grateid) {
+        Some(r) => r,
+        None => panic!(
+            "[3i|_call_grate_func] grate runtime not found! grateid: {}",
+            grateid
+        ),
+    };
+
+    match get_runtime_trampoline(runtimeid) {
+        Some(f) => f,
+        None => panic!(
+            "[3i|_call_grate_func] grate trampoline not found! runtimeid: {}",
+            runtimeid
+        ),
+    }
 }
 
 /// This function is the core grate-call dispatch entry point in the 3i library.
@@ -240,22 +309,7 @@ fn _call_grate_func(
     arg6: u64,
     arg6_cageid: u64,
 ) -> i64 {
-    let runtimeid = match get_cage_runtime(grateid) {
-        Some(r) => r,
-        None => panic!(
-            "[3i|_call_grate_func] grate runtime not found! grateid: {}",
-            grateid
-        ),
-    };
-
-    let trampoline = match get_runtime_trampoline(runtimeid) {
-        Some(f) => f,
-        None => panic!(
-            "[3i|_call_grate_func] grate trampoline not found! runtimeid: {}",
-            runtimeid
-        ),
-    };
-
+    let trampoline = resolve_trampoline(grateid);
     (trampoline)(
         in_grate_fn_ptr_u64,
         grateid,
@@ -274,16 +328,57 @@ fn _call_grate_func(
     )
 }
 
-/// EXITING_TABLE:
-///
-/// A grate/cage does not need to know the upper-level grate/cage information, but only needs
-/// to manage where the call goes. This global table records the cages/grates that are
-/// exiting. An entry is removed after the corresponding grate/cage performs
-/// `exit_syscall`. During the execution of the corresponding operation, all other 3i calls
-/// that want to operate the corresponding syscall will be blocked (additional check).
-///
-/// Only initialize once, and using dashset to support higher performance in high concurrency needs.
-pub static EXITING_TABLE: Lazy<DashSet<u64>> = Lazy::new(|| DashSet::new());
+/// Exit markers must survive cage removal. Forwarding checks these twice,
+/// so use an indexed atomic load for real cage IDs. Keep set semantics for
+/// arbitrary IDs accepted by the registration API.
+pub struct ExitSet {
+    flags: [AtomicBool; lind_platform_const::MAX_CAGEID as usize],
+    other: DashSet<u64>,
+}
+
+impl ExitSet {
+    pub fn contains(&self, id: &u64) -> bool {
+        match self.flags.get(*id as usize) {
+            Some(flag) => flag.load(Ordering::Acquire),
+            None => self.other.contains(id),
+        }
+    }
+
+    pub fn insert(&self, id: u64) -> bool {
+        match self.flags.get(id as usize) {
+            Some(flag) => !flag.swap(true, Ordering::AcqRel),
+            None => self.other.insert(id),
+        }
+    }
+
+    pub fn remove(&self, id: &u64) -> Option<u64> {
+        match self.flags.get(*id as usize) {
+            Some(flag) => flag.swap(false, Ordering::AcqRel).then_some(*id),
+            None => self.other.remove(id),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.flags
+            .iter()
+            .enumerate()
+            .filter(|(_, flag)| flag.load(Ordering::Acquire))
+            .map(|(id, _)| id as u64)
+            .chain(self.other.iter().map(|id| *id))
+    }
+
+    pub fn clear(&self) {
+        for flag in &self.flags {
+            flag.store(false, Ordering::Release);
+        }
+        self.other.clear();
+    }
+}
+
+pub static EXITING_TABLE: Lazy<ExitSet> = Lazy::new(|| ExitSet {
+    flags: [const { AtomicBool::new(false) }; lind_platform_const::MAX_CAGEID as usize],
+    other: DashSet::new(),
+});
 
 /// This function registers an interposition rule, mapping a syscall number from a source cage to
 /// a handler function in a destination grate or cage. Used for creating per-syscall routing rules
@@ -531,56 +626,35 @@ pub fn make_syscall(
             ) as i64;
         }
 
-        // Grate case: call into the corresponding grate function
-        // <targetcage, targetcallnum, in_grate_fn_ptr_u64, this_grate_id>
-        // Theoretically, the complexity is O(1), shouldn't affect performance a lot
-
-        // Track this in-flight grate dispatch so cage_finalize() waits
-        // for it to complete before removing the cage.
-        //
-        // If the cage is already dead, return early.
-        let cage_dead = with_cage(grateid, |grate| {
-            grate
-                .grate_inflight
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            if grate.is_dead.load(std::sync::atomic::Ordering::Acquire) {
-                grate
-                    .grate_inflight
-                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                return -(Errno::ESRCH as i64);
-            }
-            0
-        });
-
-        if cage_dead != Some(0) {
-            return -(Errno::ESRCH as i64);
-        }
-
-        let grate_result = _call_grate_func(
-            grateid,
-            in_grate_fn_ptr_u64,
-            arg1,
-            arg1_cageid,
-            arg2,
-            arg2_cageid,
-            arg3,
-            arg3_cageid,
-            arg4,
-            arg4_cageid,
-            arg5,
-            arg5_cageid,
-            arg6,
-            arg6_cageid,
-        );
-
-        // Decrement the in-flight counter now that the dispatch returned.
-        with_cage(grateid, |grate| {
-            grate
-                .grate_inflight
-                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        });
-
-        return grate_result;
+        // Keep the same cage pinned through the callback. The ArcSwap
+        // guard permits reentry. cage_finalize waits for grate_inflight
+        // to drain, so increment before checking is_dead.
+        return with_cage(grateid, |grate| {
+            grate.grate_inflight.fetch_add(1, Ordering::AcqRel);
+            let result = if grate.is_dead.load(Ordering::Acquire) {
+                -(Errno::ESRCH as i64)
+            } else {
+                _call_grate_func(
+                    grateid,
+                    in_grate_fn_ptr_u64,
+                    arg1,
+                    arg1_cageid,
+                    arg2,
+                    arg2_cageid,
+                    arg3,
+                    arg3_cageid,
+                    arg4,
+                    arg4_cageid,
+                    arg5,
+                    arg5_cageid,
+                    arg6,
+                    arg6_cageid,
+                )
+            };
+            grate.grate_inflight.fetch_sub(1, Ordering::AcqRel);
+            result
+        })
+        .unwrap_or(-(Errno::ESRCH as i64));
     }
 
     // _get_handler returned None — the target_map for this

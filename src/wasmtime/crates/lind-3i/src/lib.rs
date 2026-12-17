@@ -71,12 +71,12 @@
 //! contrast, lind-3i only needs to obtain some available worker for the target grate, because correctness
 //! depends on entering a compatible grate instance, not on resuming a previously suspended continuation.
 use anyhow::Context;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::env;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, OnceLock};
+mod worker_pool;
 use sysdefs::constants::fs_const::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use sysdefs::constants::lind_platform_const;
 use sysdefs::constants::lind_platform_const::*;
@@ -84,6 +84,7 @@ use sysdefs::constants::syscall_const::MMAP_SYSCALL;
 use threei::threei::make_syscall;
 use wasmtime::error::Context as WasmtimeContext;
 use wasmtime::{Engine, Global, Linker, Module, Store, TypedFunc, Val};
+use worker_pool::WorkerPool;
 
 type PassFptrTyped = TypedFunc<
     (
@@ -178,50 +179,6 @@ pub struct GrateRequest {
     pub arg6cageid: u64,
 }
 
-struct SerialExecutor {
-    lock: Mutex<()>,
-}
-
-impl SerialExecutor {
-    /// Create a serialization gate for grate calls.
-    ///
-    /// This executor is used when a grate handler runs in `Serialized` mode.
-    /// In that mode, callers may still submit requests concurrently, but only
-    /// one request is allowed to enter the grate at a time.
-    fn new() -> Self {
-        Self {
-            lock: Mutex::new(()),
-        }
-    }
-
-    /// Enter the serialized execution region.
-    ///
-    /// This acquires the internal mutex and returns a guard that keeps the
-    /// grate in exclusive-execution mode for the duration of the call.
-    /// If the mutex has been poisoned, execution continues by recovering the
-    /// inner guard, since poisoning does not invalidate the grate runtime state.
-    fn enter(&self) -> MutexGuard<'_, ()> {
-        match self.lock.lock() {
-            Ok(guard) => {
-                #[cfg(feature = "debug-grate-calls")]
-                {
-                    println!("SerialExecutor: acquired lock");
-                }
-
-                guard
-            }
-            Err(poisoned) => {
-                #[cfg(feature = "debug-grate-calls")]
-                {
-                    println!("SerialExecutor: lock poisoned, but continuing anyway");
-                }
-
-                poisoned.into_inner()
-            }
-        }
-    }
-}
-
 /// One reusable grate execution worker.
 ///
 /// A `GrateWorker` is the concrete execution unit for grate calls. Each worker
@@ -300,287 +257,28 @@ fn configured_grate_workers() -> usize {
         .unwrap_or(DEFAULT_GRATE_WORKERS)
 }
 
-/// Scoped ownership of a borrowed worker.
-///
-/// A `WorkerLease` represents a worker temporarily checked out from a
-/// `GrateHandler`. When the lease is dropped, the worker is automatically
-/// returned to the handler’s pool.
-struct WorkerLease<'a, T: 'static> {
-    /// The handler that owns the leased worker.
-    ///
-    /// This is used to return the worker to the pool on drop.
-    owner: &'a GrateHandler<T>,
-
-    /// The leased worker, if still held by this lease.
-    ///
-    /// The worker is wrapped in `Option` so it can be taken during drop and
-    /// returned exactly once.
-    worker: Option<GrateWorker<T>>,
-}
-
-impl<'a, T> WorkerLease<'a, T> {
-    /// Create a scoped lease for a grate worker borrowed from a handler.
-    ///
-    /// A `WorkerLease` ensures that the worker is automatically returned to the
-    /// owning handler when the lease is dropped, even if the grate call exits
-    /// early due to an error or trap.
-    fn new(owner: &'a GrateHandler<T>, worker: GrateWorker<T>) -> Self {
-        Self {
-            owner,
-            worker: Some(worker),
-        }
-    }
-
-    /// Get mutable access to the leased worker.
-    ///
-    /// This is used by the submission path to run a grate request inside the
-    /// borrowed worker before the worker is returned to the pool on drop.
-    fn worker_mut(&mut self) -> &mut GrateWorker<T> {
-        self.worker.as_mut().unwrap()
-    }
-}
-
-impl<'a, T: 'static> Drop for WorkerLease<'a, T> {
-    /// Return the leased worker to its handler when the lease goes out of scope.
-    ///
-    /// This guarantees that worker-pool bookkeeping remains correct even when
-    /// execution unwinds due to an error or trap.
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            self.owner.return_worker(worker);
-        }
-    }
-}
-
-/// Scheduler and worker-pool owner for one grate.
-///
-/// A `GrateHandler` manages the reusable worker pool for a grate and defines
-/// how incoming grate requests are admitted, scheduled, and shut down.
-/// It is the main runtime object responsible for grate-call concurrency.
+/// Each worker has a private Store and stack. The pool leases it for
+/// the duration of a synchronous call on the submitting thread.
 pub struct GrateHandler<T: 'static> {
-    /// Identifier of the grate or cage associated with this handler.
-    ///
-    /// This is mainly used for diagnostics and error reporting.
     grate_id: u64,
-
-    /// Configured concurrency policy for this grate.
-    ///
-    /// Determines whether `submit()` dispatches through serialized or parallel
-    /// execution.
-    concurrency_mode: ConcurrencyMode,
-
-    /// Serialization gate used only when the handler is in `Serialized` mode.
-    serial_executor: SerialExecutor,
-
-    /// Mutex-protected internal worker-pool state.
-    ///
-    /// This protects the queue of available workers.
-    inner: Mutex<GrateHandlerInner<T>>,
-
-    /// Condition variable used to block until a worker becomes available or
-    /// until shutdown-related state changes.
-    cv: Condvar,
-
-    /// Flag indicating that shutdown has started.
-    ///
-    /// Once set, new submissions are rejected, while existing in-flight calls
-    /// are allowed to complete
-    ///
-    /// todo: not integrated with actual grate teardown yet
-    shutting_down: AtomicBool,
-
-    /// Number of grate calls currently in flight.
-    ///
-    /// This is used to coordinate graceful shutdown and to detect when the
-    /// handler has become idle.
-    ///
-    /// todo: not integrated with actual grate teardown yet
-    active_calls: AtomicUsize,
-}
-
-/// Mutex-protected internal state for a `GrateHandler`.
-///
-/// This structure exists to keep the lock scope narrow and separate the
-/// worker-pool state from the rest of the handler’s control fields.
-struct GrateHandlerInner<T: 'static> {
-    workers: VecDeque<GrateWorker<T>>,
-}
-
-impl<T: Clone + 'static> GrateHandler<T> {
-    /// Pre-create the worker pool for a grate handler.
-    ///
-    /// Each worker is an independent `store + instance + call stack` execution
-    /// context for the same grate module. Pre-initializing the configured pool allows
-    /// later grate calls to lease a ready-to-run worker without paying the cost
-    /// of instantiation on the fast path.
-    ///
-    /// This worker replication is what enables grate-call concurrency: parallel
-    /// calls execute in different Wasmtime stores rather than contending on a
-    /// single shared execution context.
-    fn init_workers(
-        &mut self,
-        template: &GrateTemplate<T>,
-        host: &T,
-        cageid: u64,
-    ) -> anyhow::Result<()> {
-        let worker_count = configured_grate_workers();
-
-        for handler_id in 1_u64..=worker_count as u64 {
-            let worker =
-                create_worker(template, host.clone(), cageid, handler_id).with_context(|| {
-                    format!(
-                        "failed to create worker {} for cageid {}",
-                        handler_id, cageid
-                    )
-                })?;
-
-            self.inner.lock().unwrap().workers.push_back(worker);
-        }
-
-        Ok(())
-    }
+    pool: WorkerPool<GrateWorker<T>>,
 }
 
 impl<T: 'static> GrateHandler<T> {
-    /// Lease one available worker from the pool, blocking until one is free.
-    ///
-    /// This function is the core worker-pool acquisition primitive. If all
-    /// workers are currently in use, the caller waits on the condition variable
-    /// until another call finishes and returns a worker to the pool.
-    fn take_worker_blocking(&self) -> GrateWorker<T> {
-        let mut inner = self.inner.lock().unwrap();
-
-        loop {
-            if let Some(worker) = inner.workers.pop_front() {
-                return worker;
-            }
-            inner = self.cv.wait(inner).unwrap();
-        }
-    }
-
-    /// Return a worker to the pool and wake one waiting submitter.
-    ///
-    /// This makes the worker available for reuse by future grate calls.
-    /// Returning workers through the handler centralizes pool management and
-    /// ensures that blocked callers can resume when capacity becomes available.
-    fn return_worker(&self, worker: GrateWorker<T>) {
-        let mut inner = self.inner.lock().unwrap();
-        let should_notify = inner.workers.is_empty();
-        inner.workers.push_back(worker);
-        if should_notify {
-            self.cv.notify_one();
-        }
-    }
-
-    /// Mark this grate handler as shutting down.
-    ///
-    /// After shutdown begins, new submissions are rejected by `ActiveCallGuard`.
-    /// Existing in-flight calls are allowed to finish, and waiters are notified
-    /// so that shutdown coordination can make progress.
-    ///
-    /// todo: not integrated with actual grate teardown yet
     pub fn begin_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Release);
-        self.cv.notify_all();
+        self.pool.begin_shutdown();
     }
 
-    /// Block until all in-flight grate calls have completed.
-    ///
-    /// This is typically used during shutdown after `begin_shutdown()` has
-    /// prevented new calls from entering. The function waits until the active
-    /// call count drops to zero.
-    ///
-    /// todo: not integrated with actual grate teardown yet
     pub fn wait_for_idle(&self) {
-        let mut guard = self.inner.lock().unwrap();
-        while self.active_calls.load(Ordering::Acquire) != 0 {
-            guard = self.cv.wait(guard).unwrap();
-        }
+        self.pool.wait_for_idle();
     }
 
-    /// Execute a grate request under serialized execution.
-    ///
-    /// This path acquires the serialization lock before leasing a worker,
-    /// ensuring that at most one call enters the grate at a time even though
-    /// the handler may still own multiple workers.
-    fn submit_serialized(&self, req: GrateRequest) -> anyhow::Result<i64> {
-        let _serial_guard = self.serial_executor.enter();
-        let worker = self.take_worker_blocking();
-        let mut lease = WorkerLease::new(self, worker);
-        lease.worker_mut().run(req)
-    }
-
-    /// Execute a grate request under parallel execution.
-    ///
-    /// In parallel mode, the handler simply leases an available worker and
-    /// runs the request immediately. Different callers may therefore execute
-    /// concurrently as long as different workers are available.
-    fn submit_parallel(&self, req: GrateRequest) -> anyhow::Result<i64> {
-        let worker = self.take_worker_blocking();
-        let mut lease = WorkerLease::new(self, worker);
-        lease.worker_mut().run(req)
-    }
-
-    /// Submit a grate request to this handler.
-    ///
-    /// This is the main entry point for grate calls. It first registers the
-    /// request as an active in-flight call, rejecting it if shutdown has begun,
-    /// and then dispatches the request according to the handler’s configured
-    /// concurrency mode.
+    // Keep the 14-word request in the caller through worker checkout.
+    #[inline(always)]
     pub fn submit(&self, req: GrateRequest) -> anyhow::Result<i64> {
-        let _active_guard = ActiveCallGuard::new(self)?;
-
-        match self.concurrency_mode {
-            ConcurrencyMode::Serialized => self.submit_serialized(req),
-            ConcurrencyMode::Parallel => self.submit_parallel(req),
-        }
-    }
-}
-
-/// RAII guard representing one active in-flight grate call.
-///
-/// An `ActiveCallGuard` increments the handler’s active-call counter when a
-/// submission begins and decrements it automatically when execution ends,
-/// ensuring correct shutdown coordination even in the presence of errors.
-struct ActiveCallGuard<'a, T: 'static> {
-    owner: &'a GrateHandler<T>,
-}
-
-impl<'a, T> ActiveCallGuard<'a, T> {
-    /// Register one in-flight grate call against the handler.
-    ///
-    /// This guard prevents shutdown races by incrementing the active-call count
-    /// before execution begins and double-checking whether shutdown started in
-    /// the small window after the increment. If shutdown is already in progress,
-    /// the increment is rolled back and submission fails.
-    fn new(owner: &'a GrateHandler<T>) -> anyhow::Result<Self> {
-        if owner.shutting_down.load(Ordering::Acquire) {
-            anyhow::bail!("grate handler {} is shutting down", owner.grate_id);
-        }
-
-        owner.active_calls.fetch_add(1, Ordering::AcqRel);
-
-        // double-check, avoid shutdown between fetch_add and return
-        if owner.shutting_down.load(Ordering::Acquire) {
-            owner.active_calls.fetch_sub(1, Ordering::AcqRel);
-            owner.cv.notify_all();
-            anyhow::bail!("grate handler {} is shutting down", owner.grate_id);
-        }
-
-        Ok(Self { owner })
-    }
-}
-
-impl<'a, T> Drop for ActiveCallGuard<'a, T> {
-    /// Deregister one in-flight grate call.
-    ///
-    /// Dropping this guard decrements the active-call count and notifies waiters,
-    /// allowing shutdown code to observe when the handler has become idle.
-    fn drop(&mut self) {
-        self.owner.active_calls.fetch_sub(1, Ordering::AcqRel);
-        if self.owner.shutting_down.load(Ordering::Acquire) {
-            self.owner.cv.notify_all();
-        }
+        self.pool
+            .with_worker(|worker| worker.run(req))
+            .ok_or_else(|| anyhow::anyhow!("grate handler {} is shutting down", self.grate_id))?
     }
 }
 
@@ -604,6 +302,7 @@ impl<T: 'static> GrateWorker<T> {
     /// which isolates its runtime state from other concurrently executing workers.
     /// The worker resets its stack, resolves the exported grate entry function,
     /// and invokes `pass_fptr_to_wt` with the marshalled request arguments.
+    #[inline(always)]
     fn run(&mut self, req: GrateRequest) -> anyhow::Result<i64> {
         #[cfg(feature = "debug-grate-calls")]
         {
@@ -758,8 +457,7 @@ where
 /// A `GrateHandler` owns the reusable worker pool for the target grate and
 /// defines how incoming grate calls are scheduled. In `Parallel` mode, multiple
 /// calls may execute concurrently by leasing different workers. In `Serialized`
-/// mode, calls still use the same worker-pool abstraction, but entry is gated
-/// so that only one call runs at a time.
+/// mode, a single worker ensures that only one call runs at a time.
 ///
 /// This function eagerly creates the configured worker pool so that the handler
 /// is ready to serve grate calls immediately after registration.
@@ -772,21 +470,20 @@ pub fn create_handler_for_cage<T: Clone + 'static>(
     cageid: u64,
     concurrency_mode: ConcurrencyMode,
 ) -> anyhow::Result<GrateHandler<T>> {
-    let mut handler = GrateHandler {
-        grate_id: cageid,
-        concurrency_mode,
-        serial_executor: SerialExecutor::new(),
-        inner: Mutex::new(GrateHandlerInner {
-            workers: VecDeque::new(),
-        }),
-        cv: Condvar::new(),
-        shutting_down: AtomicBool::new(false),
-        active_calls: AtomicUsize::new(0),
+    let worker_count = match concurrency_mode {
+        ConcurrencyMode::Parallel => configured_grate_workers(),
+        ConcurrencyMode::Serialized => 1,
     };
-
-    handler.init_workers(template, &host, cageid)?;
-
-    Ok(handler)
+    let mut workers = Vec::with_capacity(worker_count);
+    for id in 1..=worker_count as u64 {
+        let worker = create_worker(template, host.clone(), cageid, id)
+            .with_context(|| format!("failed to create worker {id} for cageid {cageid}"))?;
+        workers.push(worker);
+    }
+    Ok(GrateHandler {
+        grate_id: cageid,
+        pool: WorkerPool::new(workers),
+    })
 }
 
 #[derive(Clone, Copy)]
