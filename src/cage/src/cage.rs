@@ -343,6 +343,7 @@ pub fn get_cage(cageid: u64) -> Option<Arc<Cage>> {
 ///
 /// SAFETY: Assumes that the cage cannot be removed while `f` is running (e.g. by ensuring
 /// `grate_inflight > 0`).
+#[inline]
 pub fn with_cage<F, R>(cageid: u64, f: F) -> Option<R>
 where
     F: FnOnce(&Cage) -> R,

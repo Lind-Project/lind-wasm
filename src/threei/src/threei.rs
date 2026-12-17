@@ -2,12 +2,10 @@
 use cage::memory::{check_addr_read, check_addr_rw};
 use cage::with_cage;
 use core::panic;
-use dashmap::DashMap;
 use dashmap::DashSet;
-use lazy_static::lazy_static;
 use once_cell::sync::Lazy;
-use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::RwLock;
 use sysdefs::constants::err_const::Errno;
 use sysdefs::constants::fs_const::PAGESIZE;
@@ -91,82 +89,105 @@ pub struct TrampolineEntry {
     pub cleanup_funcptr: u64,
 }
 
-/// This table stores trampoline functions associated with runtime identifiers, where a
-/// runtime identifier denotes the execution environment of the executable (e.g., Wasmtime).
-///
-/// Each runtime may also carry an associated cleanup function pointer.
-lazy_static! {
-    // <runtime_id, TrampolineEntry>
-    static ref TRAMPOLINE_TABLE: DashMap<u64, TrampolineEntry> = DashMap::new();
+const CAGE_SLOTS: usize = lind_platform_const::MAX_CAGEID as usize;
+
+/// Serialize changes to both mappings and their derived dispatch slots.
+/// Only writers and explicit registry queries need the lock.
+struct RuntimeRegistry {
+    cages: Vec<Option<u64>>,
+    runtimes: HashMap<u64, TrampolineEntry>,
 }
 
-/// `register_trampoline` registers a trampoline function for the given runtime ID.
+static REGISTRY: Lazy<RwLock<RuntimeRegistry>> = Lazy::new(|| {
+    RwLock::new(RuntimeRegistry {
+        cages: vec![None; CAGE_SLOTS],
+        runtimes: HashMap::new(),
+    })
+});
+
+/// A null slot means either the cage or its runtime is unregistered.
+struct TrampolineSlot(AtomicPtr<()>);
+
+impl TrampolineSlot {
+    fn publish(&self, entry: Option<&TrampolineEntry>) {
+        let ptr = entry.map_or(std::ptr::null_mut(), |e| e.trampoline as *mut ());
+        self.0.store(ptr, Ordering::Release);
+    }
+
+    #[inline]
+    fn load(&self) -> Option<GrateTrampolineFn> {
+        let ptr = self.0.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: publish only stores pointers cast from GrateTrampolineFn.
+        // The native functions remain loaded even after unregistration.
+        Some(unsafe { std::mem::transmute::<*mut (), GrateTrampolineFn>(ptr) })
+    }
+}
+
+static TRAMPOLINES: [TrampolineSlot; CAGE_SLOTS] =
+    [const { TrampolineSlot(AtomicPtr::new(std::ptr::null_mut())) }; CAGE_SLOTS];
+
+impl RuntimeRegistry {
+    /// Called under the write lock. Dispatch sees each slot change atomically.
+    /// In-flight calls may finish with the previously published function.
+    fn refresh_runtime(&self, runtime: u64) {
+        let entry = self.runtimes.get(&runtime);
+        for (id, binding) in self.cages.iter().enumerate() {
+            if *binding == Some(runtime) {
+                TRAMPOLINES[id].publish(entry);
+            }
+        }
+    }
+}
+
+/// Install or replace the trampoline for all cages using this runtime.
 pub fn register_trampoline(runtime: u64, f: GrateTrampolineFn, cleanup_funcptr: u64) {
-    TRAMPOLINE_TABLE.insert(
+    let mut registry = REGISTRY.write().unwrap();
+    registry.runtimes.insert(
         runtime,
         TrampolineEntry {
             trampoline: f,
             cleanup_funcptr,
         },
     );
-    ROUTE_GENERATION.fetch_add(1, Ordering::Release);
+    registry.refresh_runtime(runtime);
 }
 
-/// Remove a runtime registration and invalidate cached routes.
+/// Keep cage bindings so a later re-registration restores their routes.
 pub fn unregister_trampoline(runtime: u64) {
-    TRAMPOLINE_TABLE.remove(&runtime);
-    ROUTE_GENERATION.fetch_add(1, Ordering::Release);
+    let mut registry = REGISTRY.write().unwrap();
+    registry.runtimes.remove(&runtime);
+    registry.refresh_runtime(runtime);
 }
 
-/// `get_runtime_trampoline` retrieves the trampoline function associated with the given runtime ID.
-/// It returns a copy of the function pointer if present, or None if the runtime has not registered
-/// a trampoline.
-///
-/// This function is used when performing a grate call in `_call_grate_func`.
 pub fn get_runtime_trampoline(runtime: u64) -> Option<GrateTrampolineFn> {
-    TRAMPOLINE_TABLE.get(&runtime).map(|f| f.trampoline)
+    REGISTRY
+        .read()
+        .unwrap()
+        .runtimes
+        .get(&runtime)
+        .map(|e| e.trampoline)
 }
 
 pub fn get_runtime_cleanup_funcptr(runtime: u64) -> Option<u64> {
-    TRAMPOLINE_TABLE
+    REGISTRY
+        .read()
+        .unwrap()
+        .runtimes
         .get(&runtime)
-        .map(|entry| entry.cleanup_funcptr)
+        .map(|e| e.cleanup_funcptr)
 }
 
-/// This table maintains a mapping from cage IDs to runtime IDs.
-///
-/// In the 3i execution model, each cage is associated with exactly one runtime that is responsible
-/// for executing grate calls on behalf of that cage. This table records that association so that 3i
-/// can determine which runtime trampoline should be used when dispatching a grate call.
-///
-/// `GRATE_RUNTIME_TABLE` is a global table indexed by `cageid`.
-/// Each entry stores an optional runtime ID. A value of `None` indicates that no runtime has been
-/// associated with the cage yet.
-/// The table is protected by an `RwLock` to allow concurrent reads during grate call dispatch while
-/// still permitting exclusive updates when cages are created or torn down.
-lazy_static! {
-    // The table is pre-allocated to `MAX_CAGEID` entries, all initialized to `None`.
-    // <cageid, runtimeid>
-    static ref GRATE_RUNTIME_TABLE: RwLock<Vec<Option<u64>>> =
-        RwLock::new(vec![None; lind_platform_const::MAX_CAGEID as usize]);
-}
-
-/// `set_cage_runtime` associates a cage with a runtime ID.
-///
-/// This function is called from the [wasmtime/lind-3i] when a cage is created or initialized. At that
-/// point, the runtime responsible for executing grate calls for the cage is known and recorded here.
-///
-/// If a runtime is already set:
-/// - same value => no-op
-/// - different value => panic (logic bug / double-init mismatch)
+/// Bind a cage to a runtime. Either registration can happen first.
 pub fn set_cage_runtime(cageid: u64, runtime: u64) {
     let idx = cageid as usize;
-    let mut table = GRATE_RUNTIME_TABLE.write().unwrap();
-
-    match table[idx] {
+    let mut registry = REGISTRY.write().unwrap();
+    match registry.cages[idx] {
         None => {
-            table[idx] = Some(runtime);
-            ROUTE_GENERATION.fetch_add(1, Ordering::Release);
+            registry.cages[idx] = Some(runtime);
+            TRAMPOLINES[idx].publish(registry.runtimes.get(&runtime));
         }
         Some(existing) if existing == runtime => {}
         Some(existing) => panic!(
@@ -176,123 +197,33 @@ pub fn set_cage_runtime(cageid: u64, runtime: u64) {
     }
 }
 
-/// `get_cage_runtime` returns the runtime ID associated with the given cage.
-///
-/// This function is called during grate call dispatch, specifically from `_call_grate_func`, to determine
-/// which runtime trampoline should be used to execute the target grate call.
-/// If the cage has no associated runtime or the cage ID is out of bounds, this function returns None.
 pub fn get_cage_runtime(cageid: u64) -> Option<u64> {
-    let idx = cageid as usize;
-    let table = GRATE_RUNTIME_TABLE.read().unwrap();
-
-    // Check bounds
-    if table.is_empty() || idx >= table.len() {
-        return None;
-    }
-
-    // Return the runtime ID if present
-    table[idx]
+    REGISTRY
+        .read()
+        .unwrap()
+        .cages
+        .get(cageid as usize)
+        .copied()
+        .flatten()
 }
 
-/// `remove_cage_runtime` removes and returns the runtime ID associated with a cage.
-///
-/// This function is typically used when a cage is being torn down or its runtime association
-/// is no longer valid.
 pub fn remove_cage_runtime(cageid: u64) -> Option<u64> {
     let idx = cageid as usize;
-    let mut table = GRATE_RUNTIME_TABLE.write().unwrap();
-
-    if table.is_empty() || idx >= table.len() {
-        return None;
-    }
-
-    let old = table[idx];
-    table[idx] = None;
-    ROUTE_GENERATION.fetch_add(1, Ordering::Release);
+    let mut registry = REGISTRY.write().unwrap();
+    let old = registry.cages.get_mut(idx)?.take();
+    TRAMPOLINES[idx].publish(None);
     old
 }
 
-// Only cache the runtime function, never the handler or a cage reference.
-// Both registries are private so every mutation invalidates existing routes.
-// A miss uses the generation from BEFORE lookup: a racing update must never
-// stamp a stale result with the new generation.
-static ROUTE_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy)]
-struct Route {
-    generation: u64,
-    grateid: u64,
-    trampoline: GrateTrampolineFn,
-}
-
-thread_local! {
-    // Direct mapped so short forwarding chains can keep several routes hot.
-    static ROUTES: [Cell<Option<Route>>; 4] = const { [const { Cell::new(None) }; 4] };
-}
-
+/// Dispatch uses one indexed load, even when a thread alternates between grates.
+#[inline]
 fn resolve_trampoline(grateid: u64) -> GrateTrampolineFn {
-    ROUTES.with(|routes| {
-        let slot = &routes[grateid as usize % routes.len()];
-        let generation = ROUTE_GENERATION.load(Ordering::Acquire);
-        if let Some(route) = slot.get() {
-            if route.generation == generation && route.grateid == grateid {
-                return route.trampoline;
-            }
-        }
-        let trampoline = lookup_trampoline(grateid);
-        slot.set(Some(Route {
-            generation,
-            grateid,
-            trampoline,
-        }));
-        trampoline
-    })
+    TRAMPOLINES[grateid as usize]
+        .load()
+        .expect("missing grate runtime or trampoline")
 }
 
-#[cold]
-fn lookup_trampoline(grateid: u64) -> GrateTrampolineFn {
-    let runtimeid = match get_cage_runtime(grateid) {
-        Some(r) => r,
-        None => panic!(
-            "[3i|_call_grate_func] grate runtime not found! grateid: {}",
-            grateid
-        ),
-    };
-
-    match get_runtime_trampoline(runtimeid) {
-        Some(f) => f,
-        None => panic!(
-            "[3i|_call_grate_func] grate trampoline not found! runtimeid: {}",
-            runtimeid
-        ),
-    }
-}
-
-/// This function is the core grate-call dispatch entry point in the 3i library.
-///
-/// It does not execute grate code itself. Instead, it performs runtime resolution and delegates
-/// the actual execution of the grate function to the runtime associated with the target grate.
-///
-/// Given a `grateid`, this function first determines which runtime is responsible for executing
-/// grate calls for that grate by consulting the cage-to-runtime mapping. If no runtime is found,
-/// this is treated as a fatal configuration error. Once the runtime ID is known, the function
-/// retrieves the corresponding trampoline function registered by that runtime. The trampoline
-/// is a runtime-provided function pointer that defines how to enter the runtime’s execution context
-/// and invoke the requested grate function.
-///
-/// The trampoline is then invoked with:
-/// - the raw function pointer of the target grate function, and
-/// - the grate ID and up to six arguments, each paired with the cage ID from which that argument originates.
-///
-/// This design allows 3i to remain runtime-agnostic: 3i handles routing and metadata, while the
-/// runtime is responsible for:
-/// (1) entering the correct execution context,
-/// (2) performing any required context switches,
-/// (3) executing the grate function,
-/// and returning the result.
-///
-/// In the current implementation, the runtime-side execution logic is provided by Wasmtime. The
-/// trampoline registered for the Wasmtime runtime is `grate_callback_trampoline` in [wasmtime/run.rs].
+/// Enter the registered runtime with the grate's handler address and argument pairs.
 fn _call_grate_func(
     grateid: u64,
     in_grate_fn_ptr_u64: u64,
@@ -1096,4 +1027,69 @@ pub fn copy_data_between_cages(
 
     // Return destination address as success indicator
     destaddr
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    extern "C" fn trampoline<const VALUE: i64>(
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> i64 {
+        VALUE
+    }
+
+    fn route(id: usize) -> Option<i64> {
+        TRAMPOLINES[id]
+            .load()
+            .map(|f| f(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    }
+
+    #[test]
+    fn runtime_updates_refresh_only_bound_cages() {
+        // Cover both registration orders and IDs that used to share a TLS slot.
+        set_cage_runtime(2, 40);
+        assert_eq!(route(2), None);
+        register_trampoline(40, trampoline::<1>, 11);
+        set_cage_runtime(6, 40);
+        register_trampoline(41, trampoline::<2>, 22);
+        set_cage_runtime(10, 41);
+        assert_eq!([route(2), route(6), route(10)], [Some(1), Some(1), Some(2)]);
+
+        std::thread::spawn(|| register_trampoline(40, trampoline::<3>, 33))
+            .join()
+            .unwrap();
+        assert_eq!([route(2), route(6), route(10)], [Some(3), Some(3), Some(2)]);
+        assert_eq!(get_runtime_cleanup_funcptr(40), Some(33));
+
+        unregister_trampoline(40);
+        assert_eq!([route(2), route(6), route(10)], [None, None, Some(2)]);
+        assert_eq!(get_cage_runtime(2), Some(40));
+        assert_eq!(get_runtime_cleanup_funcptr(40), None);
+        assert_eq!(remove_cage_runtime(6), Some(40));
+        register_trampoline(40, trampoline::<4>, 44);
+        assert_eq!([route(2), route(6)], [Some(4), None]);
+        set_cage_runtime(6, 41);
+        assert_eq!(route(6), Some(2));
+        remove_cage_runtime(6);
+        assert_eq!(route(6), None);
+
+        remove_cage_runtime(2);
+        remove_cage_runtime(10);
+        unregister_trampoline(40);
+        unregister_trampoline(41);
+    }
 }
