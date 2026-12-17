@@ -658,7 +658,7 @@ mod tests {
 
         let mut vmmap = Vmmap::new();
         vmmap.set_bases(base as usize, base as usize);
-        vmmap.user_addr_bit_width = cage::VmmapBitWidth::Vmmap64Bit;
+        vmmap.set_user_addr_bit_width(cage::VmmapBitWidth::Vmmap64Bit);
         vmmap.start_address = 0;
         vmmap.end_address = mapped_size >> PAGESHIFT;
         (vmmap, base)

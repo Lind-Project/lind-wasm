@@ -36,6 +36,7 @@ pub const SHMAT_SYSCALL: i32 = 30;
 pub const SHMCTL_SYSCALL: i32 = 31;
 pub const DUP_SYSCALL: i32 = 32;
 pub const DUP2_SYSCALL: i32 = 33;
+pub const PAUSE_SYSCALL: i32 = 34;
 pub const NANOSLEEP_SYSCALL: i32 = 35;
 pub const ALARM_SYSCALL: i32 = 37;
 pub const SETITIMER_SYSCALL: i32 = 38;

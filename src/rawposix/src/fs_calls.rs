@@ -996,9 +996,7 @@ pub extern "C" fn mmap_syscall(
             return result as i64;
         }
 
-        let result = vmmap.sys_to_user(result);
-
-        if result != useraddr {
+        if result != sysaddr {
             panic!("MAP_FIXED not fixed");
         }
 

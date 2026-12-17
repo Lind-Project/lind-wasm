@@ -101,6 +101,10 @@ It is used by system call handlers, copy_data_between_cages and the vmmap. The c
 
 `GetCageABI` is a discovery operation. It is expected to fail with Syscall(-ENOENT) if the cage does not exist in the runtimes records.
 
+`SupportsInterruptibleWait` reports whether a blocking Core wait can be
+interrupted for pending guest signals. Runtimes without that capability keep
+waiting until the waited-for event occurs.
+
 ## 3. ABI conversion and optional accessors
 
 Runtime/ABI providers supply conversions for structures used by the supported syscalls. RawPOSIX uses these to interpret inputs and construct outputs. 
@@ -169,9 +173,9 @@ InitCage(
     isStaging: bool
 ) -> LindResult<()>
 
-ApplyStagingCage(stagingId: CageId, targetCageId: CageId) -> LindResult<()>
+ApplyStagingCage(stagingId: CageId, targetCageId: CageId, commit: ExecCommit) -> LindResult<()>
 
-DuplicateCage(cageId: CageId, newCageId: CageId) -> LindResult<()>
+DuplicateCage(cageId: CageId, newCageId: CageId, copier: VmmapCopier) -> LindResult<()>
 
 TerminateCage(cageId: CageId) -> LindResult<>
 ```
@@ -210,6 +214,13 @@ This operation is restricted to Core's exec transaction, not a general cage rena
 3. Apply the replacement while preserving the target cage identity, parent/wait relationships, intended resources, and valid external 3i assignments. Apply Linux exec resource rules, destroy sibling execution, bind the prepared replacement thread to the retained guest identity, and invalidate old guest continuations.
 4. As part of `ApplyStagingCage`, clear staging only once the final identity/resources are published, old guest execution cannot resume, and remaining supervisor cleanup cannot interfere with the replacement. Synchronize this transition with worker wakeup, subject to logical stop/signal state. Full old handler/3i unwind need not finish before the replacement runs if these conditions hold. Success never returns to the old guest continuation.
 
+`ExecCommit` is a Core-owned, one-shot `FnOnce() + Send + Sync` callback. The
+runtime invokes it exactly once after the old image can no longer resume and
+before the replacement starts, or drops it uncalled on pre-commit failure. It
+resets Core's exec state, including close-on-exec descriptors, signal
+dispositions and Vmmap metadata. Wasm invokes it after Asyncify unwinds; MPK
+invokes it after tearing down the old image.
+
 The point of no return is the first irreversible change that makes old execution unrecoverable, including destruction of sibling execution, not just the final identity swap. Perform fallible preparation before that boundary where possible. Failure before it discards staging and preserves the old program; failure afterwards terminates the cage rather than returning an errno to dead execution. The apply result must distinguish those cases; its exact representation remains open.
 
 Reject exec before commit if it would invalidate any registered handler entry, including incoming and self-registrations, even for same-runtime exec. Preserve valid assignments to surviving external grates. The proposed rejection errno is `EBUSY`; final error and apply signatures remain to be ratified.
@@ -220,6 +231,22 @@ For A -> B exec, A's worker completes the handoff and returns to A's service loo
 
 Duplicate the cage-level state covered by the runtime's responsibilities. Thread duplication is modeled separately.
 Prepare destination runtime metadata and mappings without creating a thread. Preserve private contents and shared backing identity as in Linux.
+
+Core passes a single-use `VmmapCopier`. At the runtime's actual capture point,
+the runtime calls `copier.copy()` exactly once; it must not access the Vmmap
+itself. Core holds the parent Vmmap lock while it invokes
+`DoDuplicateMapping` for each ordinary entry, then publishes matching child metadata only
+after all mappings succeed. The hook must not re-enter the source Vmmap.
+Core copies `MAP_RUNTIME` reservation metadata but not its contents. The runtime
+separately duplicates that content and its other state (such as LFI pinned
+mappings or MPK supervisor and arena stacks). If copying fails, do not release the child;
+discard the copier so Core can roll back the reserved child.
+
+Core's fault-tolerant cage-copy helpers translate addresses and report host
+access faults as `EFAULT`, without checking Vmmap entries or their protection
+metadata. Fault tolerance does not establish that the address belongs to the
+cage; enforcing ownership and isolation remains a separate requirement. A
+failed write may have copied a prefix before the fault.
 
 The destination cage's memory does not have to be materialized when `DuplicateCage` returns. The runtime may realize it at any later point that suits its capture mechanism (for example, after an Asyncify unwind of the source thread), provided it is complete before the destination memory may first be observed (see "Destination memory availability" in section 5). The source contents captured must be those at the point the selected thread was captured. Ordinary fork does not require Core to stop sibling threads or drain their syscalls, nor does it promise an application-consistent multi-location snapshot during concurrent writes. Runtime copying and mapping access must nevertheless remain supervisor-safe.
 
@@ -294,7 +321,7 @@ The runtime attempts the `set_parent_tid` store into the source cage after it ha
 
 `LindCloneArgs` likewise needs a sufficiency review rather than being assumed to cover all clone behavior. Any user pointers passed in `LindCloneArgs` or `LindThreadDuplicateArgs` are passed together with the cage ID they belong to; `set_parent_tid` always refers to the source cage and `set_child_tid` to the destination cage.
 
-For syscall fork/clone, `DuplicateThread` completes runtime-specific continuation, stack/TLS/context setup and scheduler registration before returning. The new continuation may be registered in a held state whose runtime-internal construction (for example, the child's execution context and memory) is completed later, as long as the child snapshot is taken before the `set_parent_tid` attempt, and each requested store is attempted before its corresponding continuation becomes runnable. Faults on those stores are ignored as described above. Failures of deferred construction occur after commit and are reported as a child fault/exit, not as a clone failure. Both parent and child guest continuations remain held until the calling syscall handler unwinds through 3i to the runtime scheduling point. The supervisor may continue Core work during this interval; neither guest continuation may re-enter guest execution.
+For syscall fork/clone, `DuplicateThread` completes runtime-specific continuation, stack/TLS/context setup and scheduler registration before returning. The new continuation may be registered in a held state whose runtime-internal construction (for example, the child's execution context and memory) is completed later, as long as the child snapshot is taken before the `set_parent_tid` attempt, and each requested store is attempted before its corresponding continuation becomes runnable. Faults on those stores are ignored as described above. A deferred snapshot failure before either continuation is released rolls back the child and resumes the parent with an error; failures after commit are reported as a child fault/exit. Both parent and child guest continuations remain held until the calling syscall handler unwinds through 3i to the runtime scheduling point. The supervisor may continue Core work during this interval; neither guest continuation may re-enter guest execution.
 
 A conceptual ordinary-fork composition is:
 
@@ -342,6 +369,22 @@ RunHandler(cageId: CageId, ...)
 
 Core (Lind-Core/cage) is the authority over signals: it accepts and queues them, tracks masks and dispositions, and selects the thread that should observe them. Core calls `NotifySignal` on the runtime executing the cage whenever it queues a new signal, including one that is currently blocked, and again whenever a queued signal may have become deliverable (it is unblocked, or pending across exec). `NotifySignal` only notifies; it must neither dequeue nor deliver synchronously, and it may be called repeatedly for the same pending signal. The runtime must consult Core's bookkeeping and must not deliver blocked signals or disturb the thread for them (for example by interrupting a blocked host call). Once a signal is deliverable, the runtime must make the selected thread obtain it from Core (`lind_get_first_signal` and related helpers) and deliver it, including when the thread is blocked in a host call. Runtimes register themselves with Core at boot, keyed by runtime type, so Core does not depend on runtime implementations.
 
+The current Core signal helpers include `lind_signal_init_native`, which
+registers a thread's atomic epoch and retains it until thread retirement,
+with an explicit indication of whether host SIGUSR2 may safely interrupt it;
+`signal_epoch_refresh_thread`, which marks and wakes a thread only for an
+unblocked pending signal, and `signal_epoch_reset_if_no_pending`, which clears
+the main thread's signal epoch after delivery without clearing a kill. Refresh
+and reset serialize with signal enqueueing; native atomic epochs also prevent
+a concurrent kill from being overwritten. `signal_interrupt_thread` may
+additionally interrupt a host syscall when the runtime has installed a safe
+host signal handler. Waitpid currently checks only the main thread's epoch.
+For runtimes that resume handlers through guest frames, `lind_take_signal`
+returns the handler and saved signal mask, and `lind_restore_signal_mask`
+restores that mask when the frame returns. `epoch_kill_all` marks siblings and
+wakes condition-variable waits, sending host SIGUSR2 only to registrations
+that permit it.
+
 Different runtime-specific signal implementations are permitted, subject to this contract:
 
 - Cage-directed SIGSTOP is synchronous: once the stop is reported as successful, all guest execution in the cage has halted, including threads executing handlers there. New entries and returns to guest code remain blocked until continuation is authorized. How Core waits for this halt on top of `NotifySignal` is still open.
@@ -366,13 +409,29 @@ DoMmap(cageId: CageId, args: LindMmapArgs, isReservation: bool)
 DoMprotect(cageId: CageId, args: LindMprotectArgs) -> LindResult<>
 
 DoMunmap(cageId: CageId, args: LindMunmapArgs) -> LindResult<>
+
+DoDuplicateMapping(args: LindDuplicateMappingArgs) -> LindResult<>
 ```
 
 These operations make the requested mapping changes effective for the cage using the runtime's isolation mechanism. Address fields referring to cage memory use **host addreses**. Backing objects refer to host objects.
 
 `isReservation = true` is a supervisor-controlled bootstrap request for guest-address-space backing. Establish runtime metadata first; this path must not require already initialized guest-to-host translation. The returned base initializes the Vmmap. Subsequent ordinary guest mappings use `false`. Runtime-private alignment, guards, pkeys, and fork arenas remain backend details.
 
+During image initialization a runtime may reserve a range through 3i `mmap`
+with `MAP_RUNTIME`. Core protects it from guest mapping operations but treats
+its contents and protections as opaque: the runtime may change them without
+updating the Vmmap and must reproduce them when duplicating the cage.
+The runtime consumes this flag rather than passing it to host `mmap`.
+Initialization gating is not caller authentication.
+
 Ordinary operations follow host mmap/mprotect/munmap effects within authorized cage ranges while preserving isolation and the runtime's reservation. Define permitted reservation flags, alignment/overflow handling, cleanup, and backing ownership; unmap must not accidentally release reservations or shared regions still referenced by descendants. A reservation is not an unrestricted guest mmap option.
+
+`DoDuplicateMapping` receives source and destination cage IDs and host
+addresses, length, protection, and mapping flags. It duplicates that range
+into the reserved destination, preserving private contents and shared backing
+identity without changing source protections. Return an error if this cannot
+be done; Core discards the partially constructed child. The hook is called
+under Core's parent Vmmap lock and must not acquire or mutate that Vmmap.
 
 VM analogy: arrange the relevant guest/host mappings and metadata so the requested memory operation takes effect. The interface specifies the intended effect, not a mandatory host syscall implementation.
 
@@ -406,6 +465,11 @@ ThreadExited(cageId: CageId, threadId: ThreadId) -> bool
 ```
 
 `ThreadExited` reports a retired thread as described in section 5 (Completion and teardown) and returns whether it was the cage's last thread. For the last thread, Core has called `TerminateCage` and finalized the cage before it returns. It must not be called on the thread's guest or handler stack.
+
+Core reserves the child's address space and clones the Vmmap onto that
+reservation before `DuplicateCage`. Reservation only claims the address
+range; runtimes may defer construction until the scheduling point.
+The source mappings and writes must remain synchronized during duplication.
 
 In particular, a request to fork on behalf of another cage must preserve the target thread through forwarding rather than substitute the grate's current thread. Runtime-local capture distinguishes a syscall-return continuation from raw interrupted execution; identifying the target alone does not provide capture.
 

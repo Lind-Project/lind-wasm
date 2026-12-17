@@ -11,10 +11,8 @@ use lind_if::{CageId, LindResult, ThreadId};
 /// blocking RawPOSIX calls return EINTR, and SIGUSR2 interrupts host syscalls.
 /// Core notifies again once such a signal is unblocked.
 pub(crate) fn notify_epoch_thread(cage_id: CageId, thread_id: ThreadId) -> LindResult<()> {
-    if cage::lind_check_no_pending_signal(cage_id) {
-        return Ok(());
+    if cage::signal_epoch_refresh_thread(cage_id, thread_id as u64) {
+        cage::signal_interrupt_thread(cage_id, thread_id as u64);
     }
-    cage::signal_epoch_trigger_thread(cage_id, thread_id as u64);
-    cage::signal_interrupt_thread(cage_id, thread_id as u64);
     Ok(())
 }

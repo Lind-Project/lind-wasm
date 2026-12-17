@@ -80,6 +80,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Fork snapshots need this descriptor after the guest filesystem chroot.
+    lind_runtimes::prepare_memory_snapshot()?;
+
     // Not a precompile command, chroot to lindfs
     chroot_to_lindfs();
 

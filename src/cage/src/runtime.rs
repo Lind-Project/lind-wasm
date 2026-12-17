@@ -4,9 +4,10 @@
 //! notify a signal) without depending on their implementations.
 
 use crate::cage::get_cage;
+pub use lind_if::AbiDescriptor;
 use lind_if::{CageId, LindCore, LindRuntime, ThreadId};
-use std::sync::atomic::Ordering;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 static RUNTIMES: RwLock<Vec<(u64, &'static dyn LindRuntime)>> = RwLock::new(Vec::new());
 
@@ -39,6 +40,88 @@ pub fn cage_runtime(cageid: u64) -> Option<&'static dyn LindRuntime> {
 pub struct CageCore;
 
 pub static CORE: CageCore = CageCore;
+
+/// Reserve fork memory and initialize the child's address translation.
+pub fn prepare_cloned_memory(
+    parent_id: CageId,
+    child_id: CageId,
+    runtime: &dyn LindRuntime,
+) -> lind_if::LindResult<()> {
+    use lind_if::{Errno, LindError, LindMmapArgs};
+    let parent = get_cage(parent_id).ok_or(LindError::Other(Errno::ENOENT))?;
+    let child = get_cage(child_id).ok_or(LindError::Other(Errno::ENOENT))?;
+    let length = runtime.reservation_size()?;
+    let base = runtime.do_mmap(
+        child_id,
+        &LindMmapArgs {
+            address: 0,
+            length,
+            prot: libc::PROT_NONE,
+            flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            fd: -1,
+            offset: 0,
+        },
+        true,
+    )?;
+    if let Err(error) = crate::initialize_cloned_vmmap(&parent, &child, base, length) {
+        if let Err(cleanup) = runtime.terminate_cage(child_id) {
+            eprintln!("fork reservation cleanup failed for cage {child_id}: {cleanup:?}");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+struct CageVmmapCopier {
+    parent: Arc<crate::cage::Cage>,
+    child: Arc<crate::cage::Cage>,
+    runtime: &'static dyn LindRuntime,
+    started: AtomicBool,
+    failed: AtomicBool,
+    rollback: Box<dyn Fn() + Send + Sync>,
+}
+
+impl lind_if::VmmapCopier for CageVmmapCopier {
+    fn copy(&self) -> lind_if::LindResult<()> {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return Err(lind_if::LindError::Other(lind_if::Errno::EBUSY));
+        }
+        let result = crate::memory::memory::copy_cloned_vmmap(&self.parent, &self.child, |args| {
+            self.runtime.do_duplicate_mapping(args)
+        });
+        if result.is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+        result
+    }
+}
+
+impl Drop for CageVmmapCopier {
+    fn drop(&mut self) {
+        if self.failed.load(Ordering::Acquire) {
+            (self.rollback)();
+        }
+    }
+}
+
+/// Create a single-use Core-owned copier for a reserved fork child.
+pub fn vmmap_copier(
+    parent_id: CageId,
+    child_id: CageId,
+    runtime: &'static dyn LindRuntime,
+    rollback: Box<dyn Fn() + Send + Sync>,
+) -> lind_if::LindResult<Arc<dyn lind_if::VmmapCopier>> {
+    let parent = get_cage(parent_id).ok_or(lind_if::LindError::Other(lind_if::Errno::ENOENT))?;
+    let child = get_cage(child_id).ok_or(lind_if::LindError::Other(lind_if::Errno::ENOENT))?;
+    Ok(Arc::new(CageVmmapCopier {
+        parent,
+        child,
+        runtime,
+        started: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        rollback,
+    }))
+}
 
 impl LindCore for CageCore {
     /// Completes a thread exit (Lind-IF section 5, Completion and teardown).

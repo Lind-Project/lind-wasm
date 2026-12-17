@@ -70,6 +70,12 @@ impl Drop for Context {
         unsafe { lfi_ctx_free(self.0) }
     }
 }
+struct Sandbox(*mut LFIBox);
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        unsafe { lfi_box_free(self.0) }
+    }
+}
 
 /// Compare public struct layouts with the configured C headers and require
 /// every Linux API symbol to link from the selected archive.
@@ -230,6 +236,53 @@ fn linux_process_context_and_memory_lifecycle() {
             diagnostic()
         );
         assert!(!lfi_box_mquery(sandbox, page, &mut mapping));
+    }
+}
+
+#[test]
+fn core_box_and_syscall_context_can_be_duplicated() {
+    unsafe {
+        let opts = options();
+        let engine = Core(lfi_new(opts, 1));
+        assert!(!engine.0.is_null(), "{}", diagnostic());
+        let parent = Sandbox(lfi_box_new(engine.0));
+        assert!(!parent.0.is_null(), "{}", diagnostic());
+        let page = lfi_box_mapany(
+            parent.0,
+            opts.pagesize,
+            LFI_PROT_READ | LFI_PROT_WRITE,
+            LFI_MAP_PRIVATE | LFI_MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(page, usize::MAX, "{}", diagnostic());
+        *(page as *mut u8) = 42;
+        let parent_ctx = Context(lfi_ctx_new(parent.0, ptr::null_mut()));
+        assert!(!parent_ctx.0.is_null(), "{}", diagnostic());
+        let parent_base = lfi_box_info(parent.0).base;
+        (*lfi_ctx_regs(parent_ctx.0)).rsp = page as u64;
+        (*lfi_ctx_regs(parent_ctx.0)).r11 = page as u64;
+        lfi_ctx_set_tp(parent_ctx.0, page as u64);
+
+        let candidate = lfi_box_new(engine.0);
+        assert!(!candidate.is_null(), "{}", diagnostic());
+        let destination = lfi_box_info(candidate).base;
+        lfi_box_free(candidate);
+        let child = Sandbox(lfi_box_duplicate(parent.0, destination));
+        assert!(!child.0.is_null(), "{}", diagnostic());
+        let child_page = destination + (page - parent_base);
+        assert_eq!(*(child_page as *const u8), 42);
+        *(child_page as *mut u8) = 17;
+        assert_eq!(*(page as *const u8), 42);
+
+        let child_ctx = Context(lfi_ctx_duplicate(parent_ctx.0, child.0));
+        assert!(!child_ctx.0.is_null(), "{}", diagnostic());
+        assert_eq!((*lfi_ctx_regs(child_ctx.0)).rsp, child_page as u64);
+        assert_eq!((*lfi_ctx_regs(child_ctx.0)).r11, child_page as u64);
+        assert_eq!(lfi_ctx_get_tp(child_ctx.0), child_page as u64);
+        let mut code = 123;
+        assert!(!lfi_ctx_resume(child_ctx.0, &mut code));
+        assert_eq!(code, 123);
     }
 }
 

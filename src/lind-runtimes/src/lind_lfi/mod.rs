@@ -239,6 +239,16 @@ unsafe extern "C" {
     pub fn lfi_sys_handler(engine: *mut LFIEngine, handler: LFISysHandler);
     pub fn lfi_opts(engine: *mut LFIEngine) -> LFIOptions;
     pub fn lfi_box_new(engine: *mut LFIEngine) -> *mut LFIBox;
+    pub fn lfi_box_duplicate(r#box: *mut LFIBox, new_offset: usize) -> *mut LFIBox;
+    pub fn lfi_box_duplicate_into(source: *mut LFIBox, dest: *mut LFIBox) -> bool;
+    pub fn lfi_box_duplicate_state_into(source: *mut LFIBox, dest: *mut LFIBox, memfd: c_int) -> bool;
+    pub fn lfi_box_duplicate_mapping(
+        source: *mut LFIBox,
+        dest: *mut LFIBox,
+        address: lfiptr,
+        length: usize,
+        memfd: c_int,
+    ) -> bool;
     pub fn lfi_box_engine(r#box: *mut LFIBox) -> *mut LFIEngine;
     pub fn lfi_box_setdata(r#box: *mut LFIBox, data: *mut c_void);
     pub fn lfi_box_data(r#box: *mut LFIBox) -> *mut c_void;
@@ -320,6 +330,12 @@ unsafe extern "C" {
         src: lfiptr,
         size: usize,
     ) -> *mut c_void;
+    pub fn lfi_box_copyfm_checked(
+        r#box: *mut LFIBox,
+        dst: *mut c_void,
+        src: lfiptr,
+        size: usize,
+    ) -> bool;
     pub fn lfi_box_copyto(
         r#box: *mut LFIBox,
         dst: lfiptr,
@@ -342,8 +358,10 @@ unsafe extern "C" {
     pub fn lfi_ctx_abort_cb_status(ctx: *mut LFIContext) -> bool;
     pub fn lfi_box_free(r#box: *mut LFIBox);
     pub fn lfi_ctx_new(r#box: *mut LFIBox, data: *mut c_void) -> *mut LFIContext;
+    pub fn lfi_ctx_duplicate(ctx: *mut LFIContext, r#box: *mut LFIBox) -> *mut LFIContext;
     pub fn lfi_ctx_data(ctx: *mut LFIContext) -> *mut c_void;
     pub fn lfi_ctx_run(ctx: *mut LFIContext, entry: usize) -> c_int;
+    pub fn lfi_ctx_resume(ctx: *mut LFIContext, code: *mut c_int) -> bool;
     pub fn lfi_ctx_free(ctx: *mut LFIContext);
     pub fn lfi_ctx_regs(ctx: *mut LFIContext) -> *mut LFIRegs;
     pub fn lfi_ctx_get_tp(ctx: *mut LFIContext) -> u64;

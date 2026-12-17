@@ -197,7 +197,7 @@ pub struct SigactionStruct {
     pub sa_flags: i32,
 }
 
-/// Mirrors Linux x86_64 `struct kernel_sigaction` used by native MPK runtime.
+/// Mirrors Linux x86_64 `struct kernel_sigaction`.
 #[derive(Copy, Clone, Debug, Default)]
 #[repr(C)]
 pub struct KernelSigactionStruct {

@@ -24,13 +24,33 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use wasmtime::{
-    AsContext, AsContextMut, AsyncifyState, Caller, ChildLibraryType, Engine, ExternType,
+    AsContext, AsContextMut, AsyncifyState, Caller, ChildLibraryType, ClonedMemory, Engine, ExternType,
     InstanceId, InstantiateType, Linker, Module, OnCalledAction, SharedMemory, Store, StoreOpaque,
     VMContext, VMOpaqueContext, Val, ValRaw, ValType,
 };
+
+fn fail_fork_child(child: &Arc<cage::Cage>, manager: &LindCageManager) {
+    if cage::get_cage(child.cageid).is_some_and(|current| Arc::ptr_eq(&current, child)) {
+        eprintln!("[lind-wasm] fork child {} exited during startup or execution", child.cageid);
+        if crashed_thread_exit(child.cageid, THREAD_START_ID as u64) {
+            manager.child_exited();
+        }
+    }
+}
+
+struct ForkChildGuard {
+    child: Arc<cage::Cage>,
+    manager: Arc<LindCageManager>,
+}
+
+impl Drop for ForkChildGuard {
+    fn drop(&mut self) {
+        fail_fork_child(&self.child, &self.manager);
+    }
+}
 
 use cage::{VmmapBitWidth, alloc_cage_id};
 use cage::signal::lind_signal_init;
@@ -46,6 +66,8 @@ mod utils;
 
 pub const CAGE_START_ID: i32 = 1; // cage id starts from 1
 pub const THREAD_START_ID: i32 = 1; // thread id starts from 1
+
+const LIND_MAX_WASM_PAGES: u64 = 65_536;
 
 const ASYNCIFY_START_UNWIND: &str = "asyncify_start_unwind";
 const ASYNCIFY_STOP_UNWIND: &str = "asyncify_stop_unwind";
@@ -323,6 +345,8 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
         child_cageid: u64,
         parent_result: i32,
         child_result: i32,
+        child_memory: SharedMemory,
+        copier: Arc<dyn lind_if::VmmapCopier>,
     ) -> Result<i32> {
         // get the base address of the memory
         let address = get_memory_base(&mut caller) as *mut u8;
@@ -390,6 +414,23 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
             snapshot
         };
 
+        let Some((_, _, memory)) = snapshot.2.as_mut() else {
+            return Err(anyhow!("forked Wasm image has no shared memory"));
+        };
+        if !matches!(memory, ClonedMemory::New(_)) {
+            return Err(anyhow!("forked Wasm image did not request a private memory"));
+        }
+        let delta = LIND_MAX_WASM_PAGES.saturating_sub(child_memory.size());
+        if delta > 0 {
+            child_memory.grow(delta).map_err(anyhow::Error::from)
+                .context("grow fork reservation")?;
+        }
+        let child_base = child_memory.get_memory_base();
+        if unsafe { libc::mprotect(child_base as *mut c_void, 1usize << 32, libc::PROT_NONE) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("protect fork reservation");
+        }
+        *memory = ClonedMemory::Thread(child_memory);
+
         let global_snapshots = caller.as_context_mut().get_global_snapshot();
 
         // mark the start of unwind
@@ -405,6 +446,7 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
 
         let parent_cageid = self.cageid;
         let thread_stack_size = self.thread_stack_size;
+        let parent_lind_manager = self.lind_manager.clone();
 
         // use the same engine for parent and child
         let engine = main_module.engine().clone();
@@ -425,15 +467,30 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
             // unwind finished and we need to stop the unwind
             let _res = asyncify_stop_unwind_func.call(&mut store, ());
 
-            // use a barrier to make sure the child has fully copied parent's memory before parent
-            // resumes its execution
-            let barrier = Arc::new(Barrier::new(2));
-            let barrier_clone = Arc::clone(&barrier);
+            let result = copier.copy();
+            drop(copier);
+            if let Err(error) = result {
+                eprintln!("[lind-wasm] fork mapping copy failed: {error:?}");
+                let errno = match error {
+                    lind_if::LindError::Other(errno) => errno,
+                    lind_if::LindError::MemoryFault(_) => Errno::EFAULT,
+                };
+                asyncify_start_rewind_func.call(&mut store, unwind_data_start_usr as i32)?;
+                store.set_asyncify_state(AsyncifyState::Rewind(-(errno as i32)));
+                return Ok(OnCalledAction::InvokeAgain);
+            }
+
+            let child = cage::get_cage(child_cageid)
+                .expect("forked cage disappeared during Wasm fork");
+            let worker_child = Arc::clone(&child);
+            let worker_manager = Arc::clone(&parent_lind_manager);
+            let (ready_sender, ready_receiver) = mpsc::channel();
+            parent_lind_manager.increment();
 
             let builder = thread::Builder::new()
                 .name(format!("lind-fork-{}", child_cageid))
                 .stack_size(thread_stack_size);
-            builder
+            let worker = builder
                 .spawn(move || {
                     // create a new instance
                     let store_inner = Store::<T>::new_inner(&engine, symbol_table)
@@ -461,6 +518,12 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
 
                     let mut store = Store::new_with_inner(&engine, child_host, store_inner)
                         .expect("failed to create store");
+                    // This guard must be dropped before `store`: the signal
+                    // epoch pointer may refer to memory owned by the store.
+                    let _child_guard = ForkChildGuard {
+                        child: worker_child,
+                        manager: worker_manager,
+                    };
 
                     let (mut linker, memory_base_table, epoch_handler, child_memory_base) =
                         Linker::new_child_linker(
@@ -473,17 +536,16 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                         )
                         .expect("failed to create child linker");
 
-                    // early init vmmap
-                    cage::init_vmmap(
-                        child_cageid,
-                        child_memory_base.unwrap() as usize,
-                        0,
-                        None,
-                        VmmapBitWidth::Vmmap32Bit,
+                    let child = cage::get_cage(child_cageid)
+                        .expect("forked cage disappeared during Wasm fork");
+                    let child_memory_base =
+                        child_memory_base.expect("missing reserved Wasm memory");
+                    assert_eq!(
+                        child.vmmap.read().host_base,
+                        Some(child_memory_base as usize),
+                        "Wasm fork memory does not match Core's reservation",
                     );
-                    cage::get_cage(child_cageid)
-                        .expect("forked cage disappeared before Wasm entry")
-                        .finish_initialization();
+                    child.finish_initialization();
 
                     // update the linker for the child instance, since new linker contains some child-specific defines
                     // e.g. __stack_pointer, __indirect_function_table, etc.
@@ -719,13 +781,13 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                         true, /* this is the main thread */
                     );
 
-                    // new cage created, increment the cage counter
-                    lind_manager.increment();
-
                     // Notify threei of the cage runtime type
                     threei::set_cage_runtime(child_cageid, threei_const::RUNTIME_TYPE_WASMTIME);
 
-                    barrier_clone.wait();
+                    if ready_sender.send(()).is_err() {
+                        eprintln!("[lind-wasm] fork parent disappeared before child startup");
+                        return -1;
+                    }
 
                     // update the linker for the child instance, since new linker contains some child-specific defines
                     let mut new_child_host = store.data_mut();
@@ -782,6 +844,7 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                             child_rewind_start = func;
                         }
                         Err(_error) => {
+                            eprintln!("[lind-wasm] fork child has no Asyncify rewind function");
                             return -1;
                         }
                     };
@@ -796,6 +859,7 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
 
                     if store.is_thread() {
                         // fork inside a thread is currently not supported
+                        eprintln!("[lind-wasm] fork child cannot resume as a Wasm thread");
                         return -1;
                     } else {
                         // main thread calls fork, then we just call _start function
@@ -824,9 +888,6 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                         // sees a proper zombie and resources are freed.
                         if let Err(err) = invoke_res {
                             lind_log!(Default, "Child Error: {:?}", err);
-                            if crashed_thread_exit(child_cageid, THREAD_START_ID as u64) {
-                                lind_manager.cage_exited(1);
-                            }
                             return 0;
                         }
 
@@ -843,11 +904,22 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                     }
 
                     return 0;
-                })
-                .unwrap();
+                });
 
-            // wait until child has fully copied the memory
-            barrier.wait();
+            match worker {
+                Ok(worker) => {
+                    if ready_receiver.recv().is_err() {
+                        if let Err(error) = worker.join() {
+                            eprintln!("[lind-wasm] fork child startup panicked: {error:?}");
+                        }
+                        fail_fork_child(&child, &parent_lind_manager);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[lind-wasm] cannot start fork child {child_cageid}: {error}");
+                    fail_fork_child(&child, &parent_lind_manager);
+                }
+            }
 
             // CLONE_VFORK: hold the parent until the child execs or exits
             // (no-op unless Core registered the child with `vfork_hold`).
@@ -1427,7 +1499,12 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
     // the point of no return: the old image is unwound and, once the unwind
     // finished, the new module runs on this host thread. Returns 0, which
     // tells RawPOSIX that the exec succeeded.
-    pub fn apply_exec(&self, mut caller: &mut Caller<'_, T>, prepared: PreparedExec) -> Result<i32> {
+    pub fn apply_exec(
+        &self,
+        mut caller: &mut Caller<'_, T>,
+        prepared: PreparedExec,
+        commit: lind_if::ExecCommit,
+    ) -> Result<i32> {
         let PreparedExec {
             path,
             argv,
@@ -1503,6 +1580,8 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
 
             // for exec, we do not need to do rewind after unwinding is done
             store.set_asyncify_state(AsyncifyState::Normal);
+
+            commit();
 
             // Unset original vmctx for the grate, since the exec-ed module will have a new vmctx.
             if !rm_vmctx_thread(cloned_cageid as u64, 0) {
@@ -1925,10 +2004,12 @@ pub fn lind_fork<
     child_cageid: u64,
     parent_result: i32,
     child_result: i32,
+    child_memory: SharedMemory,
+    copier: Arc<dyn lind_if::VmmapCopier>,
 ) -> Result<i32> {
     let host = caller.data().clone();
     let ctx = host.get_ctx();
-    ctx.fork_call(caller, child_cageid, parent_result, child_result)
+    ctx.fork_call(caller, child_cageid, parent_result, child_result, child_memory, copier)
 }
 
 // entry point of pthread_create syscall
@@ -1996,6 +2077,8 @@ pub fn clone_syscall<T, U>(
     new_tid: u32,
     parent_result: i32,
     child_result: i32,
+    child_memory: Option<SharedMemory>,
+    copier: Option<Arc<dyn lind_if::VmmapCopier>>,
 ) -> i32
 where
     T: LindHost<T, U> + Clone + Send + Sync + 'static,
@@ -2043,9 +2126,20 @@ where
 
             if isthread == 0 {
                 // fork
-                match lind_fork(&mut caller, child_cageid, parent_result, child_result) {
+                let Some(child_memory) = child_memory else {
+                    eprintln!("[lind-wasm] fork has no child memory reservation");
+                    return -(Errno::EINVAL as i32);
+                };
+                let Some(copier) = copier else {
+                    eprintln!("[lind-wasm] fork has no Vmmap copier");
+                    return -(Errno::EINVAL as i32);
+                };
+                match lind_fork(&mut caller, child_cageid, parent_result, child_result, child_memory, copier) {
                     Ok(res) => res,
-                    Err(_e) => -1,
+                    Err(error) => {
+                        eprintln!("[lind-wasm] fork preparation failed: {error:#}");
+                        -(Errno::EIO as i32)
+                    }
                 }
             } else {
                 // pthread_create
@@ -2146,7 +2240,7 @@ fn load_exec_image(
 
 /// Re-enters Wasmtime through the main thread VMContext of `cageid` and
 /// replaces its image with `prepared` (see [`LindCtx::apply_exec`]).
-pub fn exec_apply<T, U>(cageid: u64, prepared: PreparedExec) -> i32
+pub fn exec_apply<T, U>(cageid: u64, prepared: PreparedExec, commit: lind_if::ExecCommit) -> i32
 where
     T: LindHost<T, U> + Clone + Send + Sync + 'static,
     U: Clone + Send + Sync + 'static,
@@ -2168,7 +2262,7 @@ where
             let host = caller.data().clone();
             let ctx = host.get_ctx();
 
-            match ctx.apply_exec(&mut caller, prepared) {
+            match ctx.apply_exec(&mut caller, prepared, commit) {
                 Ok(ret) => ret,
                 Err(e) => {
                     log::error!("failed to exec: {}", e);
@@ -2356,10 +2450,6 @@ pub fn attach_shared_memory<
         }
     }
 
-    // Always use 65536 pages (4 GiB) as the declared maximum so that
-    // current_length can be grown to the full physical reservation.
-    const LIND_MAX_PAGES: u64 = 65536;
-
     let reused = existing_memory.is_some();
     let mem = match existing_memory {
         // exec: keep the cage's current reservation instead of mapping a new one.
@@ -2368,7 +2458,7 @@ pub fn attach_shared_memory<
             let mem_type = wasmtime::MemoryTypeBuilder::new()
                 .shared(true)
                 .min(combined_min)
-                .max(Some(LIND_MAX_PAGES))
+                .max(Some(LIND_MAX_WASM_PAGES))
                 .build()
                 .map_err(anyhow::Error::from)?;
 
@@ -2381,9 +2471,9 @@ pub fn attach_shared_memory<
     // by MmapMemory; this just makes them PROT_READ|PROT_WRITE and updates
     // current_length atomically.
     //
-    // A reused memory was already grown to LIND_MAX_PAGES by the cage's previous
+    // A reused memory was already grown to LIND_MAX_WASM_PAGES by the cage's previous
     // image, so `mem.size()` (not `combined_min`) decides what is still missing.
-    let delta = LIND_MAX_PAGES.saturating_sub(mem.size());
+    let delta = LIND_MAX_WASM_PAGES.saturating_sub(mem.size());
     if delta > 0 {
         mem.grow(delta)
             .map_err(anyhow::Error::from)

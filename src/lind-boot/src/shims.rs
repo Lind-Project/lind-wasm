@@ -114,7 +114,10 @@ pub fn start_initial_cage(
             true,//reservation flag. Here we reserve the memory region for the cage
         )?;
         reserved = true;
-        cage::initialize_reserved_vmmap(&cage, base, length, runtime.guest_address_bits()?)?;
+        cage::initialize_reserved_vmmap(
+            &cage, base, length, runtime.guest_address_bits()?,
+            runtime.syscall_pointer_translation(),
+        )?;
         runtime.init_cage(cage_id, path, init_args, false)?;
         cage::initialize_heap(&cage)?;
         runtime.create_thread(
@@ -212,10 +215,32 @@ extern "C" fn shim_clone_handler(
             cage::vfork_hold(child_cageid);
         }
 
-        if let Err(error) = runtime.duplicate_cage(parent_cageid, child_cageid) {
+        if let Err(error) = cage::prepare_cloned_memory(parent_cageid, child_cageid, runtime) {
             cage::vfork_release(child_cageid);
-            // TODO: roll back the child cage record, fd table, and handler
-            // table created by RawPOSIX.
+            return lind_errno(error);
+        }
+        let copier = match cage::vmmap_copier(parent_cageid, child_cageid, runtime, Box::new(move || {
+            cage::vfork_release(child_cageid);
+            if let Err(error) = runtime.terminate_cage(child_cageid) {
+                eprintln!("fork reservation cleanup failed for cage {child_cageid}: {error:?}");
+            }
+            rawposix::sys_calls::rollback_fork(parent_cageid, child_cageid);
+        })) {
+            Ok(copier) => copier,
+            Err(error) => {
+                cage::vfork_release(child_cageid);
+                if let Err(cleanup) = runtime.terminate_cage(child_cageid) {
+                    eprintln!("fork reservation cleanup failed for cage {child_cageid}: {cleanup:?}");
+                }
+                return lind_errno(error);
+            }
+        };
+        if let Err(error) = runtime.duplicate_cage(parent_cageid, child_cageid, copier) {
+            cage::vfork_release(child_cageid);
+            if let Err(cleanup) = runtime.terminate_cage(child_cageid) {
+                eprintln!("fork reservation cleanup failed for cage {child_cageid}: {cleanup:?}");
+            }
+            // RawPOSIX rolls back the child cage record, fd table, and handler table.
             return lind_errno(error);
         }
         // The parent's result is the child PID; the child's initial thread
@@ -235,8 +260,7 @@ extern "C" fn shim_clone_handler(
             cage::MAIN_THREAD_ID as ThreadId,
             &duplicate,
         ) {
-            // Neither runtime implements terminate_cage yet; Core's rollback
-            // of the child cage (see above) is still missing as well.
+            // Runtime state is discarded here; RawPOSIX rolls back Core state.
             cage::vfork_release(child_cageid);
             let _ = runtime.terminate_cage(child_cageid);
             return lind_errno(error);
@@ -356,6 +380,18 @@ extern "C" fn shim_exec_handler(
         }),
         options: None,
     };
+    let reservation_length = match runtime.reservation_size() {
+        Ok(length) => match usize::try_from(length) {
+            Ok(length)
+                if length > 0
+                    && length % sysdefs::constants::fs_const::PAGESIZE as usize == 0 =>
+            {
+                length
+            }
+            _ => return -(Errno::EINVAL as i64),
+        },
+        Err(error) => return lind_errno(error),
+    };
 
     // Lind-IF exec transaction. The image is staged by the execing cage's
     // runtime: switching runtimes on exec is not supported yet.
@@ -382,11 +418,10 @@ extern "C" fn shim_exec_handler(
         let _ = runtime.terminate_cage(staging_id);
         return lind_errno(error);
     }
-    // Consumes the staging cage. Wasm returns 0 once the old image unwinds
-    // (RawPOSIX then performs its exec cleanup); MPK only returns on failure.
+    let commit = Box::new(rawposix::sys_calls::exec_commit(execing_cageid, reservation_length));
     // Errors past the point of no return still return to the old image (see
     // the runtimes).
-    match runtime.apply_staging_cage(staging_id, execing_cageid) {
+    match runtime.apply_staging_cage(staging_id, execing_cageid, commit) {
         Ok(()) => 0,
         Err(error) => lind_errno(error),
     }
@@ -778,6 +813,7 @@ mod memory_dispatch_tests {
             base,
             length,
             WASM_RUNTIME.guest_address_bits().unwrap(),
+            WASM_RUNTIME.syscall_pointer_translation(),
         )
         .unwrap();
         let args = LindInitArgs {
@@ -884,11 +920,11 @@ mod memory_dispatch_tests {
                         reservation as usize
                     },
                 );
-                vmmap.user_addr_bit_width = if runtime == threei_const::RUNTIME_TYPE_WASMTIME {
+                vmmap.set_user_addr_bit_width(if runtime == threei_const::RUNTIME_TYPE_WASMTIME {
                     VmmapBitWidth::Vmmap32Bit
                 } else {
                     VmmapBitWidth::Vmmap64Bit
-                };
+                });
             }
             // A key mismatch means MPK dispatch bypassed the pkey-preserving mapping.
             let key = (mpk_available && runtime == threei_const::RUNTIME_TYPE_MPK)

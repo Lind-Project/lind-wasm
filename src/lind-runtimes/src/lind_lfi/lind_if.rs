@@ -2,20 +2,22 @@
 //!
 //! LFI owns its reservation; guest mappings are coordinated through 3i.
 //! Same-cage pthread clones run in independent host workers with copied LFI
-//! contexts. Fork, staging/exec, signal delivery and LFI grate invocation
-//! remain unsupported. Termination is cooperative at syscall boundaries; it
-//! cannot interrupt a guest spinning without syscalls.
+//! contexts. Fork captures the calling thread at a syscall boundary.
+//! Staging/exec and LFI grate invocation remain unsupported.
+//! Termination is cooperative at syscall boundaries.
 
 use super::*;
 #[path = "bootstrap.rs"]
 mod bootstrap;
+#[path = "signal.rs"]
+mod signal;
 use crate::cage_table::CageTable;
 use crate::unsupported;
 use ::lind_if::{
     AbiDescriptor, CageId, Errno, GuestAddress, HandlerReturn, HostAddress, LindArgVec,
-    LindCloneArgs, LindError, LindHandlerCall, LindInitArgs, LindMmapArgs,
+    LindCloneArgs, LindDuplicateMappingArgs, LindError, LindHandlerCall, LindInitArgs, LindMmapArgs,
     LindMprotectArgs, LindMunmapArgs, LindResult, LindRuntime, LindThreadDuplicateArgs,
-    ThreadDuplicateMode, ThreadId,
+    ThreadDuplicateMode, ThreadId, VmmapCopier,
 };
 use std::{
     cell::RefCell,
@@ -45,6 +47,7 @@ pub struct LfiRuntime {
     cages: CageTable<Mutex<LindLfiCage>>,
     lifecycle: Mutex<()>, //FIXME: Why is this Mutex needed?
     manager: OnceLock<Arc<::lind_if::LindCageManager>>,
+    engine: OnceLock<Arc<LfiEngine>>,
 }
 
 impl LfiRuntime {
@@ -53,6 +56,7 @@ impl LfiRuntime {
             cages: CageTable::new(),
             lifecycle: Mutex::new(()),
             manager: OnceLock::new(),
+            engine: OnceLock::new(),
         }
     }
 
@@ -60,6 +64,112 @@ impl LfiRuntime {
     pub fn register(&'static self) {
         cage::register_runtime(RUNTIME_TYPE_LFI, self);
         ::lind_if::register_core(&cage::CORE);
+    }
+
+    fn duplicate_fork_thread(
+        &self,
+        source_id: CageId,
+        source_thread_id: ThreadId,
+        child_id: CageId,
+        child_thread_id: ThreadId,
+        args: &LindThreadDuplicateArgs,
+    ) -> LindResult<()> {
+        if source_id == child_id
+            || child_thread_id != cage::MAIN_THREAD_ID as ThreadId
+            || args.clone_args.cage_id != source_id
+            || args.parent_result != child_id as i64
+            || args.child_result != 0
+        {
+            return Err(LindError::Other(Errno::EINVAL));
+        }
+        let active = ACTIVE.with(|active| {
+            active.borrow().as_ref()
+                .filter(|active| active.cage_id == source_id && active.thread_id == source_thread_id)
+                .map(|active| active.thread.clone())
+        }).ok_or(LindError::Other(Errno::ESRCH))?;
+        if !active.signal_frames.lock().unwrap().is_empty() {
+            return Err(LindError::Other(Errno::ENOSYS));
+        }
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        let source = self.cages.get(source_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        let destination = self.cages.get(child_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        let parent = source.lock().unwrap();
+        let mut child = destination.lock().unwrap();
+        if !parent.threads.get(&source_thread_id).is_some_and(|thread| Arc::ptr_eq(thread, &active))
+            || !child.threads.is_empty()
+            || active.pending_fork.lock().unwrap().is_some()
+        {
+            return Err(LindError::Other(Errno::EBUSY));
+        }
+        let parent_box = parent.sandbox.as_ptr();
+        let child_box = child.sandbox.as_ptr();
+        let clone_address = sandbox_address(parent_box, args.clone_args.address);
+        let mut clone_args = CloneArgStruct::default();
+        if !unsafe {
+            lfi_box_copyfm_checked(parent_box, (&mut clone_args as *mut CloneArgStruct).cast(),
+                clone_address, size_of::<CloneArgStruct>())
+        } {
+            return Err(LindError::Other(Errno::EFAULT));
+        }
+        if let Some((address, saved)) = active.clone_scratch.lock().unwrap().as_ref() {
+            let address = sandbox_address(child_box, *address as u64);
+            if !unsafe {
+                lfi_box_copyto_checked(child_box, address, saved.as_ptr().cast(), saved.len())
+            } {
+                return Err(LindError::Other(Errno::EFAULT));
+            }
+        }
+        if clone_args.flags & (sysdefs::constants::sys_const::CLONE_VM
+            | sysdefs::constants::sys_const::CLONE_THREAD) != 0
+            || clone_args.stack != 0 || clone_args.stack_size != 0
+            || clone_args.flags & sysdefs::constants::sys_const::CLONE_SETTLS != 0
+        {
+            return Err(LindError::Other(Errno::ENOSYS));
+        }
+        let parent_tid = args.set_parent_tid.map(|address| sandbox_address(parent_box, address));
+        let child_tid = args.set_child_tid.map(|address| sandbox_address(child_box, address));
+        for (sandbox, address) in [(parent_box, parent_tid), (child_box, child_tid)] {
+            if let Some(address) = address {
+                if !range_has_protection(sandbox, address, size_of::<i32>(), LFI_PROT_WRITE) {
+                    return Err(LindError::Other(Errno::EFAULT));
+                }
+            }
+        }
+        let context = unsafe { lfi_cur_ctx() };
+        if context.is_null() || unsafe { lfi_ctx_box(context) } != parent_box {
+            return Err(LindError::Other(Errno::ESRCH));
+        }
+        let child_context = NonNull::new(unsafe { lfi_ctx_duplicate(context, child_box) })
+            .ok_or_else(|| library_error("lfi_ctx_duplicate", Errno::ENOMEM))?;
+        unsafe { (*lfi_ctx_regs(child_context.as_ptr())).rax = args.child_result as u64 };
+        let clear_child_tid =
+            (clone_args.flags & sysdefs::constants::sys_const::CLONE_CHILD_CLEARTID != 0)
+                .then_some(clone_args.child_tid);
+        let thread = LindLfiThread::forked(child_context, clear_child_tid);
+        child.main_thread = Some(child_thread_id);
+        child.threads.insert(child_thread_id, thread.clone());
+        let gate = Arc::new(Barrier::new(2));
+        if let Err(error) = spawn_thread_worker(
+            destination.clone(), thread, child_id, child_thread_id, true, Some(gate.clone()),
+        ) {
+            child.threads.remove(&child_thread_id);
+            child.main_thread = None;
+            eprintln!("[lind-lfi] cannot spawn fork child {child_id}: {error}");
+            return Err(LindError::Other(Errno::EAGAIN));
+        }
+        if let Some(manager) = &child.manager {
+            manager.increment();
+        }
+        let tid = (child_id as i32).to_ne_bytes();
+        for (sandbox, address) in [(parent_box, parent_tid), (child_box, child_tid)] {
+            if let Some(address) = address {
+                if !unsafe { lfi_box_copyto_checked(sandbox, address, tid.as_ptr().cast(), tid.len()) } {
+                    eprintln!("[lind-lfi] fork TID address became inaccessible");
+                }
+            }
+        }
+        *active.pending_fork.lock().unwrap() = Some((child_id, gate));
+        Ok(())
     }
 }
 
@@ -69,15 +179,30 @@ impl Default for LfiRuntime {
     }
 }
 
+struct LfiEngine(NonNull<LFIEngine>);
+
+// LFI serializes engine box reservations internally. The handler is installed
+// before the engine is shared and never changed afterwards.
+unsafe impl Send for LfiEngine {}
+unsafe impl Sync for LfiEngine {}
+
+impl Drop for LfiEngine {
+    fn drop(&mut self) {
+        unsafe { lfi_free(self.0.as_ptr()) }
+    }
+}
+
 struct LindLfiCage {
-    core: NonNull<LFIEngine>,
+    engine: Arc<LfiEngine>,
     sandbox: NonNull<LFIBox>,
+    guest_base: usize,
     first_thread_entry: usize,
     stack_pointer: usize,
     initialized: bool,
     main_thread: Option<ThreadId>, //FIXME: Is this really needed?
     threads: HashMap<ThreadId, Arc<LindLfiThread>>,
     manager: Option<Arc<::lind_if::LindCageManager>>,
+    reports_exit_status: bool,
 }
 
 // After insertion, native handles are accessed under the cage mutex. Drop runs
@@ -88,7 +213,6 @@ impl Drop for LindLfiCage {
     fn drop(&mut self) {
         unsafe {
             lfi_box_free(self.sandbox.as_ptr());
-            lfi_free(self.core.as_ptr());
         }
     }
 }
@@ -98,8 +222,12 @@ struct LindLfiThread {
     entry: usize,
     running: AtomicBool,
     requested_exit_status: Mutex<Option<i32>>,
-    epoch: AtomicU64,
+    epoch: Arc<AtomicU64>,
+    signal_frames: Mutex<Vec<signal::SignalFrame>>,
     clear_child_tid: AtomicU64,
+    resume: bool,
+    pending_fork: Mutex<Option<(CageId, Arc<Barrier>)>>,
+    clone_scratch: Mutex<Option<(usize, [u8; size_of::<CloneArgStruct>()])>>,
 }
 
 impl LindLfiThread {
@@ -113,8 +241,27 @@ impl LindLfiThread {
             entry,
             running: AtomicBool::new(true),
             requested_exit_status: Mutex::new(None),
-            epoch: AtomicU64::new(0),
+            epoch: Arc::new(AtomicU64::new(0)),
+            signal_frames: Mutex::new(Vec::new()),
             clear_child_tid: AtomicU64::new(clear_child_tid.unwrap_or(0)),
+            resume: false,
+            pending_fork: Mutex::new(None),
+            clone_scratch: Mutex::new(None),
+        })
+    }
+
+    fn forked(context: NonNull<LFIContext>, clear_child_tid: Option<GuestAddress>) -> Arc<Self> {
+        Arc::new(Self {
+            context: AtomicPtr::new(context.as_ptr()),
+            entry: 0,
+            running: AtomicBool::new(true),
+            requested_exit_status: Mutex::new(None),
+            epoch: Arc::new(AtomicU64::new(0)),
+            signal_frames: Mutex::new(Vec::new()),
+            clear_child_tid: AtomicU64::new(clear_child_tid.unwrap_or(0)),
+            resume: true,
+            pending_fork: Mutex::new(None),
+            clone_scratch: Mutex::new(None),
         })
     }
 
@@ -123,7 +270,19 @@ impl LindLfiThread {
         // share the control state, and Drop cannot run while the worker holds an Arc.
         let context = NonNull::new(self.context.load(Ordering::Acquire))
             .expect("LFI thread context already consumed");
-        unsafe { lfi_ctx_run(context.as_ptr(), self.entry) }
+        unsafe {
+            if self.resume {
+                let mut status = 0;
+                if lfi_ctx_resume(context.as_ptr(), &mut status) {
+                    status
+                } else {
+                    library_error("lfi_ctx_resume", Errno::EIO);
+                    127
+                }
+            } else {
+                lfi_ctx_run(context.as_ptr(), self.entry)
+            }
+        }
     }
 
     fn release_context(&self) {
@@ -211,8 +370,17 @@ fn range_has_protection(
     true
 }
 
+fn sandbox_address(sandbox: *mut LFIBox, address: u64) -> usize {
+    if address == 0 {
+        0
+    } else {
+        (unsafe { lfi_box_info(sandbox).base }) + (address as usize & u32::MAX as usize)
+    }
+}
+
 enum SyscallOutcome {
     Return(i64),
+    SignalReturn,
     Exit(i32),
 }
 
@@ -238,7 +406,7 @@ extern "C" fn arch_prctl(
             0x1003 => {
                 let tp = unsafe { lfi_ctx_get_tp(ctx) };
                 let copied = unsafe {
-                    lfi_box_copyto_checked(lfi_ctx_box(ctx), address as usize,
+                    lfi_box_copyto_checked(lfi_ctx_box(ctx), sandbox_address(lfi_ctx_box(ctx), address),
                                            (&tp as *const u64).cast(), size_of::<u64>())
                 };
                 if copied { 0 } else { -(libc::EFAULT as i64) }
@@ -283,6 +451,12 @@ fn register_thread_syscalls(cage_id: CageId) -> LindResult<()> {
     Ok(())
 }
 
+fn thread_must_exit(active: &ActiveThread) -> bool {
+    cage::thread_check_killed(active.cage_id, u64::from(active.thread_id))
+        || cage::get_cage(active.cage_id)
+            .is_some_and(|core| core.is_dead.load(Ordering::Acquire))
+}
+
 fn dispatch(ctx: *mut LFIContext) -> SyscallOutcome {
     ACTIVE.with(|active| {
         let active = active.borrow();
@@ -290,13 +464,81 @@ fn dispatch(ctx: *mut LFIContext) -> SyscallOutcome {
         if let Some(status) = *active.thread.requested_exit_status.lock().unwrap() {
             return SyscallOutcome::Exit(status);
         }
-        let (number, mut args) = unsafe {
+        let (mut number, mut args, rsp) = unsafe {
             let regs = &*lfi_ctx_regs(ctx);
             (
                 regs.rax,
                 [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+                regs.rsp,
             )
         };
+        if thread_must_exit(active) {
+            return SyscallOutcome::Exit(signal::exit_status(active.cage_id));
+        }
+        if number == libc::SYS_rt_sigreturn as u64 {
+            return match signal::restore(ctx, active) {
+                Ok(()) => SyscallOutcome::SignalReturn,
+                Err(()) => SyscallOutcome::Exit(signal::fatal(
+                    active.cage_id, active.thread_id, libc::SIGSEGV,
+                )),
+            };
+        }
+        if matches!(number as i64, libc::SYS_fork | libc::SYS_vfork | libc::SYS_clone | libc::SYS_clone3)
+            && !active.thread.signal_frames.lock().unwrap().is_empty()
+        {
+            return SyscallOutcome::Return(-(libc::ENOSYS as i64));
+        }
+        if number == libc::SYS_rt_sigaction as u64 {
+            args[4..].fill(UNUSED_ARG);
+        } else if number == libc::SYS_rt_sigprocmask as u64 {
+            if args[3] != size_of::<u64>() as u64 {
+                return SyscallOutcome::Return(-(libc::EINVAL as i64));
+            }
+            args[3..].fill(UNUSED_ARG);
+        }
+        let native_fork = number == libc::SYS_fork as u64
+            || number == libc::SYS_vfork as u64
+            || (number == libc::SYS_clone as u64
+                && args[0] & sysdefs::constants::sys_const::CLONE_VM == 0);
+        if native_fork {
+            let sandbox = unsafe { lfi_ctx_box(ctx) };
+            let Some(scratch) = (rsp as usize)
+                .checked_sub(128 + size_of::<CloneArgStruct>())
+                .map(|address| address & !15)
+            else {
+                return SyscallOutcome::Return(-(libc::EFAULT as i64));
+            };
+            let mut clone_args = CloneArgStruct::default();
+            if number == libc::SYS_clone as u64 {
+                clone_args.flags = args[0] & !0xff;
+                clone_args.exit_signal = args[0] & 0xff;
+                clone_args.stack = args[1];
+                clone_args.parent_tid = args[2];
+                clone_args.child_tid = args[3];
+                clone_args.tls = args[4];
+            } else {
+                clone_args.exit_signal = libc::SIGCHLD as u64;
+                if number == libc::SYS_vfork as u64 {
+                    clone_args.flags = sysdefs::constants::sys_const::CLONE_VFORK;
+                }
+            }
+            let mut saved = [0; size_of::<CloneArgStruct>()];
+            if !unsafe { lfi_box_copyfm_checked(sandbox, saved.as_mut_ptr().cast(), scratch, saved.len()) } {
+                return SyscallOutcome::Return(-(libc::EFAULT as i64));
+            }
+            if !unsafe {
+                lfi_box_copyto_checked(sandbox, scratch,
+                    (&clone_args as *const CloneArgStruct).cast(), size_of::<CloneArgStruct>())
+            } {
+                if !unsafe { lfi_box_copyto_checked(sandbox, scratch, saved.as_ptr().cast(), saved.len()) } {
+                    eprintln!("[lind-lfi] could not restore partially written native clone scratch");
+                }
+                return SyscallOutcome::Return(-(libc::EFAULT as i64));
+            }
+            *active.thread.clone_scratch.lock().unwrap() = Some((scratch, saved));
+            number = sysdefs::constants::syscall_const::CLONE3_SYSCALL as u64;
+            args = [scratch as u64, u64::from(active.thread_id), 0, 0, 0, 0];
+        }
         // Core's exit handlers require a Lind thread ID as their second argument.
         if number == libc::SYS_exit as u64 || number == libc::SYS_exit_group as u64 {
             args[1] = u64::from(active.thread_id);
@@ -306,6 +548,18 @@ fn dispatch(ctx: *mut LFIContext) -> SyscallOutcome {
             id, number, 0, id, args[0], id, args[1], id, args[2], id, args[3], id, args[4], id,
             args[5], id,
         );
+        if let Some((address, saved)) = active.thread.clone_scratch.lock().unwrap().take() {
+            if !unsafe { lfi_box_copyto_checked(lfi_ctx_box(ctx), address, saved.as_ptr().cast(), saved.len()) } {
+                eprintln!("[lind-lfi] could not restore native clone syscall scratch");
+            }
+        }
+        if let Some((child, gate)) = active.thread.pending_fork.lock().unwrap().take() {
+            gate.wait();
+            cage::vfork_wait(child);
+        }
+        if thread_must_exit(active) {
+            return SyscallOutcome::Exit(signal::exit_status(active.cage_id));
+        }
         match *active.thread.requested_exit_status.lock().unwrap() {
             Some(status) => SyscallOutcome::Exit(status),
             None => SyscallOutcome::Return(result),
@@ -316,11 +570,16 @@ fn dispatch(ctx: *mut LFIContext) -> SyscallOutcome {
 unsafe extern "C" fn syscall_handler(ctx: *mut LFIContext) {
     // All Rust locks, borrows and 3i frames are gone before lfi_ctx_exit
     // transfers control back to the worker without unwinding this frame.
-    match dispatch(ctx) {
-        SyscallOutcome::Return(result) => unsafe {
-            (*lfi_ctx_regs(ctx)).rax = result as u64;
-        },
-        SyscallOutcome::Exit(status) => unsafe { lfi_ctx_exit(ctx, status) },
+    let outcome = dispatch(ctx);
+    if let SyscallOutcome::Exit(status) = outcome {
+        unsafe { lfi_ctx_exit(ctx, status) };
+        return;
+    }
+    if let SyscallOutcome::Return(result) = outcome {
+        unsafe { (*lfi_ctx_regs(ctx)).rax = result as u64 };
+    }
+    if let Some(status) = signal::deliver(ctx) {
+        unsafe { lfi_ctx_exit(ctx, status) };
     }
 }
 
@@ -331,12 +590,14 @@ fn run_thread(
     thread_id: ThreadId,
     is_main_thread: bool,
 ) {
-    cage::lind_signal_init(
+    cage::lind_signal_init_native(
         cage_id,
-        thread.epoch.as_ptr(),
+        thread.epoch.clone(),
         thread_id as i32,
         is_main_thread,
+        false,
     );
+    cage::signal_epoch_refresh_thread(cage_id, u64::from(thread_id));
     ACTIVE.with(|active| {
         *active.borrow_mut() = Some(ActiveThread {
             cage_id,
@@ -347,6 +608,9 @@ fn run_thread(
     let pending = *thread.requested_exit_status.lock().unwrap();
     let status = match pending {
         Some(status) => status,
+        None if cage::thread_check_killed(cage_id, u64::from(thread_id)) => {
+            signal::exit_status(cage_id)
+        }
         None => {
             cage::get_cage(cage_id)
                 .expect("LFI cage disappeared before entry")
@@ -355,6 +619,7 @@ fn run_thread(
         }
     };
     thread.release_context();
+    signal::discard_frames(cage_id, thread_id, &thread);
     ACTIVE.with(|active| {
         let retired = active.borrow_mut().take().unwrap();
         assert_eq!(retired.thread_id, thread_id);
@@ -364,16 +629,17 @@ fn run_thread(
     if address != 0 {
         let cage = state.lock().unwrap();
         let sandbox = cage.sandbox.as_ptr();
+        let local_address = sandbox_address(sandbox, address);
         let zero = 0i32;
         if unsafe {
             lfi_box_copyto_checked(
                 sandbox,
-                address as usize,
+                local_address,
                 (&zero as *const i32).cast(),
                 size_of_val(&zero),
             )
         } {
-            let host_address = unsafe { lfi_box_l2p(sandbox, address as usize) };
+            let host_address = unsafe { lfi_box_l2p(sandbox, local_address) };
             let result = unsafe {
                 libc::syscall(
                     libc::SYS_futex,
@@ -390,10 +656,10 @@ fn run_thread(
             }
         }
     }
-    let manager = {
+    let (manager, reports_exit_status) = {
         let mut cage = state.lock().unwrap();
         cage.threads.remove(&thread_id);
-        cage.manager.clone()
+        (cage.manager.clone(), cage.reports_exit_status)
     };
     if is_main_thread {
         cage::cage_record_exit_status(cage_id, cage::ExitStatus::Exited(status));
@@ -409,7 +675,11 @@ fn run_thread(
                 Some(cage::ExitStatus::Signaled(signal, _)) => 128 + signal,
                 None => status,
             };
-            manager.cage_exited(exit_code);
+            if reports_exit_status {
+                manager.cage_exited(exit_code);
+            } else {
+                manager.child_exited();
+            }
         }
     }
 }
@@ -436,6 +706,94 @@ fn spawn_thread_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    extern "C" fn mark_cage_dead(
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> i64 {
+        cage::cage_record_exit_status(1892, cage::ExitStatus::Exited(37));
+        cage::get_cage(1892)
+            .unwrap()
+            .is_dead
+            .store(true, Ordering::Release);
+        0
+    }
+
+    #[test]
+    fn exiting_cage_stops_threads_at_syscall_boundaries() {
+        const CAGE: u64 = 1892;
+        const SYSCALL: u64 = 10023;
+        cage::add_cage(
+            CAGE,
+            cage::Cage::new(CAGE, CAGE, "/".into(), RUNTIME_TYPE_LFI),
+        );
+        threei::set_cage_runtime(CAGE, RUNTIME_TYPE_LFI);
+        assert_eq!(
+            threei::register_handler(
+                CAGE,
+                CAGE,
+                CAGE,
+                SYSCALL,
+                RUNTIME_TYPE_LFI,
+                RAWPOSIX_CAGEID,
+                mark_cage_dead as *const () as u64,
+                0, 0, 0, 0, 0, 0, 0,
+            ),
+            0
+        );
+        unsafe {
+            let engine = lfi_new(
+                LFIOptions {
+                    pagesize: libc::sysconf(libc::_SC_PAGESIZE) as usize,
+                    boxsize: 1usize << 32,
+                    no_init_sigaltstack: true,
+                    ..Default::default()
+                },
+                1,
+            );
+            assert!(!engine.is_null());
+            let sandbox = lfi_box_new(engine);
+            assert!(!sandbox.is_null());
+            let context = NonNull::new(lfi_ctx_new(sandbox, std::ptr::null_mut())).unwrap();
+            let thread = LindLfiThread::new(context, 0, None);
+            cage::lind_signal_init_native(CAGE, thread.epoch.clone(), 1, true, false);
+            ACTIVE.with(|active| {
+                *active.borrow_mut() = Some(ActiveThread {
+                    cage_id: CAGE,
+                    thread_id: 1,
+                    thread: thread.clone(),
+                });
+            });
+            (*lfi_ctx_regs(context.as_ptr())).rax = SYSCALL;
+            assert!(matches!(
+                dispatch(context.as_ptr()),
+                SyscallOutcome::Exit(37)
+            ));
+            assert!(matches!(
+                dispatch(context.as_ptr()),
+                SyscallOutcome::Exit(37)
+            ));
+            ACTIVE.with(|active| *active.borrow_mut() = None);
+            cage::lind_thread_exit(CAGE, 1);
+            drop(thread);
+            lfi_box_free(sandbox);
+            lfi_free(engine);
+        }
+        threei::handler_table::_rm_cage_from_handler(CAGE);
+        threei::remove_cage_runtime(CAGE);
+        cage::remove_cage(CAGE);
+    }
 
     #[test]
     fn thread_syscalls_use_the_active_lfi_context() {
@@ -554,6 +912,7 @@ impl LindRuntime for LfiRuntime {
         let cage = state.lock().unwrap();
         let address = usize::try_from(address).map_err(|_| LindError::Other(Errno::EFAULT))?;
         let sandbox = cage.sandbox.as_ptr();
+        let address = unsafe { lfi_box_info(sandbox).base } + (address & u32::MAX as usize);
         if !unsafe { lfi_box_ptrvalid(sandbox, address) } {
             return Err(LindError::Other(Errno::EFAULT));
         }
@@ -572,7 +931,7 @@ impl LindRuntime for LfiRuntime {
         if !unsafe { lfi_box_ptrvalid(sandbox, address) } {
             return Err(LindError::Other(Errno::EFAULT));
         }
-        Ok(address as u64)
+        Ok((cage.guest_base + (address - unsafe { lfi_box_info(sandbox).base })) as u64)
     }
 
     fn get_cage_abi(&self, cage_id: CageId) -> LindResult<AbiDescriptor> {
@@ -588,6 +947,10 @@ impl LindRuntime for LfiRuntime {
 
     fn guest_address_bits(&self) -> LindResult<u8> {
         Ok(64)
+    }
+
+    fn syscall_pointer_translation(&self) -> Option<::lind_if::SyscallPointerTranslation> {
+        Some(::lind_if::SyscallPointerTranslation::Low32Offset)
     }
 
     fn init_cage(
@@ -764,11 +1127,73 @@ impl LindRuntime for LfiRuntime {
         Ok(())
     }
 
-    fn apply_staging_cage(&self, _staging_id: CageId, _target_id: CageId) -> LindResult<()> {
+    fn apply_staging_cage(
+        &self,
+        _staging_id: CageId,
+        _target_id: CageId,
+        _commit: ::lind_if::ExecCommit,
+    ) -> LindResult<()> {
         unsupported()
     }
-    fn duplicate_cage(&self, _cage_id: CageId, _new_id: CageId) -> LindResult<()> {
-        unsupported()
+    fn duplicate_cage(
+        &self,
+        cage_id: CageId,
+        new_id: CageId,
+        copier: Arc<dyn VmmapCopier>,
+    ) -> LindResult<()> {
+        // FIXME: Exclude host-side writes while LFI snapshots the source.
+        if cage_id == new_id || new_id >= sysdefs::constants::lind_platform_const::MAX_CAGEID as u64 {
+            return Err(LindError::Other(Errno::EINVAL));
+        }
+        let active = ACTIVE.with(|active| {
+            active.borrow().as_ref()
+                .filter(|active| active.cage_id == cage_id)
+                .map(|active| (active.thread_id, active.thread.clone()))
+        }).ok_or(LindError::Other(Errno::ESRCH))?;
+        if !active.1.signal_frames.lock().unwrap().is_empty() {
+            return Err(LindError::Other(Errno::ENOSYS));
+        }
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        if threei::get_cage_runtime(new_id).is_some() {
+            return Err(LindError::Other(Errno::EBUSY));
+        }
+        let state = self.cages.get(cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        let destination = self.cages.get(new_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        let parent = state.lock().unwrap();
+        let child = destination.lock().unwrap();
+        if !parent.threads.get(&active.0).is_some_and(|thread| Arc::ptr_eq(thread, &active.1))
+            || child.initialized
+            || !child.threads.is_empty()
+            || !Arc::ptr_eq(&parent.engine, &child.engine)
+        {
+            return Err(LindError::Other(Errno::EBUSY));
+        }
+        let context = unsafe { lfi_cur_ctx() };
+        if context.is_null() || unsafe { lfi_ctx_box(context) } != parent.sandbox.as_ptr() {
+            return Err(LindError::Other(Errno::ESRCH));
+        }
+        unsafe {
+            let sandbox = child.sandbox;
+            let memfd = crate::memory::snapshot_mem_fd().map_err(|error| {
+                eprintln!("[lind-lfi] cannot open process memory for fork: {error}");
+                LindError::Other(Errno::EIO)
+            })?;
+            if !lfi_box_duplicate_state_into(parent.sandbox.as_ptr(), sandbox.as_ptr(), memfd) {
+                return Err(library_error("lfi_box_duplicate_state_into", Errno::ENOMEM));
+            }
+        }
+        let guest_base = parent.guest_base;
+        let manager = parent.manager.clone();
+        drop(child);
+        drop(parent);
+        copier.copy()?;
+        let mut child = destination.lock().unwrap();
+        child.guest_base = guest_base;
+        child.initialized = true;
+        child.manager = manager;
+        child.reports_exit_status = false;
+        threei::set_cage_runtime(new_id, RUNTIME_TYPE_LFI);
+        Ok(())
     }
     fn duplicate_thread(
         &self,
@@ -778,6 +1203,13 @@ impl LindRuntime for LfiRuntime {
         new_thread_id: ThreadId,
         args: &LindThreadDuplicateArgs,
     ) -> LindResult<()> {
+        // FIXME: LFI context duplication resumes a syscall return only; it
+        // cannot capture an arbitrary asynchronously interrupted thread.
+        if args.mode == ThreadDuplicateMode::SyscallFork {
+            return self.duplicate_fork_thread(
+                source_cage_id, source_thread_id, destination_cage_id, new_thread_id, args,
+            );
+        }
         if args.mode != ThreadDuplicateMode::PthreadClone {
             return unsupported();
         }
@@ -804,6 +1236,9 @@ impl LindRuntime for LfiRuntime {
                 .map(|active| active.thread.clone())
         });
         let active_thread = active_thread.ok_or(LindError::Other(Errno::ESRCH))?;
+        if !active_thread.signal_frames.lock().unwrap().is_empty() {
+            return Err(LindError::Other(Errno::ENOSYS));
+        }
         let _lifecycle = self.lifecycle.lock().unwrap();
         let core = cage::get_cage(source_cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
         if core.is_dead.load(Ordering::Acquire) {
@@ -827,45 +1262,25 @@ impl LindRuntime for LfiRuntime {
         }
 
         let sandbox = cage.sandbox.as_ptr();
-        let clone_arg_address = usize::try_from(args.clone_args.address)
-            .map_err(|_| LindError::Other(Errno::EFAULT))?;
-        let clone_arg_address = unsafe {
-            if range_has_protection(
-                sandbox,
-                clone_arg_address,
-                size_of::<CloneArgStruct>(),
-                LFI_PROT_READ,
-            ) {
-                clone_arg_address
-            } else {
-                lfi_box_p2l(sandbox, clone_arg_address)
-            }
-        };
-        if !range_has_protection(
-            sandbox,
-            clone_arg_address,
-            size_of::<CloneArgStruct>(),
-            LFI_PROT_READ,
-        ) {
-            eprintln!("[lind-lfi] invalid clone argument memory at {clone_arg_address:#x}");
-            return Err(LindError::Other(Errno::EFAULT));
-        }
+        let clone_arg_address = sandbox_address(sandbox, args.clone_args.address);
         let mut clone_args = CloneArgStruct::default();
-        unsafe {
-            lfi_box_copyfm(
+        if !unsafe {
+            lfi_box_copyfm_checked(
                 sandbox,
                 (&mut clone_args as *mut CloneArgStruct).cast(),
                 clone_arg_address,
                 size_of::<CloneArgStruct>(),
-            );
+            )
+        } {
+            eprintln!("[lind-lfi] invalid clone argument memory at {clone_arg_address:#x}");
+            return Err(LindError::Other(Errno::EFAULT));
         }
         let required =
             sysdefs::constants::sys_const::CLONE_VM | sysdefs::constants::sys_const::CLONE_THREAD;
         if clone_args.flags & required != required || clone_args.stack_size == 0 {
             return Err(LindError::Other(Errno::EINVAL));
         }
-        let stack =
-            usize::try_from(clone_args.stack).map_err(|_| LindError::Other(Errno::EFAULT))?;
+        let stack = sandbox_address(sandbox, clone_args.stack);
         let stack_size =
             usize::try_from(clone_args.stack_size).map_err(|_| LindError::Other(Errno::EFAULT))?;
         let stack_start = stack
@@ -885,7 +1300,7 @@ impl LindRuntime for LfiRuntime {
             && clone_args.tls != 0
             && !range_has_protection(
                 sandbox,
-                usize::try_from(clone_args.tls).map_err(|_| LindError::Other(Errno::EFAULT))?,
+                sandbox_address(sandbox, clone_args.tls),
                 1,
                 LFI_PROT_READ,
             )
@@ -910,7 +1325,7 @@ impl LindRuntime for LfiRuntime {
             (*lfi_ctx_regs(child_ctx.as_ptr())).rax = 0;
             (*lfi_ctx_regs(child_ctx.as_ptr())).rsp = stack as u64;
             let tls = if set_tls {
-                clone_args.tls
+                sandbox_address(sandbox, clone_args.tls) as u64
             } else {
                 lfi_ctx_get_tp(parent_ctx.as_ptr())
             };
@@ -946,7 +1361,7 @@ impl LindRuntime for LfiRuntime {
             unsafe {
                 lfi_box_copyto_checked(
                     sandbox,
-                    address as usize,
+                    sandbox_address(sandbox, address),
                     tid.as_ptr().cast(),
                     size_of_val(&tid),
                 );
@@ -955,8 +1370,15 @@ impl LindRuntime for LfiRuntime {
         start_gate.wait();
         Ok(())
     }
-    fn notify_signal(&self, _cage_id: CageId, _thread: ThreadId) -> LindResult<()> {
-        unsupported()
+    fn notify_signal(&self, cage_id: CageId, thread: ThreadId) -> LindResult<()> {
+        if self.cages.get(cage_id).is_none() {
+            return Err(LindError::Other(Errno::ESRCH));
+        }
+        // The embedding process may not have installed a SIGUSR2 handler.
+        // Core's epoch wakeup covers its condition-variable waits; other host
+        // calls remain blocked until they return independently.
+        cage::signal_epoch_refresh_thread(cage_id, u64::from(thread));
+        Ok(())
     }
     fn run_handler(&self, _cage_id: CageId, _call: &LindHandlerCall) -> LindResult<HandlerReturn> {
         unsupported()
@@ -979,36 +1401,41 @@ impl LindRuntime for LfiRuntime {
                 return Err(LindError::Other(Errno::EIO));
             }
             unsafe {
-                let core = NonNull::new(lfi_new(
-                    LFIOptions {
-                        pagesize: pagesize as usize,
-                        boxsize: args.length as usize,
-                        ..Default::default()
-                    },
-                    1,
-                ))
-                .ok_or_else(|| library_error("lfi_new", Errno::ENOMEM))?;
-                let sandbox = match NonNull::new(lfi_box_new(core.as_ptr())) {
-                    Some(sandbox) => sandbox,
-                    None => {
-                        let error = library_error("lfi_box_new", Errno::ENOMEM);
-                        lfi_free(core.as_ptr());
-                        return Err(error);
-                    }
+                let engine = if let Some(engine) = self.engine.get() {
+                    engine.clone()
+                } else {
+                    let core = NonNull::new(lfi_new(
+                        LFIOptions {
+                            pagesize: pagesize as usize,
+                            boxsize: args.length as usize,
+                            ..Default::default()
+                        },
+                        0,
+                    ))
+                    .ok_or_else(|| library_error("lfi_new", Errno::ENOMEM))?;
+                    lfi_sys_handler(core.as_ptr(), Some(syscall_handler));
+                    let engine = Arc::new(LfiEngine(core));
+                    self.engine.set(engine.clone()).unwrap_or_else(|_| {
+                        unreachable!("LFI lifecycle lock serializes engine initialization")
+                    });
+                    engine
                 };
-                lfi_sys_handler(core.as_ptr(), Some(syscall_handler));
+                let sandbox = NonNull::new(lfi_box_new(engine.0.as_ptr()))
+                    .ok_or_else(|| library_error("lfi_box_new", Errno::ENOMEM))?;
                 let base = lfi_box_info(sandbox.as_ptr()).base;
                 self.cages.insert(
                     cage_id,
                     Mutex::new(LindLfiCage {
-                        core,
+                        engine,
                         sandbox,
+                        guest_base: base,
                         first_thread_entry: 0,
                         stack_pointer: 0,
                         initialized: false,
                         main_thread: None,
                         threads: HashMap::new(),
                         manager: self.manager.get().cloned(),
+                        reports_exit_status: true,
                     }),
                 );
                 return Ok(base as u64);
@@ -1016,9 +1443,6 @@ impl LindRuntime for LfiRuntime {
         }
         if args.prot & !(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) != 0 {
             return Err(LindError::Other(Errno::EINVAL));
-        }
-        if args.flags & libc::MAP_SHARED != 0 {
-            return Err(LindError::Other(Errno::ENOSYS));
         }
         // A failed executable MAP_FIXED verification can destroy the mapping
         // it replaces. Require a separate verified mprotect instead.
@@ -1063,7 +1487,11 @@ impl LindRuntime for LfiRuntime {
                 break;
             }
         }
-        let flags = LFI_MAP_PRIVATE
+        let flags = if args.flags & libc::MAP_SHARED != 0 {
+            LFI_MAP_SHARED
+        } else {
+            LFI_MAP_PRIVATE
+        }
             | if args.flags & libc::MAP_ANONYMOUS != 0 {
                 LFI_MAP_ANONYMOUS
             } else {
@@ -1173,6 +1601,39 @@ impl LindRuntime for LfiRuntime {
         if result != 0 {
             eprintln!("[lind-lfi] lfi_box_munmap_unpinned failed: {result}");
             return Err(LindError::Other(Errno::EINVAL));
+        }
+        Ok(())
+    }
+
+    fn do_duplicate_mapping(&self, args: &LindDuplicateMappingArgs) -> LindResult<()> {
+        let source = self.cages.get(args.source_cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        let destination = self.cages.get(args.destination_cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        let source = source.lock().unwrap();
+        let destination = destination.lock().unwrap();
+        let source_box = source.sandbox.as_ptr();
+        let destination_box = destination.sandbox.as_ptr();
+        let info = unsafe { lfi_box_info(source_box) };
+        let child_info = unsafe { lfi_box_info(destination_box) };
+        let address = usize::try_from(args.source_address).map_err(|_| LindError::Other(Errno::EINVAL))?;
+        let length = usize::try_from(args.length).map_err(|_| LindError::Other(Errno::EINVAL))?;
+        let offset = address.checked_sub(info.base).ok_or(LindError::Other(Errno::EINVAL))?;
+        if child_info.base.checked_add(offset) != usize::try_from(args.destination_address).ok() {
+            return Err(LindError::Other(Errno::EINVAL));
+        }
+        if args.flags & MAP_RUNTIME as i32 != 0
+            && args.prot == libc::PROT_NONE
+            && ((address == info.base && length == info.min - info.base)
+                || (address == info.max && length == info.base + info.size - info.max))
+        {
+            return Ok(());
+        }
+        let logical = unsafe { lfi_box_p2l(source_box, address) };
+        let memfd = crate::memory::snapshot_mem_fd().map_err(|error| {
+            eprintln!("[lind-lfi] cannot open process memory for fork: {error}");
+            LindError::Other(Errno::EIO)
+        })?;
+        if !unsafe { lfi_box_duplicate_mapping(source_box, destination_box, logical, length, memfd) } {
+            return Err(library_error("lfi_box_duplicate_mapping", Errno::EIO));
         }
         Ok(())
     }

@@ -107,13 +107,12 @@ pub fn signal_handler<
     loop {
         let signal = cage::signal::lind_get_first_signal(cageid);
         if signal.is_none() {
+            cage::signal::signal_epoch_reset_if_no_pending(cageid);
             break;
         }
 
         // if this is the last pending (unblocked) signal in list, we should reset epoch
-        if cage::signal::lind_check_no_pending_signal(cageid) {
-            cage::signal::signal_epoch_reset(cageid);
-        }
+        cage::signal::signal_epoch_reset_if_no_pending(cageid);
 
         let (signo, signal_handler, restorer) = signal.unwrap();
         if signal_handler == SIG_DFL as u64 {

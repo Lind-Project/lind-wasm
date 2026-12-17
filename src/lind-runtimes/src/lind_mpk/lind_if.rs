@@ -13,12 +13,13 @@ use super::pkeys;
 use super::RuntimeInfo::{InitialMpkState, MpkCage, insert_mpk_cage, mpk_cage, remove_mpk_cage};
 use super::syscalls::{defer_thread_exit, mpk_clone, release_cage_runtime};
 use crate::staging::StagingTable;
+use crate::cage_table::CageTable;
 use crate::{memory, signal, unsupported};
 use lind_if::{
     AbiDescriptor, CageId, ConstLocalBuffer, Errno, GuestAddress, HandlerReturn, HostAddress,
     LindAbiConversion, LindArgVec, LindCloneArgs, LindError, LindHandlerCall, LindInitArgs,
-    LindIovecAccess, LindMmapArgs, LindMprotectArgs, LindMunmapArgs, LindResult, LindRuntime,
-    LindThreadDuplicateArgs, LocalBuffer, ThreadDuplicateMode, ThreadId, UserPtr,
+    LindDuplicateMappingArgs, LindIovecAccess, LindMmapArgs, LindMprotectArgs, LindMunmapArgs, LindResult, LindRuntime,
+    LindThreadDuplicateArgs, LocalBuffer, ThreadDuplicateMode, ThreadId, UserPtr, VmmapCopier,
 };
 use std::sync::{Arc, mpsc};
 use sysdefs::constants::fs_const::MAP_RUNTIME;
@@ -29,6 +30,7 @@ use wasmtime_lind_multi_process::THREAD_START_ID;
 /// Exec images prepared by `init_cage` until `apply_staging_cage` replaces the
 /// target's image with them.
 static STAGED_EXECS: StagingTable<PreparedMpkExec> = StagingTable::new();
+static PENDING_FORKS: CageTable<Arc<dyn VmmapCopier>> = CageTable::new();
 fn remove_cage(cage_id: CageId, entry: &Arc<MpkCage>) -> LindResult<()> {
     if remove_mpk_cage(cage_id, entry) {
         Ok(())
@@ -139,12 +141,13 @@ impl LindRuntime for MpkRuntime {
         unsupported()
     }
 
-    fn get_cage_abi(&self, _cage_id: CageId) -> LindResult<AbiDescriptor> {
-        unsupported()
+    fn get_cage_abi(&self, cage_id: CageId) -> LindResult<AbiDescriptor> {
+        cage::get_cage(cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        Ok(AbiDescriptor::LinuxX86_64)
     }
 
     fn reservation_size(&self) -> LindResult<u64> {
-        Ok(super::MPK_MEMORY_SIZE as u64)
+        Ok(super::CAGE_RESERVATION_SIZE as u64)
     }
 
     fn guest_address_bits(&self) -> LindResult<u8> {
@@ -207,7 +210,12 @@ impl LindRuntime for MpkRuntime {
         STAGED_EXECS.insert(cage_id, image)
     }
 
-    fn apply_staging_cage(&self, staging_id: CageId, target_cage_id: CageId) -> LindResult<()> {
+    fn apply_staging_cage(
+        &self,
+        staging_id: CageId,
+        target_cage_id: CageId,
+        commit: ::lind_if::ExecCommit,
+    ) -> LindResult<()> {
         let staged = STAGED_EXECS
             .take(staging_id)
             .ok_or(LindError::Other(Errno::EINVAL))?;
@@ -226,7 +234,7 @@ impl LindRuntime for MpkRuntime {
         // 1. Load ld.so and the program into a fresh reservation before
         //    tearing down the old namespace, so these failures return here.
         // 2. Terminate the cage on any later failure instead of returning.
-        match exec_mpk_internal(target_cage_id, staged.image) {
+        match exec_mpk_internal(target_cage_id, staged.image, commit) {
             Ok(_) => Ok(()),
             Err(error) => {
                 eprintln!("[lind-mpk] exec failed: {error:#}");
@@ -235,21 +243,20 @@ impl LindRuntime for MpkRuntime {
         }
     }
 
-    fn duplicate_cage(&self, cage_id: CageId, new_cage_id: CageId) -> LindResult<()> {
+    fn duplicate_cage(&self, cage_id: CageId, new_cage_id: CageId, copier: Arc<dyn VmmapCopier>) -> LindResult<()> {
         if cage_id == new_cage_id {
             return Err(LindError::Other(Errno::EINVAL));
         }
-        // `gs_fork` still duplicates the cage-level state (address-space
-        // copy, child MPK cage state, context stack) together with the thread
-        // in `duplicate_thread`, because it copies memory at the selected
-        // thread's capture point.
-        // TODO: split `gs_fork` so the reservation, MPK cage state, and
-        // registry entry for `new_cage_id` are created here and only the
-        // capture and memory snapshot remain in `duplicate_thread`.
-        Ok(())
+        let entry = mpk_cage(new_cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        if !matches!(*entry.lifecycle.read().unwrap(), InitialMpkState::Reserved(_)) {
+            return Err(LindError::Other(Errno::EBUSY));
+        }
+        PENDING_FORKS.insert_if_absent(new_cage_id, Arc::new(copier))
+            .map_err(|_| LindError::Other(Errno::EBUSY))
     }
 
     fn terminate_cage(&self, cage_id: CageId) -> LindResult<()> {
+        PENDING_FORKS.remove(cage_id);
         // A staging cage only holds its copied arguments.
         if STAGED_EXECS.take(cage_id).is_some() {
             return Ok(());
@@ -365,6 +372,12 @@ impl LindRuntime for MpkRuntime {
         // The parent continuation returns through the calling handlers, where
         // Core returns `parent_result`. Children resume at the guest syscall
         // entry with `child_result` and do not return here.
+        let copier = if child_cageid != 0 {
+            Some(PENDING_FORKS.remove(child_cageid)
+                .ok_or(LindError::Other(Errno::ENOENT))?.as_ref().clone())
+        } else {
+            None
+        };
         let ret = mpk_clone(
             args.clone_args.address,
             args.clone_args.cage_id,
@@ -372,6 +385,7 @@ impl LindRuntime for MpkRuntime {
             child_cageid,
             new_thread_id,
             args.child_result,
+            copier,
         );
         if ret < 0 {
             return Err(LindError::from_errno_return(ret));
@@ -487,6 +501,23 @@ impl LindRuntime for MpkRuntime {
 
     fn do_munmap(&self, _cage_id: CageId, args: &LindMunmapArgs) -> LindResult<()> {
         memory::munmap(args)
+    }
+
+    fn do_duplicate_mapping(&self, args: &LindDuplicateMappingArgs) -> LindResult<()> {
+        let key = pkeys::key_for_addr(args.destination_address as usize)
+            .ok_or(LindError::Other(Errno::EINVAL))?;
+        memory::duplicate_host_mapping(
+            args,
+            |mapping| self.do_mmap(args.destination_cage_id, mapping, false),
+            |address, length, prot| {
+                pkeys::tag(address as usize, length as usize, prot, key).map_err(|error| {
+                    eprintln!("[lind-mpk] failed to tag fork mapping: {error}");
+                    LindError::Other(error.raw_os_error()
+                        .and_then(|code| Errno::from_discriminant(code).ok())
+                        .unwrap_or(Errno::EIO))
+                })
+            },
+        )
     }
 }
 

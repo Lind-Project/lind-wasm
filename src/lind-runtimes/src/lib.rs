@@ -20,6 +20,11 @@ mod staging;
 
 use lind_if::{Errno, LindError, LindResult};
 
+/// Open the process-memory snapshot descriptor before entering a chroot.
+pub fn prepare_memory_snapshot() -> std::io::Result<()> {
+    memory::snapshot_mem_fd().map(|_| ())
+}
+
 pub fn unsupported<T>() -> LindResult<T> {
     Err(LindError::Other(Errno::ENOSYS))
 }

@@ -19,6 +19,14 @@ pub type RuntimeId = u64;
 
 pub type LindResult<T> = Result<T, LindError>;
 
+/// How guest syscall pointer arguments are translated to host addresses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyscallPointerTranslation {
+    AlreadyHost,
+    GuestBaseOffset,
+    Low32Offset,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum LindError {
     MemoryFault(MemoryFaultInfo),
@@ -227,6 +235,26 @@ pub struct LindMunmapArgs {
     pub length: u64,
 }
 
+/// One mapping to duplicate into a reserved child address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LindDuplicateMappingArgs {
+    pub source_cage_id: CageId,
+    pub source_address: HostAddress,
+    pub destination_cage_id: CageId,
+    pub destination_address: HostAddress,
+    pub length: u64,
+    pub prot: i32,
+    pub flags: i32,
+}
+
+/// Core-owned fork memory snapshot. Call once at the runtime's capture point.
+pub trait VmmapCopier: Send + Sync {
+    fn copy(&self) -> LindResult<()>;
+}
+
+/// Core-owned exec cleanup, consumed once the old image cannot be resumed.
+pub type ExecCommit = Box<dyn FnOnce() + Send + Sync + 'static>;
+
 /// The Lind-to-runtime boundary. Memory operations are wired through the
 /// temporary 3i shims; the remaining operations are still provisional.
 pub trait LindRuntime: Send + Sync {
@@ -258,6 +286,11 @@ pub trait LindRuntime: Send + Sync {
     /// Width of guest pointers used by the runtime (32 or 64 bits).
     fn guest_address_bits(&self) -> LindResult<u8>;
 
+    /// Overrides the default syscall pointer convention for the guest width.
+    fn syscall_pointer_translation(&self) -> Option<SyscallPointerTranslation> {
+        None
+    }
+
     /// Prepare an image without creating a thread. For initial cages, Core
     /// reserves memory and initializes its vmmap before this call.
     fn init_cage(
@@ -268,13 +301,27 @@ pub trait LindRuntime: Send + Sync {
         is_staging: bool,
     ) -> LindResult<()>;
 
-    /// Exec-only replacement. The representation of errors after the point of
-    /// no return remains unresolved in the draft.
-    fn apply_staging_cage(&self, staging_id: CageId, target_cage_id: CageId) -> LindResult<()>;
+    /// Exec-only replacement. Invoke `commit` exactly once after the old
+    /// image can no longer resume and before the replacement starts; drop it
+    /// without invoking it if replacement fails before that point.
+    /// The representation of errors after the point of no return remains
+    /// unresolved in the draft.
+    fn apply_staging_cage(
+        &self,
+        staging_id: CageId,
+        target_cage_id: CageId,
+        commit: ExecCommit,
+    ) -> LindResult<()>;
 
-    /// Duplicate cage state without creating a thread. Materialization may be
-    /// deferred until the scheduling point described in Lind-IF section 5.
-    fn duplicate_cage(&self, cage_id: CageId, new_cage_id: CageId) -> LindResult<()>;
+    /// Request cage-state duplication without creating a thread. Core has
+    /// reserved the child's address space; construction may be deferred until
+    /// the scheduling point described in Lind-IF section 5.
+    fn duplicate_cage(
+        &self,
+        cage_id: CageId,
+        new_cage_id: CageId,
+        vmmap_copier: std::sync::Arc<dyn VmmapCopier>,
+    ) -> LindResult<()>;
 
     /// Tear down cage execution and runtime metadata synchronously.
     fn terminate_cage(&self, cage_id: CageId) -> LindResult<()>;
@@ -326,6 +373,8 @@ pub trait LindRuntime: Send + Sync {
     /// Non-reservation requests may carry Lind's `MAP_RUNTIME` flag when
     /// dispatched by RawPOSIX during cage initialization. The runtime must
     /// consume or strip this internal flag before invoking host mapping APIs.
+    /// Core treats the range as opaque: the runtime may change its host
+    /// mappings and protections and must duplicate its contents during fork.
     fn do_mmap(
         &self,
         cage_id: CageId,
@@ -338,6 +387,11 @@ pub trait LindRuntime: Send + Sync {
     /// Release host pages. Callers that must retain a cage reservation remap
     /// the range with `PROT_NONE` through `do_mmap` instead.
     fn do_munmap(&self, cage_id: CageId, args: &LindMunmapArgs) -> LindResult<()>;
+
+    /// Duplicate a mapped range without consulting Core's Vmmap. The caller
+    /// holds the source Vmmap lock and discards the destination on failure.
+    /// Runtime-managed (`MAP_RUNTIME`) entries are not passed to this hook.
+    fn do_duplicate_mapping(&self, args: &LindDuplicateMappingArgs) -> LindResult<()>;
 }
 
 /// The runtime-to-Core lifecycle services (Lind-IF section 8). Core registers

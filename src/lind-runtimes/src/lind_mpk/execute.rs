@@ -15,14 +15,14 @@ use crate::lind_mpk::syscalls::{
     register_mmap_syscall_handler, register_set_tid_address_syscall_handler,
 };
 use anyhow::{Context, bail};
-use cage::{VmmapBitWidth, get_cage, lind_signal_init};
+use cage::{VmmapBitWidth, get_cage, lind_signal_init_native};
 use libc::{c_char, c_int, c_ulong, c_void};
 use std::arch::asm;
 use std::env;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use sysdefs::constants::fs_const::PAGESHIFT;
-use sysdefs::constants::syscall_const::{CLONE3_SYSCALL, EXEC_SYSCALL, EXIT_SYSCALL};
+use sysdefs::constants::fs_const::{MAP_RUNTIME, PAGESHIFT};
+use sysdefs::constants::syscall_const::{CLONE3_SYSCALL, EXEC_SYSCALL, EXIT_SYSCALL, MMAP_SYSCALL};
 use typemap::datatype_conversion::sc_convert_ptr_to_host;
 use wasmtime_lind_multi_process::THREAD_START_ID;
 /// Minimal reproduction of the `link_map` struct from `<link.h>`.
@@ -62,6 +62,26 @@ const RTLD_DI_LINKMAP: c_int = 2;
 pub(super) use super::MPK_MEMORY_SIZE;
 pub(crate) const MPK_HEAP_START_OFFSET: usize = 3 * 1024 * 1024 * 1024;
 const MPK_MEMORY_ALIGNMENT: usize = 1024 * 1024 * 1024;
+
+pub(super) fn register_stack_arena(cage_id: u64, base: usize) -> anyhow::Result<()> {
+    let address = base.checked_add(MPK_MEMORY_SIZE)
+        .ok_or_else(|| anyhow::anyhow!("MPK stack arena address overflow"))?;
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | MAP_RUNTIME as i32;
+    let result = threei::make_syscall(
+        cage_id, MMAP_SYSCALL as u64, 0, cage_id,
+        address as u64, cage_id,
+        GS_FORK_ARENA_SIZE as u64, cage_id,
+        libc::PROT_NONE as u64, cage_id,
+        flags as u64, cage_id,
+        u64::MAX, cage_id,
+        0, cage_id,
+    );
+    if result < 0 {
+        anyhow::bail!("registering MPK stack arena failed: errno {}", -result);
+    }
+    anyhow::ensure!(result as usize == address, "MPK stack arena mapped at unexpected address");
+    Ok(())
+}
 
 /// Reserves `CAGE_RESERVATION_SIZE` bytes, 1 GiB aligned: `MPK_MEMORY_SIZE`
 /// bytes of read/write cage memory followed by the `PROT_NONE` arena that
@@ -170,10 +190,6 @@ const SUPERVISOR_STACK_GUARD: usize = 4096; // one guard page
 // Not always exported by the libc crate, so defined explicitly.
 const ARCH_SET_GS: c_int = 0x1001;
 const ARCH_GET_FS: c_int = 0x1003;
-
-// MPK has no Wasmtime epoch handler, so lind_signal_init receives a pointer to
-// this static zero, matching the disable_signals behaviour used in wasmtime.
-static MPK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Allocates and initializes the per-thread context stack (see
 /// `allocate_context_pages`), then installs the GS base for the calling thread.
@@ -851,7 +867,11 @@ pub(crate) fn prepare_mpk_exec(
 
 /// Second half of MPK exec: tears down the cage's old namespace and memory
 /// and jumps into the prepared program. Does not return on success.
-pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyhow::Result<i32> {
+pub(crate) fn exec_mpk_internal(
+    cage_id: u64,
+    prepared: PreparedMpkExec,
+    commit: lind_if::ExecCommit,
+) -> anyhow::Result<i32> {
     mpk_debug(format!("exec_mpk_internal for cage {}", cage_id));
     let PreparedMpkExec {
         so_path,
@@ -939,11 +959,7 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
         }
     }
 
-    // The old image is gone; reset the runtime-independent cage state
-    // (close-on-exec fds, signal handlers, threads) as Wasm does once its old
-    // image unwound. Without this, CLOEXEC fds survive exec, e.g. git's
-    // run-command notifier pipe, so the parent blocks forever.
-    rawposix::sys_calls::exec_reset_cage_state(cage_id);
+    commit();
 
     // Step 5: Reuse this thread's supervisor stack and context stack, or set
     // them up if the thread has none yet. The MpkThreadInfo is registered in
@@ -1000,8 +1016,8 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
         ));
     }
 
-    // Step 6: Map fresh 4 GB for the new program and initialize vmmap.
-    mpk_debug("mapping 4 GB cage memory for new program with MAP_NORESERVE");
+    // Step 6: Reserve the guest address space and stack arena.
+    mpk_debug("reserving MPK cage memory and stack arena");
     let memory_base = mmap_aligned_cage_memory()?;
     mpk_debug(format!("new cage memory mapped at {memory_base:p}"));
     let heap_start_page = MPK_HEAP_START_OFFSET >> PAGESHIFT;
@@ -1012,6 +1028,11 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
         Some(heap_start_page),
         VmmapBitWidth::Vmmap64Bit,
     );
+    if let Err(error) = register_stack_arena(cage_id, memory_base as usize) {
+        crate::lind_mpk::pkeys::release_reservation(memory_base as usize);
+        unsafe { libc::munmap(memory_base, CAGE_RESERVATION_SIZE) };
+        return Err(error);
+    }
 
     // Step 7: Load custom ld.so + target binary into cage vmmap.
     let loaded = {
@@ -1074,13 +1095,14 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
         cage_id, new_os_tid
     ));
 
-    let epoch_pointer: *mut u64 = MPK_EPOCH.as_ptr();
-    lind_signal_init(
+    lind_signal_init_native(
         cage_id,
-        epoch_pointer,
+        Arc::new(AtomicU64::new(0)),
         THREAD_START_ID, //this is the first thread of the new cage
         true,            /* this is the main thread */
+        true,            /* MPK installs the host SIGUSR2 handler */
     );
+    cage::signal_may_trigger(cage_id);
     mpk_debug(format!(
         "initialized lind signal handling for cage {}",
         cage_id
@@ -1113,6 +1135,18 @@ pub(crate) fn exec_mpk_internal(cage_id: u64, prepared: PreparedMpkExec) -> anyh
     threei::abandon_grate_dispatches();
 
     cage.finish_initialization();
+    // Grate callbacks during exec can reuse contexts[1] for the grate. The
+    // new image's first syscall must instead enter on the supervisor stack
+    // with this host thread's TLS.
+    let supervisor_fs: usize;
+    unsafe {
+        std::arch::asm!("rdfsbase {}", out(reg) supervisor_fs, options(nostack, preserves_flags));
+        (*thread_info.gs_data).contexts[1] = MPKSupervisorContext {
+            rsp: (thread_info.supervisor_stack_base + thread_info.supervisor_stack_size) as u64,
+            fs_base: supervisor_fs,
+            ..Default::default()
+        };
+    }
     jmp_into_cage_prepared_gs_naked(loaded.ldso_entrypoint);
     unreachable!("jmp_into_cage_prepared_gs_naked returned unexpectedly");
 }
@@ -1154,6 +1188,10 @@ impl InitialMpkReservation {
     pub(crate) fn base(&self) -> usize {
         self.0.load(Ordering::Acquire)
     }
+
+    pub(crate) fn take(&self) -> usize {
+        self.0.swap(0, Ordering::AcqRel)
+    }
 }
 
 impl Drop for InitialMpkReservation {
@@ -1190,6 +1228,7 @@ pub(crate) fn prepare_initial_mpk(
         .to_owned();
 
     let cage = get_cage(cage_id).ok_or_else(|| anyhow::anyhow!("cage {} not found", cage_id))?;
+    register_stack_arena(cage_id, reservation.base())?;
     let loaded = mpk_load_ldso_and_binary_with_info(
         DEFAULT_LDSO_PATH,
         &so_path,
@@ -1278,15 +1317,14 @@ pub(super) fn enter_initial_mpk(
 
     // Step 4: initialize signalling
 
-    // MPK has no Wasmtime epoch; pass a pointer to a static zero so
-    // lind_signal_init stores a valid (disabled) epoch handler address.
-    let epoch_pointer: *mut u64 = MPK_EPOCH.as_ptr();
-    lind_signal_init(
+    lind_signal_init_native(
         cage_id,
-        epoch_pointer,
+        Arc::new(AtomicU64::new(0)),
         THREAD_START_ID, //this is the first thread of the new cage
         true,            /* this is the main thread */
+        true,            /* MPK installs the host SIGUSR2 handler */
     );
+    cage::signal_may_trigger(cage_id);
 
     // Step 5: Allocate a stack for the guest inside the cage's own vmmap and
     // write argc/argv/envp entry layout.

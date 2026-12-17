@@ -11,8 +11,9 @@ use crate::{memory, signal, unsupported};
 use lind_if::{
     AbiDescriptor, CageId, ConstLocalBuffer, Errno, GuestAddress, HandlerReturn, HostAddress,
     LindAbiConversion, LindArgVec, LindCloneArgs, LindError, LindHandlerCall, LindInitArgs,
-    LindIovecAccess, LindMmapArgs, LindMprotectArgs, LindMunmapArgs, LindResult, LindRuntime,
-    LindThreadDuplicateArgs, LocalBuffer, ThreadDuplicateMode, ThreadId,
+    LindDuplicateMappingArgs, LindIovecAccess, LindMmapArgs, LindMprotectArgs, LindMunmapArgs,
+    LindResult, LindRuntime, LindThreadDuplicateArgs, LocalBuffer, ThreadDuplicateMode, ThreadId,
+    VmmapCopier,
 };
 use std::sync::{Arc, RwLock};
 use sysdefs::constants::fs_const::MAP_RUNTIME;
@@ -40,8 +41,8 @@ static STAGED_EXECS: StagingTable<PreparedExec> = StagingTable::new();
 /// ownership/state changes, not copies or relocations of guest memory.
 ///
 /// The cage's lifecycle lock serializes these transitions; it is not held
-/// throughout guest execution. Staged exec images and forked cages use separate
-/// paths rather than progressing through these initial-image states.
+/// throughout guest execution. Forked cages transition directly from Reserved
+/// to Running; staged exec images use a separate path.
 enum LifecycleState {
     /// The table entry is installed while the engine and memory are reserved.
     /// The lifecycle write lock remains held until this state changes.
@@ -65,10 +66,11 @@ struct WasmCage {
     lifecycle: RwLock<LifecycleState>,
 }
 
-/// Holds runtime-owned state for each initially created Wasm cage. Transitions
+/// Holds runtime-owned state for each Wasm cage. Transitions
 /// transfer ownership of the prepared image to the worker; they do not copy
 /// or relocate the guest's linear memory.
 static INITIAL_CAGES: CageTable<WasmCage> = CageTable::new();
+static PENDING_FORKS: CageTable<Arc<dyn VmmapCopier>> = CageTable::new();
 
 fn remove_initial_cage(cage_id: CageId, entry: &Arc<WasmCage>) -> LindResult<()> {
     if INITIAL_CAGES.remove_if_same(cage_id, entry) {
@@ -119,8 +121,9 @@ impl LindRuntime for WasmRuntime {
         unsupported()
     }
 
-    fn get_cage_abi(&self, _cage_id: CageId) -> LindResult<AbiDescriptor> {
-        unsupported()
+    fn get_cage_abi(&self, cage_id: CageId) -> LindResult<AbiDescriptor> {
+        cage::get_cage(cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        Ok(AbiDescriptor::Wasm32)
     }
 
     fn reservation_size(&self) -> LindResult<u64> {
@@ -174,7 +177,12 @@ impl LindRuntime for WasmRuntime {
         STAGED_EXECS.insert(cage_id, image)
     }
 
-    fn apply_staging_cage(&self, staging_id: CageId, target_cage_id: CageId) -> LindResult<()> {
+    fn apply_staging_cage(
+        &self,
+        staging_id: CageId,
+        target_cage_id: CageId,
+        commit: lind_if::ExecCommit,
+    ) -> LindResult<()> {
         let staged = STAGED_EXECS
             .take(staging_id)
             .ok_or(LindError::Other(Errno::EINVAL))?;
@@ -186,28 +194,38 @@ impl LindRuntime for WasmRuntime {
         // instantiates the staged module and runs its entry point as the
         // initial thread. The target must be a Wasm cage; switching runtimes
         // on exec is not supported (see lind-boot's exec shim).
-        let ret = exec_apply::<super::host::HostCtx, super::WasmConfig>(target_cage_id, staged.image);
+        let ret = exec_apply::<super::host::HostCtx, super::WasmConfig>(
+            target_cage_id,
+            staged.image,
+            commit,
+        );
         if ret < 0 {
             return Err(LindError::from_errno_return(ret));
         }
         Ok(())
     }
 
-    fn duplicate_cage(&self, cage_id: CageId, new_cage_id: CageId) -> LindResult<()> {
+    fn duplicate_cage(
+        &self,
+        cage_id: CageId,
+        new_cage_id: CageId,
+        copier: Arc<dyn VmmapCopier>,
+    ) -> LindResult<()> {
         if cage_id == new_cage_id {
             return Err(LindError::Other(Errno::EINVAL));
         }
-        // Materialization is deferred: `fork_call` builds the child Store,
-        // instance, memory copy, and vmmap in its OnCalled callback after the
-        // source thread's Asyncify unwind, which `duplicate_thread` starts.
-        // TODO: move the cage-level part (child linker/Store creation and the
-        // memory copy) out of `fork_call` and register it here as pending
-        // state for `new_cage_id`, so `duplicate_thread` only captures the
-        // continuation.
-        Ok(())
+        let entry = INITIAL_CAGES.get(new_cage_id).ok_or(LindError::Other(Errno::ENOENT))?;
+        let state = entry.lifecycle.read().unwrap();
+        if !matches!(*state, LifecycleState::Reserved(..)) {
+            return Err(LindError::Other(Errno::EBUSY));
+        }
+        PENDING_FORKS
+            .insert_if_absent(new_cage_id, Arc::new(copier))
+            .map_err(|_| LindError::Other(Errno::EBUSY))
     }
 
     fn terminate_cage(&self, cage_id: CageId) -> LindResult<()> {
+        PENDING_FORKS.remove(cage_id);
         // A staging cage only holds its loaded module.
         if STAGED_EXECS.take(cage_id).is_some() {
             return Ok(());
@@ -358,6 +376,27 @@ impl LindRuntime for WasmRuntime {
         // - The fork itself runs after this returns, in the parent's deferred
         //   unwind callback (`fork_call`), so a CLONE_VFORK parent is held
         //   there via `cage::vfork_wait` rather than here.
+        let fork_entry = if child_cageid != 0 {
+            Some(INITIAL_CAGES.get(child_cageid).ok_or(LindError::Other(Errno::ENOENT))?)
+        } else {
+            None
+        };
+        let mut fork_state = fork_entry.as_ref().map(|entry| entry.lifecycle.write().unwrap());
+        let fork_memory = if let Some(state) = fork_state.as_ref() {
+            match &**state {
+                LifecycleState::Reserved(_, _, memory) => Some(memory.clone()),
+                LifecycleState::Terminated => return Err(LindError::Other(Errno::ENOENT)),
+                _ => return Err(LindError::Other(Errno::EBUSY)),
+            }
+        } else {
+            None
+        };
+        let copier = if child_cageid != 0 {
+            Some(PENDING_FORKS.remove(child_cageid)
+                .ok_or(LindError::Other(Errno::ENOENT))?.as_ref().clone())
+        } else {
+            None
+        };
         let ret = clone_syscall::<super::host::HostCtx, super::WasmConfig>(
             args.clone_args.address,
             source_cage_id,
@@ -366,9 +405,17 @@ impl LindRuntime for WasmRuntime {
             new_thread_id,
             parent_result,
             child_result,
+            fork_memory,
+            copier,
         );
         if ret < 0 {
             return Err(LindError::from_errno_return(ret));
+        }
+        if let Some(state) = fork_state.as_mut() {
+            match &**state {
+                LifecycleState::Reserved(base, _, _) => **state = LifecycleState::Running(*base),
+                _ => unreachable!("fork reservation is held through capture"),
+            }
         }
         Ok(())
     }
@@ -459,6 +506,14 @@ impl LindRuntime for WasmRuntime {
     fn do_munmap(&self, _cage_id: CageId, args: &LindMunmapArgs) -> LindResult<()> {
         memory::munmap(args)
     }
+
+    fn do_duplicate_mapping(&self, args: &LindDuplicateMappingArgs) -> LindResult<()> {
+        memory::duplicate_host_mapping(
+            args,
+            |mapping| self.do_mmap(args.destination_cage_id, mapping, false),
+            |address, length, prot| memory::mprotect(&LindMprotectArgs { address, length, prot }),
+        )
+    }
 }
 
 impl<S> LindAbiConversion<S> for WasmRuntime {
@@ -509,6 +564,39 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn fork_reservation_is_compatible_with_parent_engine() {
+        let runtime = WasmRuntime::new();
+        let args = lind_if::LindInitRuntimeArgs {
+            cage_manager: Arc::new(lind_if::LindCageManager::new(0)),
+            debug: false,
+            enable_fpcast: false,
+            wasmtime_backtrace: false,
+            no_interpose: false,
+            internal_memory_reservation: 0,
+        };
+        runtime.init_runtime(&args).unwrap();
+        let (parent_engine, _parent_memory) = super::super::execute::reserve_initial().unwrap();
+        let (child_engine, child_memory) = super::super::execute::reserve_initial().unwrap();
+        assert!(wasmtime::Engine::same(&parent_engine, &child_engine));
+        let base = child_memory.get_memory_base();
+        let mut store = wasmtime::Store::new(&parent_engine, ());
+        let snapshot = Some((
+            "env".to_string(),
+            "memory".to_string(),
+            wasmtime::ClonedMemory::Thread(child_memory),
+        ));
+        let (_, _, _, linked_base) = wasmtime::Linker::new_child_linker(
+            &mut store,
+            &parent_engine,
+            &mut None,
+            &Vec::new(),
+            &Vec::new(),
+            &snapshot,
+        ).unwrap();
+        assert_eq!(linked_base, Some(base));
+    }
 
     #[test]
     fn initial_lifecycle_serializes_per_cage() {

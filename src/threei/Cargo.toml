@@ -32,3 +32,7 @@ harness = false
 [[bench]]
 name = "cage_copy"
 harness = false
+
+[[bench]]
+name = "make_syscall_rdtsc"
+harness = false

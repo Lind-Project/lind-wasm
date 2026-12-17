@@ -694,6 +694,7 @@ fn invoke_handler_on_cage_stack(
 /// Deliver all currently pending, unblocked signals for an MPK cage.
 pub fn handle_signal(cageid: u64, pre_signal_rsp: Option<usize>) {
     while let Some((signo, handler, restorer)) = cage::signal::lind_get_first_signal(cageid) {
+        cage::signal_epoch_reset_if_no_pending(cageid);
         if handler == SIG_IGN as u64 {
             restorer(cageid);
             continue;
@@ -728,6 +729,7 @@ pub fn handle_signal(cageid: u64, pre_signal_rsp: Option<usize>) {
         }
         restorer(cageid);
     }
+    cage::signal_epoch_reset_if_no_pending(cageid);
 }
 
 /// Convert an MPK protection fault into Lind SIGSEGV delivery.

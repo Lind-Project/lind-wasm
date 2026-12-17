@@ -13,6 +13,15 @@ during cage initialization. RawPOSIX protects these mappings against guest
 replacement, unmapping, and protection changes. The initialization check is
 not caller authentication: any caller reaching RawPOSIX during that phase can
 request the flag. Runtimes must consume it rather than pass it to host mmap.
+Core treats these mappings as opaque: runtimes may change their host mappings
+and protections without updating Vmmap and must duplicate their contents at
+fork. MPK includes its GS-fork stack arena in the cage reservation and registers
+it this way during initial startup and exec.
+
+Fault-tolerant cage-copy helpers use translated host addresses rather than
+validating Vmmap entries. They report inaccessible pages as `EFAULT`, but do
+not establish cage ownership; a failed write may partially modify memory.
+Full ownership/isolation checks for these copies remain unresolved.
 
 The same initialization state also permits `mprotect` requests with `PROT_EXEC`
 while loading an image; RawPOSIX rejects them after the cage first enters guest
@@ -44,6 +53,29 @@ without replacing the entry and carries the current thread's supervisor state
 forward. Termination moves supervisor resources into the terminated state before
 releasing the image; the exiting thread hands its supervisor to the reaper.
 The lifecycle lock is not held during guest execution.
+
+## Fork limitations
+
+Core owns the fork Vmmap copier; Wasm invokes it after Asyncify unwind, MPK
+at GS-fork capture, and LFI after copying box-owned state. A failed mapping
+copy rolls back the child; Wasm rewinds the parent with an error. On Linux,
+private snapshots use a process-memory descriptor opened before chroot;
+failure to open or read it is reported. Private file mappings lose their file
+backing, and a private mapping extending beyond EOF causes fork to fail.
+Shared mappings retain their backing, including when protected or their
+original file descriptor was closed.
+
+LFI can fork while sibling threads are running. The Vmmap lock serializes
+mapping changes with the mapping copy, but it does not stop guest memory
+writes. MPK separately snapshots and aliases its arena-backed guest stacks
+after copying the Vmmap. MPK fork requires GS-rewritten guest code and
+libraries, including the loader and libc; unrewritten libraries can fault in
+the child. If a Wasm child worker fails to start after the snapshot commits,
+the child exits with status 1 instead of leaving the parent waiting.
+
+Eager private copying does not provide Linux copy-on-write semantics: guest
+writes during copying can produce a torn snapshot. Host-side writes and file
+truncation require separate coordination.
 
 ## Completion and shutdown
 

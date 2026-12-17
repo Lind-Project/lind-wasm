@@ -30,6 +30,10 @@ use wasmtime_lind_utils::symbol_table::SymbolMap;
 use wasmtime_lind_utils::{LindCageManager, LindGOT};
 
 static RUNTIME_CONFIG: OnceLock<LindInitRuntimeArgs> = OnceLock::new();
+// Fork and exec share the initial cage's engine. Core reserves the fork child's
+// memory before the runtime builds its store and linker; that memory must use
+// the same engine as the parent's module and the child's store.
+static RUNTIME_ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 
 pub(super) fn init_runtime(args: &LindInitRuntimeArgs) -> LindResult<()> {
     let mut initialized = false;
@@ -85,12 +89,21 @@ fn initial_strings(vector: &LindArgVec) -> LindResult<Vec<String>> {
 pub(super) fn reserve_initial() -> LindResult<(Engine, SharedMemory)> {
     let options = RUNTIME_CONFIG.get().ok_or(LindError::Other(Errno::ENODEV))?;
     (|| -> Result<_> {
-        let config = make_wasmtime_config(
-            options.wasmtime_backtrace,
-            options.enable_fpcast,
-            options.internal_memory_reservation,
-        );
-        let engine = Engine::new(&config)?;
+        let mut shared_engine = RUNTIME_ENGINE.lock().unwrap();
+        let engine = match shared_engine.as_ref() {
+            Some(engine) => engine.clone(),
+            None => {
+                let config = make_wasmtime_config(
+                    options.wasmtime_backtrace,
+                    options.enable_fpcast,
+                    options.internal_memory_reservation,
+                );
+                let engine = Engine::new(&config)?;
+                *shared_engine = Some(engine.clone());
+                engine
+            }
+        };
+        drop(shared_engine);
         let memory_type = wasmtime::MemoryTypeBuilder::new()
             .shared(true).min(0).max(Some(65536)).build()?;
         let memory = SharedMemory::new(&engine, memory_type)?;

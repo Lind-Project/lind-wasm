@@ -90,3 +90,31 @@ cargo bench --bench handler_lookup --no-default-features --features dashmap
 ```
 
 Criterion HTML reports are generated under `target/criterion/`.
+
+#### Grate dispatch with RDTSC (x86-64 Intel)
+
+`make_syscall_rdtsc` measures the complete `make_syscall` grate path with a
+registered runtime trampoline that only returns zero. Production dispatch code
+is unchanged. An untimed probe validates routing and all trampoline arguments.
+The single-threaded workload uses one hot handler and distinct caller, target,
+and grate cages, executing `is_cage_dead` and `EXITING_TABLE.contains` on every
+measured call with a live target. An untimed dead-target check verifies rejection
+before restoring the target to live. It uses 100,000 warmup calls and 101 batches
+of 100,000 calls.
+
+Build and run in the development container, pinning the process to an allowed CPU:
+
+```sh
+docker exec -w /home/lind/lind-wasm/src/threei fredriks_sandbox \
+  taskset -c 2 cargo bench --bench make_syscall_rdtsc
+```
+
+The default backend is `hashmap`; append
+`--no-default-features --features dashmap` to measure the alternative.
+The benchmark uses `LFENCE; RDTSC; LFENCE` and compiler fences at both batch
+boundaries. It reports raw batch totals and minimum/median/p95/maximum/mean
+TSC ticks per call, including loop overhead. Timer overhead is reported
+separately, not subtracted. Percentiles describe batch averages, not individual
+call latencies. Invariant TSC ticks are reference-clock ticks, not turbo-adjusted
+core cycles. Setup, validation, warmup, and output are outside the timed batches;
+runtime entry/context switching and actual grate execution are excluded.

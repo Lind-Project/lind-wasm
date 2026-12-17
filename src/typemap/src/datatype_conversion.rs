@@ -417,7 +417,7 @@ pub fn sc_convert_sigactionStruct_mut<'a>(
 }
 
 /// Convert a user-provided pointer (u64) from a cage into a shared reference to
-/// an MPK-native `KernelSigactionStruct`.
+/// a Linux x86-64 `KernelSigactionStruct`.
 pub fn sc_convert_kernel_sigactionStruct<'a>(
     act_arg: u64,
     act_arg_cageid: u64,
@@ -438,7 +438,7 @@ pub fn sc_convert_kernel_sigactionStruct<'a>(
 }
 
 /// Convert a user-provided pointer (u64) from a cage into a mutable reference to
-/// an MPK-native `KernelSigactionStruct`.
+/// a Linux x86-64 `KernelSigactionStruct`.
 pub fn sc_convert_kernel_sigactionStruct_mut<'a>(
     act_arg: u64,
     act_arg_cageid: u64,

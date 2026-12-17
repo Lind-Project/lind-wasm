@@ -119,9 +119,9 @@ pub fn is_mmap_error(ret: usize) -> bool {
 /// Copies the memory regions from parent to child based on the provided `vmmap` memory layout.
 ///
 /// This function is designed to replicate the parent's memory space into the child immediately after
-/// a `fork_syscall` in Wasmtime. At the time of fork, the child's `vmmap` is created as an exact copy
-/// of the parent's `vmmap`, ensuring both start with identical memory mappings. Subsequent changes
-/// to either `vmmap` do not affect the other.
+/// a `fork_syscall` in Wasmtime. The child's `vmmap` is refreshed from the parent
+/// under the same lock used for the copy, while retaining the child's host base.
+/// Subsequent changes to either `vmmap` do not affect the other.
 ///
 /// The copying behavior varies based on the type of memory region:
 /// 1. **PROT_NONE regions**:
@@ -136,17 +136,21 @@ pub fn is_mmap_error(ret: usize) -> bool {
 /// * `parent_cageid` - cageid of parent
 /// * `child_cageid` - caegid of child
 pub fn fork_vmmap(parent_cageid: u64, child_cageid: u64) {
-    // first retrieve corresponding vmmaps
     let parent_cage = get_cage(parent_cageid).unwrap();
     let child_cage = get_cage(child_cageid).unwrap();
+    fork_vmmap_for_cages(&parent_cage, &child_cage);
+}
+
+fn fork_vmmap_for_cages(parent_cage: &Cage, child_cage: &Cage) {
     let parent_vmmap = parent_cage.vmmap.read();
     let child_vmmap = child_cage.vmmap.read();
 
     // iterate through each vmmap entry
     for (_interval, entry) in parent_vmmap.entries.iter() {
-        // PROT_NONE regions are already configured with PROT_NONE by default,
-        // and reading from a host PROT_NONE page would cause a SIGSEGV
-        if entry.prot == PROT_NONE {
+        // Runtime-managed mappings are opaque; PROT_NONE mappings need no copy.
+        if entry.prot == PROT_NONE
+            || entry.flags & sysdefs::constants::fs_const::MAP_RUNTIME as i32 != 0
+        {
             continue;
         }
 
@@ -168,7 +172,7 @@ pub fn fork_vmmap(parent_cageid: u64, child_cageid: u64) {
                     child_st as *mut libc::c_void,
                 );
             };
-            notify_cage_mapping(child_cageid, child_st, addr_len, entry.prot);
+            notify_cage_mapping(child_cage.cageid, child_st, addr_len, entry.prot);
         } else {
             unsafe {
                 // temporarily enable write on child's memory region to write parent data
@@ -210,10 +214,12 @@ pub fn fork_vmmap(parent_cageid: u64, child_cageid: u64) {
         }
     }
 
-    // update program break for child
+    // Install metadata from the same mapping snapshot used for the copy.
+    let mut snapshot = parent_vmmap.clone();
+    snapshot.host_base = child_vmmap.host_base;
     drop(child_vmmap);
     let mut child_vmmap = child_cage.vmmap.write();
-    child_vmmap.set_heap_start(parent_vmmap.heap_start);
+    *child_vmmap = snapshot;
 }
 
 /// Initialize the host and guest addresses of page zero and the guest address width.
@@ -230,7 +236,7 @@ pub fn init_vmmap(
     if heap_start.is_some() {
         vmmap.set_heap_start(heap_start.unwrap());
     }
-    vmmap.user_addr_bit_width = user_addr_bit_width;
+    vmmap.set_user_addr_bit_width(user_addr_bit_width);
 }
 
 /// Restores a cage's vmmap if startup fails before its initial thread starts.
@@ -269,6 +275,7 @@ pub fn initialize_reserved_vmmap(
     host_base: u64,
     length: u64,
     address_bits: u8,
+    pointer_translation: Option<lind_if::SyscallPointerTranslation>,
 ) -> lind_if::LindResult<()> {
     use lind_if::{Errno, LindError};
     let invalid = || LindError::Other(Errno::EINVAL);
@@ -291,7 +298,86 @@ pub fn initialize_reserved_vmmap(
     vmmap.set_bases(host, guest);
     vmmap.start_address = 0;
     vmmap.end_address = end >> PAGESHIFT;
-    vmmap.user_addr_bit_width = bit_width;
+    vmmap.set_user_addr_bit_width(bit_width);
+    if let Some(translation) = pointer_translation {
+        vmmap.syscall_pointer_translation = translation;
+    }
+    Ok(())
+}
+
+/// Initialize address translation for a reserved child before its capture.
+pub fn initialize_cloned_vmmap(
+    parent: &Cage,
+    child: &Cage,
+    host_base: u64,
+    length: u64,
+) -> lind_if::LindResult<()> {
+    use lind_if::{Errno, LindError, SyscallPointerTranslation};
+    let invalid = || LindError::Other(Errno::EINVAL);
+    let base = usize::try_from(host_base).map_err(|_| invalid())?;
+    let length = usize::try_from(length).map_err(|_| invalid())?;
+    let parent_map = parent.vmmap.read();
+    let size = parent_map.end_address.checked_shl(PAGESHIFT).ok_or_else(invalid)?;
+    if parent_map.host_base.is_none()
+        || size == 0
+        || length < size
+        || base % PAGESIZE as usize != 0
+        || base.checked_add(length).is_none()
+        || (parent_map.syscall_pointer_translation == SyscallPointerTranslation::Low32Offset
+            && base & u32::MAX as usize != 0)
+    {
+        return Err(invalid());
+    }
+    let mut map = crate::memory::Vmmap::new();
+    map.host_base = Some(base);
+    map.guest_base = parent_map.guest_base;
+    map.start_address = parent_map.start_address;
+    map.end_address = parent_map.end_address;
+    map.heap_start = parent_map.heap_start;
+    map.user_addr_bit_width = parent_map.user_addr_bit_width;
+    map.syscall_pointer_translation = parent_map.syscall_pointer_translation;
+    *child.vmmap.write() = map;
+    Ok(())
+}
+
+/// Duplicate mappings and publish matching child metadata under one parent lock.
+pub(crate) fn copy_cloned_vmmap(
+    parent: &Cage,
+    child: &Cage,
+    mut duplicate: impl FnMut(&lind_if::LindDuplicateMappingArgs) -> lind_if::LindResult<()>,
+) -> lind_if::LindResult<()> {
+    use lind_if::{Errno, LindDuplicateMappingArgs, LindError};
+    let invalid = || LindError::Other(Errno::EINVAL);
+    let parent_map = parent.vmmap.read();
+    let source_base = parent_map.host_base.ok_or_else(invalid)?;
+    let child_base = child.vmmap.read().host_base.ok_or_else(invalid)?;
+
+    for (_, entry) in parent_map.entries.iter() {
+        if entry.removed || entry.npages == 0
+            || entry.flags & sysdefs::constants::fs_const::MAP_RUNTIME as i32 != 0
+        {
+            continue;
+        }
+        let offset = entry.page_num.checked_mul(PAGESIZE as usize).ok_or_else(invalid)?;
+        let length = entry.npages.checked_mul(PAGESIZE as usize).ok_or_else(invalid)?;
+        let source = source_base.checked_add(offset).ok_or_else(invalid)?;
+        let destination = child_base.checked_add(offset).ok_or_else(invalid)?;
+        source.checked_add(length).ok_or_else(invalid)?;
+        destination.checked_add(length).ok_or_else(invalid)?;
+        duplicate(&LindDuplicateMappingArgs {
+            source_cage_id: parent.cageid,
+            source_address: source as u64,
+            destination_cage_id: child.cageid,
+            destination_address: destination as u64,
+            length: length as u64,
+            prot: entry.prot,
+            flags: entry.flags,
+        })?;
+    }
+
+    let mut snapshot = parent_map.clone();
+    snapshot.host_base = Some(child_base);
+    *child.vmmap.write() = snapshot;
     Ok(())
 }
 
@@ -325,6 +411,63 @@ mod reservation_tests {
     use lind_if::{Errno, LindError};
 
     #[test]
+    fn checked_cage_copies_use_host_permissions_not_vmmap_entries() {
+        const ID: u64 = 2047;
+        let address = unsafe {
+            libc::mmap(std::ptr::null_mut(), 8192, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        assert_ne!(address, libc::MAP_FAILED);
+        let cage = Cage::new(ID, ID, "/".into(), 0);
+        initialize_reserved_vmmap(&cage, address as u64, 4096, 64, None).unwrap();
+        cage.vmmap.write().add_entry(crate::memory::VmmapEntry::new(
+            0, 1, PROT_NONE, PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | sysdefs::constants::fs_const::MAP_RUNTIME as i32, false, 0, 0, 1,
+            MemoryBackingType::Anonymous,
+        ));
+        crate::add_cage(ID, cage);
+        assert_eq!(copy_to_cage(ID, address as u64, b"abc"), Ok(()));
+        let mut bytes = [0; 3];
+        assert_eq!(copy_from_cage(ID, address as u64, &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"abc");
+        assert_eq!(copy_to_cage(ID, address as u64 + 4096, b"def"), Ok(()));
+        assert_eq!(copy_from_cage(ID, address as u64 + 4096, &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"def");
+        assert_eq!(copy_from_cage(ID, u64::MAX, &mut bytes), Err(Errno::EFAULT));
+
+        let guest_base = (address as usize).wrapping_sub(0x10000);
+        crate::get_cage(ID).unwrap().vmmap.write().set_bases(address as usize, guest_base);
+        assert_eq!(copy_to_cage(ID, guest_base as u64, b"xyz"), Ok(()));
+        assert_eq!(copy_from_cage(ID, guest_base as u64, &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"xyz");
+        crate::get_cage(ID).unwrap().vmmap.write().set_bases(address as usize, address as usize);
+        {
+            let cage = crate::get_cage(ID).unwrap();
+            cage.vmmap.write().syscall_pointer_translation = lind_if::SyscallPointerTranslation::Low32Offset;
+            assert_eq!(
+                cage.vmmap.read().checked_guest_ptr_to_sys(u32::MAX as usize, 2),
+                None
+            );
+            cage.vmmap.write().syscall_pointer_translation = lind_if::SyscallPointerTranslation::AlreadyHost;
+        }
+
+        assert_eq!(unsafe { libc::mprotect(address, 4096, libc::PROT_NONE) }, 0);
+        assert_eq!(copy_from_cage(ID, address as u64, &mut bytes), Err(Errno::EFAULT));
+        assert_eq!(copy_to_cage(ID, address as u64, b"abc"), Err(Errno::EFAULT));
+        let fd = unsafe { libc::memfd_create(c"copy-fault".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        assert_eq!(unsafe {
+            libc::mmap(address, 4096, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_FIXED | libc::MAP_PRIVATE, fd, 0)
+        }, address);
+        assert_eq!(copy_from_cage(ID, address as u64, &mut bytes), Err(Errno::EFAULT));
+        assert_eq!(copy_to_cage(ID, address as u64, b"abc"), Err(Errno::EFAULT));
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+        crate::remove_cage(ID);
+        assert_eq!(unsafe { libc::munmap(address, 8192) }, 0);
+    }
+
+    #[test]
     fn invalid_reservation_does_not_change_vmmap() {
         let cage = Cage::new(1, 1, "/".into(), 0);
         let original = cage.vmmap.read().clone();
@@ -335,12 +478,12 @@ mod reservation_tests {
             (0x100000, 4096, 48),
         ] {
             assert_eq!(
-                initialize_reserved_vmmap(&cage, base, length, bits),
+                initialize_reserved_vmmap(&cage, base, length, bits, None),
                 Err(LindError::Other(Errno::EINVAL))
             );
             assert_eq!(*cage.vmmap.read(), original);
         }
-        initialize_reserved_vmmap(&cage, 0x100000, 1u64 << 32, 32).unwrap();
+        initialize_reserved_vmmap(&cage, 0x100000, 1u64 << 32, 32, None).unwrap();
         let map = cage.vmmap.read();
         assert_eq!(map.host_base, Some(0x100000));
         assert_eq!(map.guest_base, 0);
@@ -349,9 +492,114 @@ mod reservation_tests {
     }
 
     #[test]
+    fn cloned_vmmap_uses_reserved_child_base() {
+        let parent = Cage::new(1, 1, "/".into(), 0);
+        let child = Cage::new(2, 1, "/".into(), 0);
+        initialize_reserved_vmmap(
+            &parent, 0x1_0000_0000, 1u64 << 32, 64,
+            Some(lind_if::SyscallPointerTranslation::Low32Offset),
+        ).unwrap();
+        let original = child.vmmap.read().clone();
+        assert_eq!(
+            initialize_cloned_vmmap(&parent, &child, 0x2_0000_1000, 1u64 << 32),
+            Err(LindError::Other(Errno::EINVAL))
+        );
+        assert_eq!(*child.vmmap.read(), original);
+        initialize_cloned_vmmap(&parent, &child, 0x2_0000_0000, 1u64 << 32).unwrap();
+        let map = child.vmmap.read();
+        assert_eq!(map.host_base, Some(0x2_0000_0000));
+        assert_eq!(map.guest_base, 0x1_0000_0000);
+        assert_eq!(map.guest_ptr_to_sys(0x1_0000_1234), 0x2_0000_1234);
+    }
+
+    #[test]
+    fn fork_vmmap_uses_mapping_metadata_from_capture_point() {
+        let parent = Cage::new(1, 1, "/".into(), 0);
+        let child = Cage::new(2, 1, "/".into(), 0);
+        let allocate = || unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                PROT_READ | PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        let parent_base = allocate();
+        let child_base = allocate();
+        assert_ne!(parent_base, libc::MAP_FAILED);
+        assert_ne!(child_base, libc::MAP_FAILED);
+        initialize_reserved_vmmap(&parent, parent_base as u64, 4096, 32, None).unwrap();
+        initialize_cloned_vmmap(&parent, &child, child_base as u64, 4096).unwrap();
+        unsafe {
+            *(parent_base as *mut u8) = 42;
+            assert_eq!(libc::mprotect(parent_base, 4096, PROT_READ), 0);
+        }
+
+        parent.vmmap.write().add_entry(crate::memory::VmmapEntry::new(
+            0, 1, PROT_READ, PROT_READ, libc::MAP_PRIVATE, false, 0, 0, 1,
+            MemoryBackingType::Anonymous,
+        ));
+        fork_vmmap_for_cages(&parent, &child);
+
+        let parent_map = parent.vmmap.read();
+        let child_map = child.vmmap.read();
+        assert_eq!(child_map.entries, parent_map.entries);
+        assert_eq!(child_map.host_base, Some(child_base as usize));
+        assert_eq!(unsafe { *(child_base as *const u8) }, 42);
+        unsafe {
+            assert_eq!(libc::munmap(parent_base, 4096), 0);
+            assert_eq!(libc::munmap(child_base, 4096), 0);
+        }
+    }
+
+    #[test]
+    fn copier_publishes_metadata_only_after_all_mappings_succeed() {
+        let parent = Cage::new(1, 1, "/".into(), 0);
+        let child = Cage::new(2, 1, "/".into(), 0);
+        initialize_reserved_vmmap(&parent, 0x100000, 16384, 32, None).unwrap();
+        initialize_cloned_vmmap(&parent, &child, 0x200000, 16384).unwrap();
+        for page in [1, 3] {
+            parent.vmmap.write().add_entry(crate::memory::VmmapEntry::new(
+                page, 1, PROT_READ, PROT_READ, libc::MAP_PRIVATE, false, 0, 0, 1,
+                MemoryBackingType::Anonymous,
+            ));
+        }
+        parent.vmmap.write().add_entry(crate::memory::VmmapEntry::new(
+            2, 1, PROT_NONE, PROT_NONE,
+            libc::MAP_PRIVATE | sysdefs::constants::fs_const::MAP_RUNTIME as i32,
+            false, 0, 0, 1, MemoryBackingType::Anonymous,
+        ));
+        let before = child.vmmap.read().clone();
+        let mut copied = 0;
+        let fail = copy_cloned_vmmap(&parent, &child, |args| {
+            assert!(parent.vmmap.try_write().is_none());
+            copied += 1;
+            assert_eq!(args.destination_address - args.source_address, 0x100000);
+            if copied == 2 {
+                Err(LindError::Other(Errno::EIO))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(fail, Err(LindError::Other(Errno::EIO)));
+        assert_eq!(copied, 2);
+        assert_eq!(*child.vmmap.read(), before);
+        let mut count = 0;
+        copy_cloned_vmmap(&parent, &child, |_| {
+            count += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(child.vmmap.read().entries, parent.vmmap.read().entries);
+        assert_eq!(child.vmmap.read().host_base, Some(0x200000));
+    }
+
+    #[test]
     fn heap_uses_largest_free_gap_not_the_top_of_the_stack() {
         let cage = Cage::new(1, 1, "/".into(), 0);
-        initialize_reserved_vmmap(&cage, 0x100000, 100 * 4096, 64).unwrap();
+        initialize_reserved_vmmap(&cage, 0x100000, 100 * 4096, 64, None).unwrap();
         {
             let mut map = cage.vmmap.write();
             assert_eq!(map.guest_base, 0x100000);
@@ -377,7 +625,7 @@ mod reservation_tests {
     #[test]
     fn full_reservation_has_no_heap_space() {
         let cage = Cage::new(1, 1, "/".into(), 0);
-        initialize_reserved_vmmap(&cage, 0x100000, 4096, 32).unwrap();
+        initialize_reserved_vmmap(&cage, 0x100000, 4096, 32, None).unwrap();
         assert_eq!(initialize_heap(&cage), Err(LindError::Other(Errno::ENOMEM)));
     }
 }
@@ -518,5 +766,57 @@ pub fn check_addr_rw(cageid: u64, addr: u64, length: usize) -> Result<bool, Errn
         Some(true) => Ok(true),
         Some(false) => Err(Errno::EFAULT),
         None => Err(Errno::EINVAL),
+    }
+}
+
+/// Copy from a translated cage address without faulting the supervisor.
+/// This does not establish ownership of the host mapping.
+pub fn copy_from_cage(cageid: u64, addr: u64, destination: &mut [u8]) -> Result<(), Errno> {
+    let cage = get_cage(cageid).ok_or(Errno::EFAULT)?;
+    let guest = usize::try_from(addr).map_err(|_| Errno::EFAULT)?;
+    let host = cage
+        .vmmap
+        .read()
+        .checked_guest_ptr_to_sys(guest, destination.len())
+        .ok_or(Errno::EFAULT)?;
+    let local = libc::iovec {
+        iov_base: destination.as_mut_ptr().cast(),
+        iov_len: destination.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: host as *mut libc::c_void,
+        iov_len: destination.len(),
+    };
+    let copied = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+    if copied == destination.len() as isize {
+        Ok(())
+    } else {
+        Err(Errno::EFAULT)
+    }
+}
+
+/// Copy into a translated cage address without faulting the supervisor.
+/// This does not establish ownership of the host mapping.
+pub fn copy_to_cage(cageid: u64, addr: u64, source: &[u8]) -> Result<(), Errno> {
+    let cage = get_cage(cageid).ok_or(Errno::EFAULT)?;
+    let guest = usize::try_from(addr).map_err(|_| Errno::EFAULT)?;
+    let host = cage
+        .vmmap
+        .read()
+        .checked_guest_ptr_to_sys(guest, source.len())
+        .ok_or(Errno::EFAULT)?;
+    let local = libc::iovec {
+        iov_base: source.as_ptr() as *mut libc::c_void,
+        iov_len: source.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: host as *mut libc::c_void,
+        iov_len: source.len(),
+    };
+    let copied = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) };
+    if copied == source.len() as isize {
+        Ok(())
+    } else {
+        Err(Errno::EFAULT)
     }
 }

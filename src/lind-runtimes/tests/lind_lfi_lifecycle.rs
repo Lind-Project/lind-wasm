@@ -13,23 +13,26 @@ use lind_runtimes::lind_lfi::LfiRuntime;
 use std::{
     collections::HashMap,
     io::Write,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
     sync::{
         Arc, Condvar, LazyLock, Mutex, Once,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use sysdefs::constants::lind_platform_const::{RAWPOSIX_CAGEID, RUNTIME_TYPE_LFI, WASMTIME_CAGEID};
 use sysdefs::constants::sys_const::{CLONE_THREAD, CLONE_VM};
 use sysdefs::constants::syscall_const::{
-    BRK_SYSCALL, MMAP_SYSCALL, MPROTECT_SYSCALL, MUNMAP_SYSCALL, SHMAT_SYSCALL,
+    BRK_SYSCALL, MMAP_SYSCALL, MPROTECT_SYSCALL, MUNMAP_SYSCALL, SHMAT_SYSCALL, SIGACTION_SYSCALL,
 };
+use sysdefs::data::fs_struct::KernelSigactionStruct;
 
 static RUNTIME: LfiRuntime = LfiRuntime::new();
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 static FAIL_MMAP_CAGE: AtomicU64 = AtomicU64::new(0);
 static RELEASE_MMAP_CALLS: AtomicU64 = AtomicU64::new(0);
+static FORK_TEST_LOCK: Mutex<()> = Mutex::new(());
 static CALLS: LazyLock<Mutex<HashMap<u64, Arc<Calls>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static MEMORY_HANDLERS: Once = Once::new();
@@ -136,6 +139,11 @@ const PROBE: u64 = 10000;
 const EXIT: u64 = 10001;
 const CLONE_THREAD_CALL: u64 = 10002;
 const THREAD_EXIT: u64 = 10003;
+const FORK_CALL: u64 = 10004;
+const WAIT_THREAD: u64 = 10005;
+const MARK_THREAD: u64 = 10006;
+const SIBLING_PROBE: u64 = 0xabcdef;
+const FORK_CHILD: u64 = 1916;
 const THREAD: u32 = 1;
 const CHILD_THREAD: u32 = 2;
 const INITIAL: LindCloneArgs = LindCloneArgs {
@@ -183,6 +191,28 @@ extern "C" fn probe(
         return -(Errno::ETIMEDOUT as i64);
     }
     -123
+}
+
+extern "C" fn wait_thread(
+    id: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+) -> i64 {
+    let calls = CALLS.lock().unwrap().get(&id).cloned().unwrap();
+    let gate = calls.gate.lock().unwrap();
+    let (_gate, timeout) = calls.changed
+        .wait_timeout_while(gate, Duration::from_secs(5), |gate| !gate.0)
+        .unwrap();
+    if timeout.timed_out() { -(Errno::ETIMEDOUT as i64) } else { 0 }
+}
+
+extern "C" fn mark_thread(
+    id: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+) -> i64 {
+    let calls = CALLS.lock().unwrap().get(&id).cloned().unwrap();
+    calls.gate.lock().unwrap().0 = true;
+    calls.changed.notify_all();
+    0
 }
 
 extern "C" fn exit(
@@ -250,6 +280,77 @@ extern "C" fn clone_thread(
                 LindError::MemoryFault(_) => -(Errno::EFAULT as i64),
             }
         }
+    }
+}
+
+extern "C" fn fork_thread(
+    id: u64, clone_arg: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+) -> i64 {
+    let clone = unsafe { *(clone_arg as *const sysdefs::data::sys_struct::CloneArgStruct) };
+    let args = LindThreadDuplicateArgs {
+        mode: ThreadDuplicateMode::SyscallFork,
+        clone_args: UserPtr { address: clone_arg, cage_id: id },
+        set_parent_tid: (clone.flags & sysdefs::constants::sys_const::CLONE_PARENT_SETTID != 0)
+            .then_some(clone.parent_tid),
+        set_child_tid: (clone.flags & sysdefs::constants::sys_const::CLONE_CHILD_SETTID != 0)
+            .then_some(clone.child_tid),
+        parent_result: FORK_CHILD as i64,
+        child_result: 0,
+    };
+    match cage::prepare_cloned_memory(id, FORK_CHILD, &RUNTIME)
+        .and_then(|_| cage::vmmap_copier(id, FORK_CHILD, &RUNTIME, Box::new(|| {})))
+        .and_then(|copier| RUNTIME.duplicate_cage(id, FORK_CHILD, copier)).and_then(|()| {
+        RUNTIME.duplicate_thread(id, THREAD, FORK_CHILD, THREAD, &args)
+    }) {
+        Ok(()) => FORK_CHILD as i64,
+        Err(error) => {
+            eprintln!("test fork handler failed: {error:?}");
+            let _ = RUNTIME.terminate_cage(FORK_CHILD);
+            -(Errno::EIO as i64)
+        }
+    }
+}
+
+extern "C" fn fork_shim(
+    _: u64, clone_arg: u64, clone_cage: u64, parent: u64, parent_tid: u64,
+    child: u64, _: u64, flags: u64, _: u64, parent_addr: u64, _: u64, child_addr: u64, _: u64,
+) -> i64 {
+    if flags & sysdefs::constants::sys_const::CLONE_VFORK != 0 {
+        cage::vfork_hold(child);
+    }
+    let args = LindThreadDuplicateArgs {
+        mode: ThreadDuplicateMode::SyscallFork,
+        clone_args: UserPtr { address: clone_arg, cage_id: clone_cage },
+        set_parent_tid: (flags & sysdefs::constants::sys_const::CLONE_PARENT_SETTID != 0)
+            .then_some(parent_addr),
+        set_child_tid: (flags & sysdefs::constants::sys_const::CLONE_CHILD_SETTID != 0)
+            .then_some(child_addr),
+        parent_result: child as i64,
+        child_result: 0,
+    };
+    match cage::prepare_cloned_memory(parent, child, &RUNTIME)
+        .and_then(|_| {
+            if std::env::var_os("LFI_REAL_FORK_FORCE_FAILURE").is_some() {
+                Err(LindError::Other(Errno::EBUSY))
+            } else {
+                cage::vmmap_copier(parent, child, &RUNTIME, Box::new(move || {
+                    cage::vfork_release(child);
+                    RUNTIME.terminate_cage(child).expect("failed to release child reservation");
+                    rawposix::sys_calls::rollback_fork(parent, child);
+                }))
+                    .and_then(|copier| RUNTIME.duplicate_cage(parent, child, copier))
+            }
+        }).and_then(|()|
+        RUNTIME.duplicate_thread(parent, parent_tid as u32, child, THREAD, &args))
+    {
+        Ok(()) => child as i64,
+        Err(LindError::Other(errno)) => {
+            cage::vfork_release(child);
+            let _ = RUNTIME.terminate_cage(child);
+            -(errno as i64)
+        }
+        Err(LindError::MemoryFault(_)) => -(Errno::EFAULT as i64),
     }
 }
 
@@ -378,6 +479,127 @@ impl Fixture {
         Self::from_code(code)
     }
 
+    fn with_multithreaded_fork() -> Self {
+        let mut code = Vec::new();
+        store_rsp(&mut code, 0, (CLONE_VM | CLONE_THREAD) as u32);
+        for offset in [8, 16, 24, 32] {
+            store_rsp(&mut code, offset, 0);
+        }
+        emit(&mut code, &[0x48, 0x89, 0xe0]);
+        emit(&mut code, &[0x48, 0x2d, 0, 0, 1, 0]);
+        emit(&mut code, &[0x48, 0x89, 0x44, 0x24, 40]);
+        store_rsp(&mut code, 48, 0x8000);
+        for offset in [56, 64, 72, 80] {
+            store_rsp(&mut code, offset, 0);
+        }
+        emit(&mut code, &[0x48, 0x89, 0xe7]);
+        let runtime_call = [0x4c, 0x8d, 0x1d, 0x04, 0, 0, 0, 0x41, 0xff, 0x66, 0xf8];
+        let mut clone = vec![0x48, 0xc7, 0xc0];
+        clone.extend((CLONE_THREAD_CALL as u32).to_le_bytes());
+        emit(&mut code, &clone);
+        emit(&mut code, &runtime_call);
+        emit(&mut code, &[0x48, 0x85, 0xc0]);
+        let branch = emit(&mut code, &[0x0f, 0x84, 0, 0, 0, 0]);
+
+        for syscall in [WAIT_THREAD, libc::SYS_fork as u64] {
+            let mut instruction = vec![0x48, 0xc7, 0xc0];
+            instruction.extend((syscall as u32).to_le_bytes());
+            emit(&mut code, &instruction);
+            emit(&mut code, &runtime_call);
+        }
+        emit(&mut code, &[0x48, 0x89, 0xc7]);
+        let mut probe = vec![0x48, 0xc7, 0xc0];
+        probe.extend((PROBE as u32).to_le_bytes());
+        emit(&mut code, &probe);
+        emit(&mut code, &runtime_call);
+        let mut exit_main = vec![0x48, 0xc7, 0xc7];
+        exit_main.extend(THREAD.to_le_bytes());
+        emit(&mut code, &exit_main);
+        let mut exit = vec![0x48, 0xc7, 0xc0];
+        exit.extend((THREAD_EXIT as u32).to_le_bytes());
+        emit(&mut code, &exit);
+        emit(&mut code, &runtime_call);
+
+        let sibling = code.len();
+        let displacement = (sibling as i32 - (branch + 6) as i32).to_le_bytes();
+        code[branch + 2..branch + 6].copy_from_slice(&displacement);
+        let mut mark = vec![0x48, 0xc7, 0xc0];
+        mark.extend((MARK_THREAD as u32).to_le_bytes());
+        emit(&mut code, &mark);
+        emit(&mut code, &runtime_call);
+        emit(&mut code, &[0xb9, 0x80, 0x96, 0x98, 0x00]); // mov ecx, 10000000
+        let loop_start = emit(&mut code, &[0x48, 0x83, 0x44, 0x24, 0xf8, 0x01]);
+        emit(&mut code, &[0xff, 0xc9]);
+        let jump = emit(&mut code, &[0x75, 0]);
+        code[jump + 1] = (loop_start as i8).wrapping_sub((jump + 2) as i8) as u8;
+        let mut sibling_arg = vec![0x48, 0xc7, 0xc7];
+        sibling_arg.extend((SIBLING_PROBE as u32).to_le_bytes());
+        emit(&mut code, &sibling_arg);
+        emit(&mut code, &probe);
+        emit(&mut code, &runtime_call);
+        let mut exit_sibling = vec![0x48, 0xc7, 0xc7];
+        exit_sibling.extend(CHILD_THREAD.to_le_bytes());
+        emit(&mut code, &exit_sibling);
+        emit(&mut code, &exit);
+        emit(&mut code, &runtime_call);
+        Self::from_code(code)
+    }
+
+    fn with_fork(native: bool, tids: bool, vfork: bool) -> Self {
+        let mut code = Vec::new();
+        for offset in (0..=80).step_by(8) {
+            store_rsp(&mut code, offset, 0);
+        }
+        store_rsp(&mut code, 120, 0x1234);
+        if native {
+            // Preserve a word in the adapter's temporary stack region.
+            emit(&mut code, &[0x48, 0xc7, 0x84, 0x24, 0x20, 0xff, 0xff, 0xff, 0x78, 0x56, 0x34, 0x12]);
+            let mut clone_flags = 17u32;
+            if tids {
+                clone_flags |= (sysdefs::constants::sys_const::CLONE_PARENT_SETTID
+                    | sysdefs::constants::sys_const::CLONE_CHILD_SETTID
+                    | sysdefs::constants::sys_const::CLONE_CHILD_CLEARTID) as u32;
+            }
+            let mut instruction = vec![0x48, 0xc7, 0xc7];
+            instruction.extend(clone_flags.to_le_bytes());
+            emit(&mut code, &instruction);
+            for instruction in [
+                &[0x48, 0x31, 0xf6][..], &[0x48, 0x31, 0xd2],
+                &[0x4d, 0x31, 0xd2], &[0x4d, 0x31, 0xc0],
+            ] {
+                emit(&mut code, instruction);
+            }
+            if tids {
+                emit(&mut code, &[0x48, 0x8d, 0x54, 0x24, 24]); // lea rdx, [rsp+24]
+                emit(&mut code, &[0x4c, 0x8d, 0x54, 0x24, 16]); // lea r10, [rsp+16]
+            }
+        } else {
+            emit(&mut code, &[0x48, 0x89, 0xe7]); // mov rdi, rsp
+        }
+        let mut instruction = vec![0x48, 0xc7, 0xc0];
+        instruction.extend((if vfork {
+            libc::SYS_vfork as u32
+        } else if native {
+            libc::SYS_clone as u32
+        } else {
+            FORK_CALL as u32
+        }).to_le_bytes());
+        emit(&mut code, &instruction);
+        let runtime_call = [0x4c, 0x8d, 0x1d, 0x04, 0, 0, 0, 0x41, 0xff, 0x66, 0xf8];
+        emit(&mut code, &runtime_call);
+        emit(&mut code, &[0x48, 0x89, 0xc7]); // mov rdi, rax
+        emit(&mut code, &[0x48, 0x89, 0xe6]); // mov rsi, rsp
+        let mut instruction = vec![0x48, 0xc7, 0xc0];
+        instruction.extend((PROBE as u32).to_le_bytes());
+        emit(&mut code, &instruction);
+        emit(&mut code, &runtime_call);
+        let mut instruction = vec![0x48, 0xc7, 0xc0];
+        instruction.extend((EXIT as u32).to_le_bytes());
+        emit(&mut code, &instruction);
+        emit(&mut code, &runtime_call);
+        Self::from_code(code)
+    }
+
     fn from_code(code: Vec<u8>) -> Self {
         let mut image = vec![0u8; 8192];
         image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -495,6 +717,9 @@ impl TestCage {
             (EXIT, exit as threei::RawCallFunc),
             (CLONE_THREAD_CALL, clone_thread as threei::RawCallFunc),
             (THREAD_EXIT, thread_exit as threei::RawCallFunc),
+            (FORK_CALL, fork_thread as threei::RawCallFunc),
+            (WAIT_THREAD, wait_thread as threei::RawCallFunc),
+            (MARK_THREAD, mark_thread as threei::RawCallFunc),
         ] {
             assert_eq!(
                 threei::register_handler(
@@ -536,7 +761,10 @@ impl TestCage {
             true,
         )?;
         let result = (|| {
-            cage::initialize_reserved_vmmap(&self.core, base, length, RUNTIME.guest_address_bits()?)?;
+            cage::initialize_reserved_vmmap(
+                &self.core, base, length, RUNTIME.guest_address_bits()?,
+                RUNTIME.syscall_pointer_translation(),
+            )?;
             threei::set_cage_runtime(self.id, RUNTIME_TYPE_LFI);
             RUNTIME.init_cage(self.id, fixture.0.to_str().unwrap(), &args(), false)?;
             cage::initialize_heap(&self.core)?;
@@ -763,20 +991,33 @@ fn memory_dispatch_tracks_and_verifies_guest_mappings() {
         memory_syscall(cage.id, MUNMAP_SYSCALL, [addr, page, 0, 0, 0, 0]),
         0
     );
+    let shared = memory_syscall(
+        cage.id,
+        MMAP_SYSCALL,
+        [
+            0,
+            page,
+            (libc::PROT_READ | libc::PROT_WRITE) as u64,
+            (libc::MAP_SHARED | libc::MAP_ANONYMOUS) as u64,
+            u64::MAX,
+            0,
+        ],
+    );
+    assert!(shared > 0);
     assert_eq!(
-        memory_syscall(
+        RUNTIME.do_mprotect(
             cage.id,
-            MMAP_SYSCALL,
-            [
-                0,
-                page,
-                libc::PROT_READ as u64,
-                (libc::MAP_SHARED | libc::MAP_ANONYMOUS) as u64,
-                u64::MAX,
-                0
-            ]
+            &LindMprotectArgs {
+                address: shared as u64,
+                length: page,
+                prot: rx as i32,
+            },
         ),
-        -(Errno::ENOSYS as i64)
+        Err(LindError::Other(Errno::EACCES))
+    );
+    assert_eq!(
+        memory_syscall(cage.id, MUNMAP_SYSCALL, [shared as u64, page, 0, 0, 0, 0]),
+        0
     );
     assert_eq!(
         memory_syscall(cage.id, SHMAT_SYSCALL, [0, 0, 0, 0, 0, 0]),
@@ -821,6 +1062,77 @@ fn memory_dispatch_tracks_and_verifies_guest_mappings() {
         memory_syscall(cage.id, BRK_SYSCALL, [heap, 0, 0, 0, 0, 0]),
         heap as i64
     );
+}
+
+#[test]
+fn shared_file_mappings_keep_their_backing_and_cannot_be_executable() {
+    let cage = TestCage::new(1912);
+    cage.load(&Fixture::new());
+    let page = 4096u64;
+    let fd = unsafe { libc::memfd_create(c"lfi-shared-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    let file = unsafe { OwnedFd::from_raw_fd(fd) };
+    assert_eq!(unsafe { libc::ftruncate(file.as_raw_fd(), (2 * page) as i64) }, 0);
+
+    let map_file = || {
+        let address = memory_syscall(
+            cage.id,
+            MMAP_SYSCALL,
+            [
+                0,
+                page,
+                (libc::PROT_READ | libc::PROT_WRITE) as u64,
+                (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            ],
+        );
+        assert!(address > 0);
+        assert_eq!(
+            RUNTIME.do_mmap(
+                cage.id,
+                &LindMmapArgs {
+                    address: address as u64,
+                    length: page,
+                    prot: libc::PROT_READ | libc::PROT_WRITE,
+                    flags: libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd: file.as_raw_fd(),
+                    offset: page as i64,
+                },
+                false,
+            ),
+            Ok(address as u64)
+        );
+        address as u64
+    };
+    let first = map_file();
+    let second = map_file();
+    let first_ptr = RUNTIME.get_host_address(cage.id, first).unwrap() as *mut u8;
+    let second_ptr = RUNTIME.get_host_address(cage.id, second).unwrap() as *mut u8;
+    unsafe { first_ptr.write(0x5a) };
+    assert_eq!(unsafe { second_ptr.read() }, 0x5a);
+    let mut byte = 0u8;
+    assert_eq!(
+        unsafe {
+            libc::pread(file.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, page as i64)
+        },
+        1
+    );
+    assert_eq!(byte, 0x5a);
+    assert_eq!(
+        RUNTIME.do_mprotect(
+            cage.id,
+            &LindMprotectArgs {
+                address: second,
+                length: page,
+                prot: libc::PROT_READ | libc::PROT_EXEC,
+            },
+        ),
+        Err(LindError::Other(Errno::EACCES))
+    );
+    drop(file);
+    unsafe { second_ptr.write(0xa5) };
+    assert_eq!(unsafe { first_ptr.read() }, 0xa5);
 }
 
 /// A failed LFI replacement can discard the old host mapping while Core still
@@ -1195,6 +1507,85 @@ fn guest_syscalls_dispatch_to_threei_and_self_exit_after_unwind() {
     assert_eq!(calls[1][1], cage.id);
 }
 
+#[test]
+#[ignore = "requires LFI_CC and the LFI musl cross-compiler"]
+fn musl_signal_handlers_return_through_rt_sigreturn() {
+    let compiler = std::env::var_os("LFI_CC").expect("LFI_CC must name the LFI musl compiler");
+    let path = std::env::temp_dir().join(format!(
+        "lind-lfi-signal-{}-{}.lfi",
+        std::process::id(),
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/lfi_signal_return.c");
+    let status = std::process::Command::new(compiler)
+        .args(["-static-pie", "-O2"])
+        .arg(source)
+        .arg("-o")
+        .arg(&path)
+        .status()
+        .expect("failed to run the LFI musl compiler");
+    assert!(status.success(), "LFI musl guest compilation failed");
+    let fixture = Fixture(path);
+    let cage = TestCage::new(1939);
+    cage.load(&fixture);
+    cage.release();
+    RUNTIME.create_thread(cage.id, THREAD, &INITIAL).unwrap();
+    cage.wait_for_exit(0);
+}
+
+#[test]
+fn native_sigaction_preserves_restorer_and_checks_arguments() {
+    let cage = TestCage::new(1938);
+    cage.load(&Fixture::new());
+    let address = memory_syscall(
+        cage.id,
+        MMAP_SYSCALL,
+        [
+            0,
+            4096,
+            (libc::PROT_READ | libc::PROT_WRITE) as u64,
+            (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
+            u64::MAX,
+            0,
+        ],
+    );
+    assert!(address > 0);
+    let address = address as u64;
+    let ptr = RUNTIME.get_host_address(cage.id, address).unwrap() as *mut KernelSigactionStruct;
+    let first = KernelSigactionStruct {
+        k_sa_handler: 0x2000,
+        sa_flags: 0x04000000,
+        sa_restorer: 0x3000,
+        sa_mask: 0x40,
+    };
+    unsafe { ptr.write(first) };
+    let call = |act, old, size| {
+        memory_syscall(
+            cage.id,
+            SIGACTION_SYSCALL,
+            [libc::SIGUSR1 as u64, act, old, size, 0, 0],
+        )
+    };
+    assert_eq!(call(address, 0, 8), 0);
+    let second = KernelSigactionStruct {
+        k_sa_handler: 0x4000,
+        sa_restorer: 0x5000,
+        ..first
+    };
+    unsafe { ptr.write(second) };
+    assert_eq!(call(address, address, 8), 0);
+    let old = unsafe { ptr.read() };
+    assert_eq!(
+        (old.k_sa_handler, old.sa_flags, old.sa_restorer, old.sa_mask),
+        (0x2000, 0x04000000, 0x3000, 0x40)
+    );
+    assert_eq!(call(address, 0, 4), -(libc::EINVAL as i64));
+    assert_eq!(call(1, 0, 8), -(libc::EFAULT as i64));
+    assert_eq!(call(address, 1, 8), -(libc::EFAULT as i64));
+    let action = cage.core.signalhandler.get(&libc::SIGUSR1).unwrap();
+    assert_eq!((action.sa_handler, action.sa_restorer), (0x4000, 0x5000));
+}
+
 /// While a guest is inside a blocked handler, reject conflicting lifecycle
 /// operations and defer external termination until the handler returns,
 /// discarding its result without re-entering guest code.
@@ -1252,4 +1643,374 @@ fn pthread_clone_runs_and_retires_both_threads() {
         .collect::<Vec<_>>();
     exited.sort_unstable();
     assert_eq!(exited, [THREAD, CHILD_THREAD]);
+}
+
+#[test]
+fn fork_resumes_both_contexts_and_rebases_private_memory() {
+    let _fork_guard = FORK_TEST_LOCK.lock().unwrap();
+    let parent = TestCage::new(1915);
+    let child = TestCage::new(FORK_CHILD);
+    parent.load(&Fixture::with_fork(true, true, false));
+    assert_eq!(
+        threei::register_handler(
+            parent.id, parent.id, parent.id,
+            sysdefs::constants::syscall_const::CLONE3_SYSCALL as u64,
+            RUNTIME_TYPE_LFI, RAWPOSIX_CAGEID, fork_thread as *const () as u64,
+            0, 0, 0, 0, 0, 0, 0,
+        ),
+        0,
+    );
+    let private = memory_syscall(parent.id, MMAP_SYSCALL, [
+        0, 4096, (libc::PROT_READ | libc::PROT_WRITE) as u64,
+        (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64, u64::MAX, 0,
+    ]);
+    assert!(private > 0);
+    let page = 4096u64;
+    let file = unsafe { libc::memfd_create(c"lfi-fork-shared".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(file >= 0);
+    let file = unsafe { OwnedFd::from_raw_fd(file) };
+    assert_eq!(unsafe { libc::ftruncate(file.as_raw_fd(), (2 * page) as i64) }, 0);
+    let reader = unsafe { libc::dup(file.as_raw_fd()) };
+    assert!(reader >= 0);
+    let reader = unsafe { OwnedFd::from_raw_fd(reader) };
+    let shared = memory_syscall(parent.id, MMAP_SYSCALL, [
+        0, page * 2, (libc::PROT_READ | libc::PROT_WRITE) as u64,
+        (libc::MAP_SHARED | libc::MAP_ANONYMOUS) as u64, u64::MAX, 0,
+    ]);
+    assert!(shared > 0);
+    let shared = shared as u64;
+    RUNTIME.do_mmap(parent.id, &LindMmapArgs {
+        address: shared, length: page * 2, prot: libc::PROT_READ | libc::PROT_WRITE,
+        flags: libc::MAP_SHARED | libc::MAP_FIXED, fd: file.as_raw_fd(), offset: 0,
+    }, false).unwrap();
+    {
+        let mut map = parent.core.vmmap.write();
+        let start = map.user_to_page_num(shared as usize);
+        map.add_entry_with_overwrite(
+            start, 2, libc::PROT_READ | libc::PROT_WRITE, libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_FIXED, cage::MemoryBackingType::FileDescriptor(0),
+            0, (page * 2) as i64, parent.id,
+        ).unwrap();
+    }
+
+    unsafe { (shared as *mut u8).write(0x41) };
+    assert_eq!(
+        memory_syscall(parent.id, MPROTECT_SYSCALL,
+            [shared + page, page, libc::PROT_NONE as u64, 0, 0, 0]),
+        0,
+    );
+    drop(file);
+    *child.core.vmmap.write() = parent.core.vmmap.read().clone();
+    RUNTIME.create_thread(parent.id, THREAD, &INITIAL).unwrap();
+    for cage in [&parent, &child] {
+        let gate = cage.calls.gate.lock().unwrap();
+        let (_gate, timeout) = cage.calls.changed
+            .wait_timeout_while(gate, Duration::from_secs(5), |gate| !gate.0)
+            .unwrap();
+        assert!(!timeout.timed_out(), "cage {} did not reach probe", cage.id);
+    }
+    let parent_call = parent.calls.args.lock().unwrap()[0];
+    let child_call = child.calls.args.lock().unwrap()[0];
+    assert_eq!(parent_call[0], child.id);
+    assert_eq!(child_call[0], 0);
+    assert_ne!(parent_call[2], child_call[2]);
+    let original_stack = parent_call[2];
+    let child_stack = RUNTIME.get_host_address(child.id, original_stack).unwrap();
+    let child_shared = RUNTIME.get_host_address(child.id, shared).unwrap();
+    assert_eq!(child_stack, child_call[2]);
+    assert_eq!(RUNTIME.get_guest_address(child.id, child_stack), Ok(original_stack));
+    unsafe {
+        assert_eq!(*(child_stack as *const u64).add(15), 0x1234);
+        assert_eq!(*((original_stack + 24) as *const i32), child.id as i32);
+        assert_eq!(*((child_stack + 16) as *const i32), child.id as i32);
+        assert_eq!(*((child_stack - 224) as *const u64), 0x12345678);
+        assert_eq!(*((original_stack - 224) as *const u64), 0x12345678);
+        *(child_stack as *mut u64).add(15) = 0x5678;
+        assert_eq!(*(original_stack as *const u64).add(15), 0x1234);
+        assert_eq!(*(child_shared as *const u8), 0x41);
+        *(child_shared as *mut u8) = 0x42;
+        assert_eq!(*(shared as *const u8), 0x42);
+    }
+    let mut byte = 0u8;
+    assert_eq!(unsafe { libc::pread(reader.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, 0) }, 1);
+    assert_eq!(byte, 0x42);
+    assert_eq!(
+        memory_syscall(child.id, MPROTECT_SYSCALL,
+            [shared + page, page, (libc::PROT_READ | libc::PROT_WRITE) as u64, 0, 0, 0]),
+        0,
+    );
+    let child_private = RUNTIME.get_host_address(child.id, private as u64).unwrap();
+    assert_eq!(
+        memory_syscall(child.id, MMAP_SYSCALL, [
+            child_private, page, (libc::PROT_READ | libc::PROT_WRITE) as u64,
+            (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED) as u64,
+            u64::MAX, 0,
+        ]),
+        child_private as i64,
+    );
+    unsafe { *((child_shared + page) as *mut u8) = 0x43 };
+    assert_eq!(unsafe { libc::pread(reader.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, page as i64) }, 1);
+    assert_eq!(byte, 0x43);
+    parent.release();
+    parent.wait_for_exit(33);
+    unsafe { assert_eq!(*(child_stack as *const u64).add(15), 0x5678) };
+    child.release();
+    child.wait_for_exit(33);
+}
+
+#[test]
+fn native_fork_restores_scratch_on_shared_stack() {
+    let _fork_guard = FORK_TEST_LOCK.lock().unwrap();
+    let parent = TestCage::new(1920);
+    let child = TestCage::new(FORK_CHILD);
+    parent.load(&Fixture::with_fork(true, false, false));
+    assert_eq!(
+        threei::register_handler(
+            parent.id, parent.id, parent.id,
+            sysdefs::constants::syscall_const::CLONE3_SYSCALL as u64,
+            RUNTIME_TYPE_LFI, RAWPOSIX_CAGEID, fork_thread as *const () as u64,
+            0, 0, 0, 0, 0, 0, 0,
+        ),
+        0,
+    );
+    let (stack, length) = {
+        let map = parent.core.vmmap.read();
+        let (_, entry) = map.entries.iter().find(|(_, entry)| {
+            entry.npages * 4096 == 2 * 1024 * 1024
+                && entry.prot == libc::PROT_READ | libc::PROT_WRITE
+        }).expect("initial stack mapping");
+        (map.page_num_to_user(entry.page_num) as u64, entry.npages * 4096)
+    };
+    let saved = unsafe { std::slice::from_raw_parts(stack as *const u8, length) }.to_vec();
+    assert_eq!(
+        memory_syscall(parent.id, MMAP_SYSCALL, [
+            stack, length as u64, (libc::PROT_READ | libc::PROT_WRITE) as u64,
+            (libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED) as u64, u64::MAX, 0,
+        ]),
+        stack as i64,
+    );
+    unsafe { std::ptr::copy_nonoverlapping(saved.as_ptr(), stack as *mut u8, length) };
+    RUNTIME.create_thread(parent.id, THREAD, &INITIAL).unwrap();
+    for cage in [&parent, &child] {
+        let gate = cage.calls.gate.lock().unwrap();
+        let (_gate, timeout) = cage.calls.changed
+            .wait_timeout_while(gate, Duration::from_secs(5), |gate| !gate.0)
+            .unwrap();
+        assert!(!timeout.timed_out());
+    }
+    let parent_call = parent.calls.args.lock().unwrap()[0];
+    let child_call = child.calls.args.lock().unwrap()[0];
+    assert_eq!(parent_call[0], child.id);
+    assert_eq!(child_call[0], 0);
+    unsafe {
+        assert_eq!(*((parent_call[2] - 224) as *const u64), 0x12345678);
+        assert_eq!(*((child_call[2] - 224) as *const u64), 0x12345678);
+    }
+    parent.release();
+    child.release();
+    parent.wait_for_exit(33);
+    child.wait_for_exit(33);
+}
+
+#[test]
+fn native_fork_passes_through_rawposix_and_copies_handler_table() {
+    const CHILD: u64 = 2;
+    if std::env::var_os("LFI_REAL_FORK_TEST_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native_fork_passes_through_rawposix_and_copies_handler_table", "--nocapture"])
+            .env("LFI_REAL_FORK_TEST_CHILD", "1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    rawposix::init::rawposix_start(0);
+    let parent = TestCage::new(1);
+    let child_calls = Arc::new(Calls::default());
+    CALLS.lock().unwrap().insert(CHILD, child_calls.clone());
+    assert_eq!(
+        threei::register_handler(
+            0, WASMTIME_CAGEID, RAWPOSIX_CAGEID,
+            sysdefs::constants::syscall_const::CLONE3_SYSCALL as u64,
+            RUNTIME_TYPE_LFI, WASMTIME_CAGEID, fork_shim as *const () as u64,
+            0, 0, 0, 0, 0, 0, 0,
+        ),
+        0,
+    );
+    let vfork = std::env::var_os("LFI_REAL_VFORK_TEST").is_some();
+    let multithreaded = std::env::var_os("LFI_MULTITHREADED_FORK_TEST").is_some();
+    let fixture = if multithreaded {
+        Fixture::with_multithreaded_fork()
+    } else {
+        Fixture::with_fork(true, false, vfork)
+    };
+    parent.load(&fixture);
+    let changing = if multithreaded {
+        let address = memory_syscall(parent.id, MMAP_SYSCALL, [
+            0, 4096, (libc::PROT_READ | libc::PROT_WRITE) as u64,
+            (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64, u64::MAX, 0,
+        ]);
+        assert!(address > 0);
+        let running = Arc::new(AtomicBool::new(true));
+        let thread_running = running.clone();
+        let id = parent.id;
+        let worker = std::thread::spawn(move || {
+            while thread_running.load(Ordering::Acquire) {
+                for prot in [libc::PROT_READ, libc::PROT_READ | libc::PROT_WRITE] {
+                    assert_eq!(memory_syscall(id, MPROTECT_SYSCALL, [
+                        address as u64, 4096, prot as u64, 0, 0, 0,
+                    ]), 0);
+                }
+            }
+        });
+        Some((running, worker))
+    } else {
+        None
+    };
+    let copy_failure = std::env::var_os("LFI_REAL_FORK_COPY_FAILURE").is_some();
+    if copy_failure {
+        let address = memory_syscall(parent.id, libc::SYS_mmap as i32, [
+            0, 4096, libc::PROT_NONE as u64,
+            (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64, u64::MAX, 0,
+        ]);
+        assert!(address > 0);
+        let fd = unsafe { libc::memfd_create(c"lfi-fork-copy-failure".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        RUNTIME.do_mmap(parent.id, &LindMmapArgs {
+            address: address as u64,
+            length: 4096,
+            prot: libc::PROT_NONE,
+            flags: libc::MAP_FIXED | libc::MAP_PRIVATE,
+            fd,
+            offset: 0,
+        }, false).unwrap();
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+    }
+    RUNTIME.create_thread(parent.id, THREAD, &INITIAL).unwrap();
+    if let Some((running, worker)) = changing {
+        for calls in [&parent.calls, &child_calls] {
+            let gate = calls.gate.lock().unwrap();
+            let (_gate, timeout) = calls.changed.wait_timeout_while(gate, Duration::from_secs(5), |_| {
+                let count = calls.args.lock().unwrap().len();
+                count < if Arc::ptr_eq(calls, &parent.calls) { 2 } else { 1 }
+            }).unwrap();
+            assert!(!timeout.timed_out(), "multithreaded fork did not reach both continuations");
+        }
+        running.store(false, Ordering::Release);
+        worker.join().unwrap();
+        let parent_calls = parent.calls.args.lock().unwrap();
+        assert!(parent_calls.iter().any(|call| call[0] == SIBLING_PROBE));
+        assert!(parent_calls.iter().any(|call| call[0] == CHILD));
+        drop(parent_calls);
+        assert_eq!(child_calls.args.lock().unwrap()[0][0], 0);
+        parent.release();
+        child_calls.gate.lock().unwrap().1 = true;
+        child_calls.changed.notify_all();
+        parent.wait_for_exit(33);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cage::get_cage(CHILD).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(cage::get_cage(CHILD).is_none());
+        CALLS.lock().unwrap().remove(&CHILD);
+        return;
+    }
+    if std::env::var_os("LFI_REAL_FORK_FORCE_FAILURE").is_some() || copy_failure {
+        let gate = parent.calls.gate.lock().unwrap();
+        let (gate, timeout) = parent.calls.changed
+            .wait_timeout_while(gate, Duration::from_secs(5), |gate| !gate.0)
+            .unwrap();
+        assert!(!timeout.timed_out());
+        drop(gate);
+        let expected = if copy_failure { Errno::EIO } else { Errno::EBUSY };
+        assert_eq!(parent.calls.args.lock().unwrap()[0][0] as i64, -(expected as i64));
+        assert!(cage::get_cage(CHILD).is_none());
+        assert_eq!(parent.core.child_num.load(Ordering::Acquire), 0);
+        assert_eq!(threei::get_cage_runtime(CHILD), None);
+        RUNTIME.do_mmap(CHILD, &LindMmapArgs {
+            address: 0,
+            length: RUNTIME.reservation_size().unwrap(),
+            prot: libc::PROT_NONE,
+            flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            fd: -1,
+            offset: 0,
+        }, true).unwrap();
+        RUNTIME.terminate_cage(CHILD).unwrap();
+        parent.release();
+        parent.wait_for_exit(33);
+        return;
+    }
+    if vfork {
+        let gate = child_calls.gate.lock().unwrap();
+        let (gate, timeout) = child_calls.changed
+            .wait_timeout_while(gate, Duration::from_secs(5), |gate| !gate.0)
+            .unwrap();
+        assert!(!timeout.timed_out());
+        drop(gate);
+        assert!(parent.calls.args.lock().unwrap().is_empty());
+        child_calls.gate.lock().unwrap().1 = true;
+        child_calls.changed.notify_all();
+    }
+    for calls in [&parent.calls, &child_calls] {
+        let gate = calls.gate.lock().unwrap();
+        let (_gate, timeout) = calls.changed
+            .wait_timeout_while(gate, Duration::from_secs(5), |gate| !gate.0)
+            .unwrap();
+        assert!(!timeout.timed_out(), "fork did not reach both continuations");
+    }
+    assert_eq!(parent.calls.args.lock().unwrap()[0][0], CHILD);
+    assert_eq!(child_calls.args.lock().unwrap()[0][0], 0);
+    let child = cage::get_cage(CHILD);
+    parent.release();
+    parent.wait_for_exit(33);
+    child_calls.gate.lock().unwrap().1 = true;
+    child_calls.changed.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cage::get_cage(CHILD).is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(cage::get_cage(CHILD).is_none());
+    if let Some(child) = child {
+        assert!(matches!(*child.final_exit_status.read(), Some(cage::ExitStatus::Exited(33))));
+    }
+    CALLS.lock().unwrap().remove(&CHILD);
+}
+
+#[test]
+fn failed_fork_rolls_back_rawposix_child() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native_fork_passes_through_rawposix_and_copies_handler_table", "--nocapture"])
+        .env("LFI_REAL_FORK_TEST_CHILD", "1")
+        .env("LFI_REAL_FORK_FORCE_FAILURE", "1")
+        .status().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn failed_mapping_copy_rolls_back_rawposix_child() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native_fork_passes_through_rawposix_and_copies_handler_table", "--nocapture"])
+        .env("LFI_REAL_FORK_TEST_CHILD", "1")
+        .env("LFI_REAL_FORK_COPY_FAILURE", "1")
+        .status().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn multithreaded_fork_copies_during_mapping_changes() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native_fork_passes_through_rawposix_and_copies_handler_table", "--nocapture"])
+        .env("LFI_REAL_FORK_TEST_CHILD", "1")
+        .env("LFI_MULTITHREADED_FORK_TEST", "1")
+        .status().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn vfork_waits_for_child_exit_after_syscall_unwind() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native_fork_passes_through_rawposix_and_copies_handler_table", "--nocapture"])
+        .env("LFI_REAL_FORK_TEST_CHILD", "1")
+        .env("LFI_REAL_VFORK_TEST", "1")
+        .status().unwrap();
+    assert!(status.success());
 }

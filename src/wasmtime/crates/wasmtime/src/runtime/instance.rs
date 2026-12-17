@@ -14,7 +14,7 @@ use crate::{
 use crate::{ValRaw, ValType, prelude::*};
 use alloc::sync::Arc;
 use cage::DashMap;
-use cage::memory::{fork_vmmap, init_vmmap};
+use cage::memory::init_vmmap;
 use core::ptr::NonNull;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -487,9 +487,7 @@ impl Instance {
     ///
     /// - `InstantiateChild { parent_cageid, child_cageid }` corresponds to fork
     ///   semantics. After discovering the child instance’s memory base, lind-wasm
-    ///   clones the parent’s memory mappings / state into the child via
-    ///   `fork_vmmap`, so the child begins with the same address-space contents as
-    ///   the parent.
+    ///   uses the memory snapshot already copied at the fork capture point.
     ///
     /// - `InstantiateLib { cageid, memory_base }` initializes memory for a
     ///   dynamically loaded library instance by allocating its linear-memory region
@@ -520,8 +518,7 @@ impl Instance {
         //
         // In the case of `InstantiateType::InstantiateChild { parent_cageid, child_cageid }`, which
         // corresponds to a module created via fork. In this case, after the child’s memory is
-        // initialized, we must also copy the parent’s memory state (`fork_vmmap`) into the child t
-        // o have correct fork semantics.
+        // initialized, the child's memory has already been copied at the capture point.
         match instantiate_type {
             // InstantiateFirst: this is the first wasm instance
             InstantiateType::InstantiateFirst(cageid) => {
@@ -561,7 +558,7 @@ impl Instance {
                 // since this should be taken care of when we fork the entire memory region from parent
                 // therefore in this case, we only need to:
                 // 1. set memory base address
-                // 2. fork the memory space from parent
+                // 2. use the memory already copied from the parent
                 let export_memory = store
                     .0
                     .all_memories()
@@ -576,7 +573,6 @@ impl Instance {
                     }
                 };
 
-                fork_vmmap(parent_cageid as u64, child_cageid);
 
                 // For child instances, the stack arena is inherited from the parent cage, and grate calls
                 // only works at static build, so we only need to fork the stack arena base if dylink is not enabled.

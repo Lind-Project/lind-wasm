@@ -58,6 +58,8 @@ pub enum VmmapBitWidth {
     Vmmap64Bit,
 }
 
+pub use lind_if::SyscallPointerTranslation;
+
 /// Used to identify whether the vmmap entry is backed anonymously,
 /// by an fd, or by a shared memory segment
 ///
@@ -300,6 +302,8 @@ pub struct Vmmap {
     pub end_address: usize,   // end address of valid vmmap address range
     pub heap_start: usize,    // start of heap memory
     pub user_addr_bit_width: VmmapBitWidth, // Indicates the bit width of the user address space (32-bit or 64-bit)
+    /// How syscall pointer arguments are converted to host addresses.
+    pub syscall_pointer_translation: SyscallPointerTranslation,
 }
 
 #[allow(dead_code)]
@@ -330,6 +334,7 @@ impl Vmmap {
             end_address: DEFAULT_VMMAP_SIZE,
             heap_start: 0,
             user_addr_bit_width: VmmapBitWidth::Vmmap32Bit,
+            syscall_pointer_translation: SyscallPointerTranslation::AlreadyHost,
         }
     }
 
@@ -347,6 +352,7 @@ impl Vmmap {
         self.end_address = DEFAULT_VMMAP_SIZE;
         self.heap_start = 0;
         self.user_addr_bit_width = VmmapBitWidth::Vmmap32Bit;
+        self.syscall_pointer_translation = SyscallPointerTranslation::AlreadyHost;
     }
 
     /// Rounds up a page number to the nearest multiple of pages_per_map
@@ -382,13 +388,56 @@ impl Vmmap {
         self.guest_base = guest_base;
     }
 
+    /// Select the address width and its usual syscall pointer convention.
+    /// A runtime with a different convention can override the pointer policy.
+    pub fn set_user_addr_bit_width(&mut self, width: VmmapBitWidth) {
+        self.user_addr_bit_width = width;
+        self.syscall_pointer_translation = match width {
+            VmmapBitWidth::Vmmap32Bit => SyscallPointerTranslation::AlreadyHost,
+            VmmapBitWidth::Vmmap64Bit => SyscallPointerTranslation::GuestBaseOffset,
+        };
+    }
+
     /// Wasm glibc already translates pointer arguments to host addresses.
-    /// Native callers pass guest pointers. Preserve NULL in both ABIs.
+    /// Other runtimes can request guest-to-host translation. Preserve NULL.
     pub fn guest_ptr_to_sys(&self, ptr: usize) -> usize {
-        if ptr == 0 || self.user_addr_bit_width == VmmapBitWidth::Vmmap32Bit {
-            return ptr;
+        self.checked_guest_ptr_to_sys(ptr, 0)
+            .expect("guest_ptr_to_sys: missing host base or address overflow")
+    }
+
+    /// Translate a syscall pointer and check range arithmetic and length.
+    /// Unlike user_to_sys, syscall pointers may already be host addresses or
+    /// may lie below guest_base. This does not check ownership or permissions.
+    pub fn checked_guest_ptr_to_sys(&self, ptr: usize, length: usize) -> Option<usize> {
+        ptr.checked_add(length)?;
+        if length > isize::MAX as usize {
+            return None;
         }
-        ptr.wrapping_add(self.host_base.unwrap().wrapping_sub(self.guest_base))
+        let host = if ptr == 0 {
+            0
+        } else {
+            match self.syscall_pointer_translation {
+                SyscallPointerTranslation::AlreadyHost => ptr,
+                SyscallPointerTranslation::GuestBaseOffset => {
+                    let base = self.host_base?;
+                    if ptr >= self.guest_base {
+                        base.checked_add(ptr - self.guest_base)?
+                    } else {
+                        base.checked_sub(self.guest_base - ptr)?
+                    }
+                }
+                SyscallPointerTranslation::Low32Offset => {
+                    let offset = ptr & u32::MAX as usize;
+                    let end = offset.checked_add(length)?;
+                    if end as u64 > 1u64 << 32 {
+                        return None;
+                    }
+                    self.host_base?.checked_add(offset)?
+                }
+            }
+        };
+        host.checked_add(length)?;
+        Some(host)
     }
 
     /// Sets the heap start page number for the memory
@@ -411,6 +460,9 @@ impl Vmmap {
     }
 
     pub fn checked_user_to_sys(&self, address: usize) -> Option<usize> {
+        if self.syscall_pointer_translation == SyscallPointerTranslation::Low32Offset {
+            return self.host_base?.checked_add(address & u32::MAX as usize);
+        }
         if self.user_addr_bit_width == VmmapBitWidth::Vmmap32Bit {
             u32::try_from(address).ok()?;
         }
@@ -452,7 +504,12 @@ impl Vmmap {
     }
 
     pub fn user_to_page_num(&self, user_addr: usize) -> usize {
-        (user_addr - self.guest_base) >> PAGESHIFT
+        let offset = if self.syscall_pointer_translation == SyscallPointerTranslation::Low32Offset {
+            user_addr & u32::MAX as usize
+        } else {
+            user_addr - self.guest_base
+        };
+        offset >> PAGESHIFT
     }
 
     pub fn sys_to_page_num(&self, sys_addr: usize) -> usize {
@@ -1426,7 +1483,7 @@ mod tests {
         let root_base = 0x7ffe_8000_0000;
         let child_base = 0x7ffd_0000_0000;
         let mut vmmap = Vmmap::new();
-        vmmap.user_addr_bit_width = VmmapBitWidth::Vmmap64Bit;
+        vmmap.set_user_addr_bit_width(VmmapBitWidth::Vmmap64Bit);
         vmmap.set_bases(child_base, root_base);
 
         let user = root_base + 0x1234_5000;
@@ -1443,6 +1500,10 @@ mod tests {
         vmmap.clear();
         assert_eq!(vmmap.host_base, None);
         assert_eq!(vmmap.guest_base, 0);
+        assert_eq!(
+            vmmap.syscall_pointer_translation,
+            SyscallPointerTranslation::AlreadyHost
+        );
     }
 
     #[test]
@@ -1454,6 +1515,61 @@ mod tests {
         assert_eq!(vmmap.sys_to_user(host), 0x1000);
         assert_eq!(vmmap.guest_ptr_to_sys(host), host);
         assert_eq!(vmmap.checked_user_to_sys(0x1_0000_0000), None);
+    }
+
+    #[test]
+    fn syscall_pointer_policy_is_independent_of_address_width() {
+        let mut vmmap = Vmmap::new();
+        vmmap.set_bases(0x2_0000_0000, 0);
+        vmmap.syscall_pointer_translation = SyscallPointerTranslation::GuestBaseOffset;
+        assert_eq!(vmmap.guest_ptr_to_sys(0x1000), 0x2_0000_1000);
+        assert_eq!(vmmap.guest_ptr_to_sys(0), 0);
+
+        vmmap.set_user_addr_bit_width(VmmapBitWidth::Vmmap64Bit);
+        vmmap.syscall_pointer_translation = SyscallPointerTranslation::AlreadyHost;
+        assert_eq!(vmmap.guest_ptr_to_sys(0x2_0000_1000), 0x2_0000_1000);
+    }
+
+    #[test]
+    fn low_32_bit_syscall_pointers_use_the_current_base() {
+        let mut vmmap = Vmmap::new();
+        vmmap.set_user_addr_bit_width(VmmapBitWidth::Vmmap64Bit);
+        vmmap.set_bases(0x2_0000_0000, 0x1_0000_0000);
+        vmmap.syscall_pointer_translation = SyscallPointerTranslation::Low32Offset;
+        assert_eq!(vmmap.guest_ptr_to_sys(0x1_0000_1000), 0x2_0000_1000);
+        assert_eq!(vmmap.guest_ptr_to_sys(0x2_0000_1000), 0x2_0000_1000);
+        assert_eq!(vmmap.guest_ptr_to_sys(0), 0);
+        assert_eq!(vmmap.checked_user_to_sys(0x1_0000_1000), Some(0x2_0000_1000));
+        assert_eq!(vmmap.checked_user_to_sys(0x2_0000_1000), Some(0x2_0000_1000));
+        assert_eq!(vmmap.user_to_page_num(0x1_0000_1000), 1);
+        assert_eq!(vmmap.user_to_page_num(0x2_0000_1000), 1);
+        assert_eq!(vmmap.sys_to_user(0x2_0000_1000), 0x1_0000_1000);
+    }
+
+    #[test]
+    fn checked_syscall_pointer_ranges_follow_the_pointer_policy() {
+        let mut vmmap = Vmmap::new();
+        vmmap.set_bases(0x2_0000_0000, 0x1_0000_0000);
+        vmmap.syscall_pointer_translation = SyscallPointerTranslation::GuestBaseOffset;
+        assert_eq!(
+            vmmap.checked_guest_ptr_to_sys(0xffff_f000, 0x1000),
+            Some(0x1_ffff_f000)
+        );
+        assert_eq!(vmmap.checked_guest_ptr_to_sys(0, 1), Some(0));
+        assert_eq!(vmmap.checked_guest_ptr_to_sys(usize::MAX, 1), None);
+        vmmap.set_bases(usize::MAX - 2, 0);
+        assert_eq!(vmmap.checked_guest_ptr_to_sys(4, 0), None);
+        assert!(std::panic::catch_unwind(|| vmmap.guest_ptr_to_sys(4)).is_err());
+
+        vmmap.set_bases(0x2_0000_0000, 0x1_0000_0000);
+        vmmap.syscall_pointer_translation = SyscallPointerTranslation::AlreadyHost;
+        assert_eq!(vmmap.checked_guest_ptr_to_sys(0x1234, 1), Some(0x1234));
+        vmmap.syscall_pointer_translation = SyscallPointerTranslation::Low32Offset;
+        assert_eq!(
+            vmmap.checked_guest_ptr_to_sys(0x1_ffff_ffff, 1),
+            Some(0x2_ffff_ffff)
+        );
+        assert_eq!(vmmap.checked_guest_ptr_to_sys(0x1_ffff_ffff, 2), None);
     }
 
     /// Test: Change protection on entire continuous region

@@ -8,7 +8,72 @@ use lind_runtimes::{
     lind_wasm::lind_if::WasmRuntime,
 };
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 static WASM: WasmRuntime = WasmRuntime::new();
+
+#[test]
+fn wasm_sigaction_retains_legacy_layout() {
+    let id = cage::alloc_cage_id().unwrap();
+    let runtime_type = sysdefs::constants::lind_platform_const::RUNTIME_TYPE_WASMTIME;
+    cage::register_runtime(runtime_type, &WASM);
+    cage::add_cage(id, cage::Cage::new(id, id, "/".into(), runtime_type));
+
+    let action = sysdefs::data::fs_struct::SigactionStruct {
+        sa_handler: 42,
+        sa_mask: 0x40,
+        sa_flags: 0x1234,
+    };
+    let mut old = sysdefs::data::fs_struct::SigactionStruct::default();
+    let invoke = |act, old| {
+        rawposix::sys_calls::sigaction_syscall(
+            id, libc::SIGUSR1 as u64, id, act, id, old, id, 0, id, 0, id, 0, id,
+        )
+    };
+    assert_eq!(invoke(&action as *const _ as u64, 0), 0);
+    assert_eq!(invoke(0, &mut old as *mut _ as u64), 0);
+    assert_eq!(
+        (old.sa_handler, old.sa_mask, old.sa_flags),
+        (42, 0x40, 0x1234)
+    );
+    cage::remove_cage(id);
+}
+
+#[test]
+fn mpk_sigaction_uses_native_layout() {
+    let id = cage::alloc_cage_id().unwrap();
+    let runtime_type = sysdefs::constants::lind_platform_const::RUNTIME_TYPE_MPK;
+    cage::register_runtime(runtime_type, &MpkRuntime);
+    cage::add_cage(id, cage::Cage::new(id, id, "/".into(), runtime_type));
+    let core = cage::get_cage(id).unwrap();
+    core.vmmap.write().set_bases(0, 0);
+
+    let action = sysdefs::data::fs_struct::KernelSigactionStruct {
+        k_sa_handler: 42,
+        sa_flags: 0x04000000,
+        sa_restorer: 64,
+        sa_mask: 0x40,
+    };
+    let mut old = sysdefs::data::fs_struct::KernelSigactionStruct::default();
+    let invoke = |act, old| {
+        rawposix::sys_calls::sigaction_syscall(
+            id, libc::SIGUSR1 as u64, id, act, id, old, id, 8, id, 0, id, 0, id,
+        )
+    };
+    assert_eq!(invoke(&action as *const _ as u64, 0), 0);
+    assert_eq!(invoke(0, &mut old as *mut _ as u64), 0);
+    assert_eq!(
+        (old.k_sa_handler, old.sa_flags, old.sa_restorer, old.sa_mask),
+        (42, 0x04000000, 64, 0x40)
+    );
+    cage::remove_cage(id);
+}
+
+struct UnusedCopier;
+impl lind_if::VmmapCopier for UnusedCopier {
+    fn copy(&self) -> LindResult<()> {
+        Err(LindError::Other(Errno::EINVAL))
+    }
+}
 
 fn runtimes() -> [&'static dyn LindRuntime; 2] {
     [&WASM, &MpkRuntime]
@@ -179,7 +244,7 @@ fn unmigrated_lifecycle_and_reservation_operations_fail_explicitly() {
     for runtime in runtimes() {
         assert_unimplemented(runtime.belongs_to_runtime("program"));
         assert_unimplemented(runtime.get_host_address(1, 0x1000));
-        assert_unimplemented(runtime.get_cage_abi(1));
+        assert_eq!(runtime.get_cage_abi(1), Err(LindError::Other(Errno::ENOENT)));
         assert_unimplemented(runtime.init_cage(2, "program", &init, true));
         assert_eq!(
             runtime.do_mmap(1, &mmap, true),
@@ -204,10 +269,17 @@ fn staging_operations_reject_unstaged_cages() {
         tls: None,
     };
     for runtime in runtimes() {
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&called);
         assert!(matches!(
-            runtime.apply_staging_cage(2, 1),
+            runtime.apply_staging_cage(
+                2,
+                1,
+                Box::new(move || observed.store(true, std::sync::atomic::Ordering::SeqCst)),
+            ),
             Err(LindError::Other(Errno::EINVAL))
         ));
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
         assert!(matches!(
             runtime.create_thread(1, 2, &clone),
             Err(LindError::Other(Errno::EINVAL))
@@ -236,7 +308,7 @@ fn duplicate_rejects_unsupported_and_inconsistent_requests() {
     };
 
     for runtime in runtimes() {
-        einval(runtime.duplicate_cage(1, 1));
+        einval(runtime.duplicate_cage(1, 1, Arc::new(UnusedCopier)));
         assert_unimplemented(runtime.duplicate_thread(
             1,
             1,

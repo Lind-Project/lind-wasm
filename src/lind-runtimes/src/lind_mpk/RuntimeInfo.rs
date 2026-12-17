@@ -1374,8 +1374,8 @@ pub(super) type MpkThreads = Arc<RwLock<HashMap<pid_t, MpkCageThreadInfo>>>;
 /// Reservation and preparation own their resources until the prepared image
 /// moves to the worker. Running owns the loaded image and its thread map.
 /// Termination releases the image and retains the supervisor resources until
-/// handles needing them are gone. Fork starts in Running; exec replaces its
-/// image and transfers the surviving thread. The lock is not held while guest
+/// handles needing them are gone. Fork transitions from Reserved to Running;
+/// exec replaces its image and transfers the surviving thread. The lock is not held while guest
 /// code executes. Terminating keeps the table slot reserved while the thread
 /// map and image are cleaned up without holding the lifecycle lock.
 pub(super) enum InitialMpkState {
@@ -1462,7 +1462,7 @@ impl InitialMpkState {
     }
 }
 
-/// Stable runtime-owned cage entries, installed at reservation or fork.
+/// Stable runtime-owned cage entries, installed at reservation.
 static MPK_CAGES: CageTable<MpkCage> = CageTable::new();
 
 pub(super) fn mpk_cage(cage_id: u64) -> Option<Arc<MpkCage>> {
@@ -1494,6 +1494,25 @@ pub(super) fn insert_forked_mpk_cage(cage_id: u64, image: MpkImage) -> anyhow::R
         .map_err(|_| anyhow::anyhow!("MPK cage {cage_id} already exists"))
 }
 
+/// Transfer an existing child reservation into a running forked cage.
+pub(super) fn activate_forked_mpk_cage(cage_id: u64, image: MpkImage) -> anyhow::Result<()> {
+    let cage = mpk_cage(cage_id).ok_or_else(|| anyhow::anyhow!("MPK cage {cage_id} not found"))?;
+    let mut state = cage.lifecycle.write().unwrap();
+    let InitialMpkState::Reserved(reservation) = &*state else {
+        anyhow::bail!("MPK cage {cage_id} has no fork reservation");
+    };
+    anyhow::ensure!(
+        reservation.base() != 0 && reservation.base() == image.memory_base as usize,
+        "MPK cage {cage_id} reservation does not match fork image"
+    );
+    reservation.take();
+    *state = InitialMpkState::Running {
+        image,
+        threads: Arc::new(RwLock::new(HashMap::new())),
+    };
+    Ok(())
+}
+
 /// Replaces a running cage's image without replacing its lifecycle entry.
 pub(super) fn replace_mpk_image(
     cage_id: u64,
@@ -1522,6 +1541,7 @@ pub(super) fn replace_mpk_image(
 #[cfg(test)]
 mod cage_lifecycle_tests {
     use super::*;
+    use lind_if::{LindMmapArgs, LindRuntime};
     use sysdefs::constants::lind_platform_const::MAX_CAGEID;
 
     unsafe extern "C" fn unused_allocate_tls(_: *mut LindAllocateTlsResult) -> libc::c_int {
@@ -1564,6 +1584,45 @@ mod cage_lifecycle_tests {
             dtv: std::ptr::null_mut(),
             dtv_size: 0,
         }
+    }
+
+    #[test]
+    fn fork_activates_and_releases_the_reserved_region() {
+        if let Err(error) = crate::lind_mpk::pkeys::init() {
+            eprintln!("skipping MPK reservation test: {error}");
+            return;
+        }
+        let id = (MAX_CAGEID - 9) as u64;
+        let runtime = crate::lind_mpk::lind_if::MpkRuntime;
+        let base = runtime.do_mmap(id, &LindMmapArgs {
+            address: 0,
+            length: runtime.reservation_size().unwrap(),
+            prot: libc::PROT_NONE,
+            flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            fd: -1,
+            offset: 0,
+        }, true).unwrap();
+        let cage = mpk_cage(id).unwrap();
+        let reservation = match &*cage.lifecycle.read().unwrap() {
+            InitialMpkState::Reserved(reservation) => Arc::clone(reservation),
+            _ => panic!("missing MPK reservation"),
+        };
+        let mut child = image(0);
+        child.memory_base = (base + 4096) as *mut c_void;
+        assert!(activate_forked_mpk_cage(id, child).is_err());
+        assert!(matches!(*cage.lifecycle.read().unwrap(), InitialMpkState::Reserved(_)));
+        child.memory_base = base as *mut c_void;
+        child.memory_size = super::super::MPK_MEMORY_SIZE;
+        activate_forked_mpk_cage(id, child).unwrap();
+        drop(reservation);
+        assert!(Arc::ptr_eq(&cage, &mpk_cage(id).unwrap()));
+        assert_eq!(cage.running().unwrap().0.memory_base as u64, base);
+        assert!(crate::lind_mpk::pkeys::reservation_key(base as usize).is_some());
+        runtime.terminate_cage(id).unwrap();
+        assert!(crate::lind_mpk::pkeys::reservation_key(base as usize).is_none());
+        let mut resident = 0u8;
+        assert_eq!(unsafe { libc::mincore(base as *mut c_void, 4096, &mut resident) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOMEM));
     }
 
     #[test]

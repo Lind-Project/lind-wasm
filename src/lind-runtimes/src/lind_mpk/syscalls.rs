@@ -7,7 +7,7 @@ use crate::lind_mpk::RuntimeInfo::{
 use crate::lind_mpk::execute::{CAGE_STACK_GUARD, current_tid, setup_supervisor_stack};
 use crate::lind_mpk::gs_fork;
 use crate::lind_mpk::signals::handle_signal;
-use cage::{get_cage, init_vmmap, lind_signal_init};
+use cage::{get_cage, init_vmmap, lind_signal_init_native};
 use libc::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_CLEAR_SIGHAND, CLONE_DETACHED, CLONE_FILES,
     CLONE_FS, CLONE_INTO_CGROUP, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS,
@@ -175,10 +175,6 @@ pub(super) fn with_guest_fork_return(dispatch: impl FnOnce() -> i64) -> i64 {
     }
     dispatch()
 }
-
-// MPK has no Wasmtime epoch handler, so lind_signal_init receives a pointer to
-// this static zero, matching the disable_signals behaviour used in wasmtime.
-pub(super) static MPK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 // ── Debug helpers ────────────────────────────────────────────────────────────
 
@@ -1104,11 +1100,14 @@ fn helper_take_pending_signal(cageid: u64) -> i32 {
         return 0;
     };
     let mut pending = cage.pending_signals.write();
-    if pending.is_empty() {
-        0
-    } else {
-        pending.remove(0)
-    }
+    let blocked = cage.sigset.load(Ordering::Acquire);
+    let signal = pending
+        .iter()
+        .position(|&signo| blocked & cage::signal::convert_signal_mask(signo) == 0)
+        .map_or(0, |index| pending.remove(index));
+    drop(pending);
+    cage::signal_epoch_reset_if_no_pending(cageid);
+    signal
 }
 
 extern "C" fn child_sigusr2_handler(_signo: i32) {
@@ -1395,6 +1394,7 @@ pub(super) fn mpk_clone(
     child_cageid: u64,
     new_tid: u32,
     child_result: i64,
+    copier: Option<Arc<dyn lind_if::VmmapCopier>>,
 ) -> i32 {
     // Children resume at the guest syscall entry (`with_guest_fork_return`)
     // of the current context and return `child_result` to the guest from there. They must
@@ -1416,6 +1416,7 @@ pub(super) fn mpk_clone(
         jump_buffer,
         new_tid,
         child_result,
+        copier,
     );
     result
 }
@@ -1438,6 +1439,7 @@ fn inner_mpk_clone_syscall_entry(
     jump_buffer: *mut MpkJumpBuffer,
     new_tid: u32,
     child_result: i64,
+    copier: Option<Arc<dyn lind_if::VmmapCopier>>,
 ) -> i32 {
     // The clone arguments live in the calling cage's memory; in a gs-forked
     // cage its pointers are shifted by the cage's logical offset.
@@ -1674,11 +1676,12 @@ fn inner_mpk_clone_syscall_entry(
                     return -libc::EAGAIN;
                 }
             };
-            lind_signal_init(
+            lind_signal_init_native(
                 _parent_cageid,
-                MPK_EPOCH.as_ptr(),
+                Arc::new(AtomicU64::new(0)),
                 next_tid as i32,
                 false, /* this is not the main thread */
+                true,  /* MPK installs the host SIGUSR2 handler */
             );
             cage.os_tid_map.insert(next_tid as i32, child_os_tid as i64);
             if set_parent_tid && parent_tid_ptr != 0 {
@@ -1712,6 +1715,13 @@ fn inner_mpk_clone_syscall_entry(
                 jump_buffer,
                 new_tid,
                 child_result,
+                match copier {
+                    Some(copier) => copier,
+                    None => {
+                        eprintln!("[lind-mpk] fork has no Vmmap copier");
+                        return -libc::EINVAL;
+                    }
+                },
             );
         }
         #[cfg(feature = "mpk-process-fork")]
@@ -1851,16 +1861,13 @@ fn inner_mpk_clone_syscall_entry(
                     //This is easier than using the child process's pid because the helper thread always outlives the child process.
                     // let helper_tid = current_tid();
 
-                    // MPK has no Wasmtime epoch; pass a pointer to a static zero so
-                    // lind_signal_init stores a valid (disabled) epoch handler address.
-                    let epoch_pointer: *mut u64 = MPK_EPOCH.as_ptr();
-
                     // initialize the signal for the main thread of forked cage
-                    lind_signal_init(
+                    lind_signal_init_native(
                         child_cageid,
-                        epoch_pointer,
+                        Arc::new(AtomicU64::new(0)),
                         new_tid as i32, //this is the first thread of the new cage
                         true,           /* this is the main thread */
+                        true,           /* MPK installs the host SIGUSR2 handler */
                     );
                     // For forked cages, the logical main thread runs in the child
                     // process, so map its initial thread to the child's PID/TID.

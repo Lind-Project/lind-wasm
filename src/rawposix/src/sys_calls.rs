@@ -4,11 +4,10 @@
 use crate::fs_calls::kernel_close;
 use cage::memory::vmmap::{VmmapOps, *};
 use cage::signal::signal::{convert_signal_mask, lind_send_signal, signal_check_trigger};
-use cage::{add_cage, encode_wait_status, get_cage, remove_cage, Cage, ExitStatus};
+use cage::{add_cage, encode_wait_status, get_cage, remove_cage, AbiDescriptor, Cage, ExitStatus, SignalAction};
 use dashmap::DashMap;
 use fdtables;
 use libc::sched_yield;
-use parking_lot::RwLock;
 use std::ffi::CString;
 use std::sync::atomic::Ordering::*;
 use std::sync::atomic::AtomicU64;
@@ -26,11 +25,10 @@ use sysdefs::constants::sys_const::{
     SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, WNOHANG,
 };
 use sysdefs::constants::syscall_const;
-use sysdefs::data::fs_struct::{ITimerVal, KernelSigactionStruct, Rlimit64, SigactionStruct};
+use sysdefs::data::fs_struct::{ITimerVal, Rlimit64};
 use sysdefs::lind_debug_panic;
 use sysdefs::{constants::sys_const, data::sys_struct};
 use typemap::datatype_conversion::*;
-use threei::threei_const;
 
 struct AlarmState {
     generation: AtomicU64,
@@ -140,8 +138,19 @@ pub extern "C" fn fork_syscall(
     arg6: u64,
     arg6_cageid: u64,
 ) -> i64 {
-    // Extract the ABI-level clone argument structure
-    let args = unsafe { &mut *(clone_arg as *mut sys_struct::CloneArgStruct) };
+    // FIXME: Replace this manual byte conversion and cage::memory copy with a
+    // Lind-IF-style fault-tolerant argument wrapper that handles the source
+    // cage's address translation and access rules.
+    let mut args = sys_struct::CloneArgStruct::default();
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&mut args as *mut sys_struct::CloneArgStruct).cast::<u8>(),
+            std::mem::size_of::<sys_struct::CloneArgStruct>(),
+        )
+    };
+    if let Err(errno) = cage::memory::copy_from_cage(clone_arg_cageid, clone_arg, bytes) {
+        return -(errno as i64);
+    }
     // would check when `secure` flag has been set during compilation,
     // no-op by default
     if !(sc_unusedarg(arg3, arg3_cageid)
@@ -166,6 +175,9 @@ pub extern "C" fn fork_syscall(
         // Rewritten in the guest's clone_args too: the runtime reads the flags
         // from there when duplicating the thread.
         args.flags &= !sys_const::CLONE_VM;
+        if let Err(errno) = cage::memory::copy_to_cage(clone_arg_cageid, clone_arg, &args.flags.to_ne_bytes()) {
+            return -(errno as i64);
+        }
     }
     let flags = args.flags;
     let isthread = flags & (sys_const::CLONE_VM);
@@ -185,10 +197,6 @@ pub extern "C" fn fork_syscall(
         // Get the self cage
         let selfcage = get_cage(parent_cageid).unwrap();
 
-        // Clone the parent's virtual memory map
-        let parent_vmmap = selfcage.vmmap.read();
-        let new_vmmap = parent_vmmap.clone();
-
         let mut cageobj = Cage::new(
             child_cageid,
             parent_cageid,
@@ -197,7 +205,6 @@ pub extern "C" fn fork_syscall(
         );
         *cageobj.umask.get_mut() = selfcage.umask.load(Relaxed);
         cageobj.signalhandler = selfcage.signalhandler.clone();
-        cageobj.vmmap = RwLock::new(new_vmmap);
 
         // increment child counter for parent
         selfcage.child_num.fetch_add(1, SeqCst);
@@ -236,7 +243,7 @@ pub extern "C" fn fork_syscall(
     // The clone flags and the CLONE_PARENT_SETTID/CLONE_CHILD_SETTID
     // addresses are passed decoded, since the shim cannot dereference
     // `clone_arg` without the runtime's address translation.
-    threei::make_syscall(
+    let result = threei::make_syscall(
         RAWPOSIX_CAGEID,
         syscall_const::CLONE3_SYSCALL as u64,
         UNUSED_NAME,
@@ -253,7 +260,25 @@ pub extern "C" fn fork_syscall(
         clone_arg_cageid,
         args.child_tid,
         clone_arg_cageid,
-    )
+    );
+    if result < 0 && child_cageid != 0 {
+        rollback_fork(parent_cageid, child_cageid);
+    }
+    result
+}
+
+/// Roll back a child which failed before it could start executing.
+pub fn rollback_fork(parent_cageid: u64, child_cageid: u64) {
+    if get_cage(child_cageid).is_none() {
+        return;
+    }
+    threei::handler_table::_rm_cage_from_handler(child_cageid);
+    threei::remove_cage_runtime(child_cageid);
+    fdtables::remove_cage_from_fdtable(child_cageid);
+    cage::remove_cage(child_cageid);
+    if let Some(parent) = get_cage(parent_cageid) {
+        parent.child_num.fetch_sub(1, SeqCst);
+    }
 }
 
 /// Reference to Linux: https://man7.org/linux/man-pages/man3/exec.3.html
@@ -294,7 +319,7 @@ pub extern "C" fn exec_syscall(
         );
     }
 
-    let ret = threei::make_syscall(
+    threei::make_syscall(
         RAWPOSIX_CAGEID,
         syscall_const::EXEC_SYSCALL as u64,
         UNUSED_NAME,
@@ -311,56 +336,77 @@ pub extern "C" fn exec_syscall(
         UNUSED_ID,
         UNUSED_ARG,
         UNUSED_ID,
-    );
-
-    // Clean up the cage only if exec succeeds.
-    // A return value < 0 indicates exec failure.
-    //
-    // We rely on Asyncify to detect success:
-    // if Asyncify begins unwinding, exec has succeeded.
-    // By convention, Asyncify unwind returns 0, which we use as the success signal.
-    if ret == 0 {
-        exec_reset_cage_state(cageid);
-
-        // ensures that all old mappings and states are discarded, allowing the new cage to
-        // run in a clean virtual address space, while reusing the existing `Vmmap` container
-        // to avoid extra allocations. (MPK reinitializes the vmmap itself.)
-        let selfcage = get_cage(cageid).unwrap();
-        let mut vmmap = selfcage.vmmap.write();
-        vmmap.clear(); //todo: this just clean the vmmap in the cage, still need some modify for wasmtime and call to kernal
-
-        // Do NOT clear epoch_handler or main_threadid here.
-        // If exec-ed module crashes, the thread is still running and needs its
-        // epoch_handler entry for proper exit tracking.  On success,
-        // wasmtime re-instantiates and lind_signal_init (called from
-        // lind-multi-process/src/lib.rs during new instance setup) will
-        // overwrite the stale entries in epoch_handler and main_threadid.
-    }
-
-    ret
+    )
 }
 
-/// Resets the runtime-independent cage state once an exec has passed its
-/// point of no return: closes the `should_cloexec` fds, drops the shared
-/// memory bookkeeping, restores default signal handlers, and leaves only the
-/// initial thread.
-///
-/// Wasm reaches this from `exec_syscall` after the old image unwound. MPK's
-/// exec never returns on success, so its runtime calls this itself after
-/// tearing down the old image.
-pub fn exec_reset_cage_state(cageid: u64) {
-    fdtables::empty_fds_for_exec(cageid);
+/// Prepare Core's one-shot cleanup for a committed exec. The reservation
+/// length must be nonzero and page-aligned.
+pub fn exec_commit(cageid: u64, reservation_length: usize) -> impl FnOnce() + Send + Sync {
+    assert!(
+        reservation_length > 0
+            && reservation_length % sysdefs::constants::fs_const::PAGESIZE as usize == 0
+    );
+    move || {
+        fdtables::empty_fds_for_exec(cageid);
 
-    let selfcage = get_cage(cageid).unwrap();
-    selfcage.rev_shm.lock().clear();
+        let selfcage = get_cage(cageid).unwrap();
+        selfcage.rev_shm.lock().clear();
+        {
+            let mut vmmap = selfcage.vmmap.write();
+            vmmap.clear();
+            vmmap.end_address = reservation_length >> sysdefs::constants::fs_const::PAGESHIFT;
+            selfcage.is_initializing.store(true, SeqCst);
+        }
 
-    // all the signal handler becomes default after exec
-    // pending signals should be perserved though
-    selfcage.signalhandler.clear();
-    // the sigset will be reset after exec
-    selfcage.sigset.store(0, Relaxed);
-    // The new image starts with only its initial thread.
-    cage::reset_thread_ids(cageid);
+        // Keep pending signals and epoch registrations across exec.
+        selfcage.signalhandler.clear();
+        selfcage.sigset.store(0, Relaxed);
+        cage::reset_thread_ids(cageid);
+    }
+}
+
+#[cfg(test)]
+mod exec_commit_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_is_deferred_and_preserves_pending_signals() {
+        let id = cage::alloc_cage_id().unwrap();
+        cage::add_cage(id, cage::Cage::new(id, id, "/".into(), 0));
+        fdtables::init_empty_cage(id);
+        let core = cage::get_cage(id).unwrap();
+        core.finish_initialization();
+        core.sigset.store(1, SeqCst);
+        core.pending_signals.write().push(libc::SIGUSR1);
+        core.signalhandler.insert(
+            libc::SIGUSR1,
+            SignalAction {
+                sa_handler: 42,
+                sa_mask: 0,
+                sa_flags: 0,
+                sa_restorer: 0,
+            },
+        );
+        let size = 5usize << 30;
+
+        drop(exec_commit(id, size));
+        assert_eq!(core.sigset.load(SeqCst), 1);
+        assert!(core.signalhandler.contains_key(&libc::SIGUSR1));
+        assert!(!core.is_initializing.load(SeqCst));
+
+        exec_commit(id, size)();
+        assert_eq!(core.sigset.load(SeqCst), 0);
+        assert!(core.signalhandler.is_empty());
+        assert_eq!(*core.pending_signals.read(), vec![libc::SIGUSR1]);
+        assert!(core.is_initializing.load(SeqCst));
+        assert_eq!(
+            core.vmmap.read().end_address,
+            size >> sysdefs::constants::fs_const::PAGESHIFT
+        );
+
+        fdtables::remove_cage_from_fdtable(id);
+        cage::remove_cage(id);
+    }
 }
 
 /// Reference to Linux: https://man7.org/linux/man-pages/man3/exit.3.html
@@ -466,9 +512,7 @@ pub extern "C" fn exit_group_syscall(
 
     // Only the first thread to win the CAS initiates cage shutdown.
     // Other threads just fall through and will be killed via epoch_kill_all.
-    if cage::signal::signal::try_initiate_exit_group(cageid) {
-        cage::cage_record_exit_status(cageid, ExitStatus::Exited(status));
-
+    if cage::signal::signal::try_initiate_exit_group(cageid, ExitStatus::Exited(status)) {
         if let Some(c) = cage::get_cage(cageid) {
             c.is_dead.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -523,6 +567,168 @@ pub extern "C" fn exit_group_syscall(
         UNUSED_ARG,
         UNUSED_ID,
     )
+}
+
+#[cfg(test)]
+mod interruptible_wait_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+    use sysdefs::constants::lind_platform_const::{UNUSED_ARG, UNUSED_ID};
+
+    fn wait(parent: u64, child: i32, options: i32) -> i64 {
+        waitpid_syscall(
+            parent,
+            child as u32 as u64,
+            parent,
+            0,
+            parent,
+            options as u64,
+            parent,
+            UNUSED_ARG,
+            UNUSED_ID,
+            UNUSED_ARG,
+            UNUSED_ID,
+            UNUSED_ARG,
+            UNUSED_ID,
+        )
+    }
+
+    #[test]
+    fn pending_native_signal_interrupts_both_wait_modes() {
+        sysdefs::constants::err_const::VERBOSE.get_or_init(|| 0);
+        let parent = cage::alloc_cage_id().unwrap();
+        let child = cage::alloc_cage_id().unwrap();
+        cage::add_cage(parent, cage::Cage::new(parent, parent, "/".into(), 0));
+        cage::add_cage(child, cage::Cage::new(child, parent, "/".into(), 0));
+        let parent_cage = cage::get_cage(parent).unwrap();
+        parent_cage.child_num.store(1, Ordering::Release);
+        cage::lind_signal_init_native(parent, Arc::new(AtomicU64::new(0)), 1, true, false);
+
+        for target in [-1, child as i32] {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (result_tx, result_rx) = mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                result_tx.send(wait(parent, target, 0)).unwrap();
+            });
+            started_rx.recv().unwrap();
+            parent_cage.pending_signals.write().push(libc::SIGUSR1);
+            assert!(cage::signal_epoch_refresh_thread(parent, 1));
+            assert_eq!(
+                result_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                -(libc::EINTR as i64)
+            );
+            waiter.join().unwrap();
+            assert_eq!(wait(parent, target, libc::WNOHANG), 0);
+            parent_cage.pending_signals.write().clear();
+            cage::signal_epoch_reset_if_no_pending(parent);
+        }
+
+        parent_cage.pending_signals.write().push(libc::SIGUSR1);
+        assert!(cage::signal_epoch_refresh_thread(parent, 1));
+        let mut mask = convert_signal_mask(libc::SIGUSR1);
+        assert_eq!(
+            sigprocmask_syscall(
+                parent,
+                SIG_BLOCK as u64,
+                parent,
+                &mut mask as *mut u64 as u64,
+                parent,
+                0,
+                parent,
+                UNUSED_ARG,
+                UNUSED_ID,
+                UNUSED_ARG,
+                UNUSED_ID,
+                UNUSED_ARG,
+                UNUSED_ID,
+            ),
+            0
+        );
+        assert!(!signal_check_trigger(parent));
+
+        cage::remove_cage(child);
+        cage::remove_cage(parent);
+    }
+
+    #[test]
+    fn pending_native_signal_interrupts_pause() {
+        sysdefs::constants::err_const::VERBOSE.get_or_init(|| 0);
+        let cageid = cage::alloc_cage_id().unwrap();
+        cage::add_cage(cageid, cage::Cage::new(cageid, cageid, "/".into(), 0));
+        let cage = cage::get_cage(cageid).unwrap();
+        cage::lind_signal_init_native(cageid, Arc::new(AtomicU64::new(0)), 1, true, false);
+        cage.pending_signals.write().push(libc::SIGUSR1);
+        assert!(cage::signal_epoch_refresh_thread(cageid, 1));
+
+        assert_eq!(
+            pause_syscall(
+                cageid, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID,
+                UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID,
+            ),
+            -(libc::EINTR as i64)
+        );
+
+        cage::remove_cage(cageid);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pause_sleeps_until_native_signal_arrives() {
+        sysdefs::constants::err_const::VERBOSE.get_or_init(|| 0);
+        let cageid = cage::alloc_cage_id().unwrap();
+        cage::add_cage(cageid, cage::Cage::new(cageid, cageid, "/".into(), 0));
+        let cage = cage::get_cage(cageid).unwrap();
+        cage::lind_signal_init_native(cageid, Arc::new(AtomicU64::new(0)), 1, true, false);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap();
+            result_tx.send(pause_syscall(
+                cageid, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID,
+                UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID,
+            )).unwrap();
+        });
+        let tid = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let slept = loop {
+            let wchan = std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan"))
+                .unwrap_or_default();
+            if wchan.contains("futex") {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let still_waiting = matches!(result_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        cage.pending_signals.write().push(libc::SIGUSR1);
+        assert!(cage::signal_epoch_refresh_thread(cageid, 1));
+        let result = result_rx.recv_timeout(Duration::from_secs(5));
+        if result.is_ok() {
+            waiter.join().unwrap();
+        }
+        cage::remove_cage(cageid);
+        assert!(slept, "pause must sleep in a futex rather than spin");
+        assert!(still_waiting, "pause returned before a signal arrived");
+        assert_eq!(result.unwrap(), -(libc::EINTR as i64));
+    }
+
+    #[test]
+    fn pause_rejects_missing_cage() {
+        sysdefs::constants::err_const::VERBOSE.get_or_init(|| 0);
+        let cageid = cage::alloc_cage_id().unwrap();
+        assert_eq!(
+            pause_syscall(
+                cageid, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID,
+                UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID,
+            ),
+            -(libc::ESRCH as i64)
+        );
+    }
 }
 
 /// Reference to Linux: https://man7.org/linux/man-pages/man3/waitpid.3p.html
@@ -584,14 +790,6 @@ pub extern "C" fn waitpid_syscall(
     // get the cage instance
     let cage = get_cage(cageid).unwrap();
 
-    // Only Wasm cages observe signals here; MPK has no preemption point in
-    // waitpid yet, so it keeps sleeping until a child exits.
-    let check_signals = match threei::get_cage_runtime(cageid) {
-        Some(threei_const::RUNTIME_TYPE_WASMTIME) => true,
-        Some(threei_const::RUNTIME_TYPE_MPK) => false, // TODO: allow preemption
-        _ => panic!("waitpid: unknown cage runtime type"),
-    };
-
     // The zombies mutex is held for the whole call except while sleeping in
     // `wait_cond.wait()`, which releases and re-acquires it atomically.
     let mut zombies = cage.zombies.lock();
@@ -630,7 +828,7 @@ pub extern "C" fn waitpid_syscall(
             // non-main thread is not supported in Lind today. The fix is to check the
             // calling thread's own epoch (thread_check_killed) once the thread id is
             // available here. Tracked in the "waitpid from non-main thread" issue.
-            if check_signals && signal_check_trigger(cage.cageid) {
+            if signal_check_trigger(cage.cageid) {
                 return syscall_error(Errno::EINTR, "waitpid", "interrupted by signal") as i64;
             }
             // Another thread of this cage may have reaped the last child while we slept.
@@ -684,7 +882,7 @@ pub extern "C" fn waitpid_syscall(
                 return 0;
             }
             // Same main-thread-only limitation as in the wait-for-any branch above.
-            if check_signals && signal_check_trigger(cage.cageid) {
+            if signal_check_trigger(cage.cageid) {
                 return syscall_error(Errno::EINTR, "waitpid", "interrupted by signal") as i64;
             }
             // Sleep until a child exits, a signal arrives, or the cage is killed.
@@ -1073,6 +1271,54 @@ pub extern "C" fn geteuid_syscall(
     (unsafe { libc::geteuid() } as i64)
 }
 
+fn read_signal_action(abi: AbiDescriptor, cage_id: u64, address: u64) -> Result<SignalAction, Errno> {
+    let mut bytes = [0u8; 32];
+    let size = match abi {
+        AbiDescriptor::Wasm32 => 24,
+        AbiDescriptor::LinuxX86_64 => 32,
+    };
+    cage::memory::copy_from_cage(cage_id, address, &mut bytes[..size])?;
+    let word = |offset| u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    Ok(match abi {
+        AbiDescriptor::Wasm32 => SignalAction {
+            sa_handler: word(0),
+            sa_mask: word(8),
+            sa_flags: i32::from_ne_bytes(bytes[16..20].try_into().unwrap()),
+            sa_restorer: 0,
+        },
+        AbiDescriptor::LinuxX86_64 => SignalAction {
+            sa_handler: word(0),
+            sa_flags: word(8) as i32,
+            sa_restorer: word(16),
+            sa_mask: word(24),
+        },
+    })
+}
+
+fn write_signal_action(
+    abi: AbiDescriptor,
+    cage_id: u64,
+    address: u64,
+    action: SignalAction,
+) -> Result<(), Errno> {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&action.sa_handler.to_ne_bytes());
+    let size = match abi {
+        AbiDescriptor::Wasm32 => {
+            bytes[8..16].copy_from_slice(&action.sa_mask.to_ne_bytes());
+            bytes[16..20].copy_from_slice(&action.sa_flags.to_ne_bytes());
+            24
+        }
+        AbiDescriptor::LinuxX86_64 => {
+            bytes[8..16].copy_from_slice(&(action.sa_flags as u32 as u64).to_ne_bytes());
+            bytes[16..24].copy_from_slice(&action.sa_restorer.to_ne_bytes());
+            bytes[24..32].copy_from_slice(&action.sa_mask.to_ne_bytes());
+            32
+        }
+    };
+    cage::memory::copy_to_cage(cage_id, address, &bytes[..size])
+}
+
 /// Reference to Linux: https://man7.org/linux/man-pages/man2/sigaction.2.html
 ///
 /// Copy the existing signal handler state from the cage into the caller-provided memory
@@ -1108,11 +1354,7 @@ pub extern "C" fn sigaction_syscall(
     arg6_cageid: u64,
 ) -> i64 {
     let sig = sc_convert_sysarg_to_i32(sig_arg, sig_arg_cageid, cageid);
-    // Validate that the extra unused arguments are indeed unused.
-    if !(sc_unusedarg(arg4, arg4_cageid)
-        && sc_unusedarg(arg5, arg5_cageid)
-        && sc_unusedarg(arg6, arg6_cageid))
-    {
+    if !(sc_unusedarg(arg5, arg5_cageid) && sc_unusedarg(arg6, arg6_cageid)) {
         panic!(
             "{}: unused arguments contain unexpected values -- security violation",
             "sigaction_syscall"
@@ -1125,72 +1367,46 @@ pub extern "C" fn sigaction_syscall(
         None => return (syscall_error(Errno::ECHILD, "sigaction", "Cage not found")) as i64,
     };
 
-    let cage_runtime = threei::get_cage_runtime(cageid);
-
-    if cage_runtime == Some(threei_const::RUNTIME_TYPE_MPK) {
-        let act = sc_convert_kernel_sigactionStruct(act_arg, act_arg_cageid, cageid);
-        let oact = sc_convert_kernel_sigactionStruct_mut(oact_arg, oact_arg_cageid, cageid);
-
-        // If oact (old action pointer) is provided, fill it with the current action.
-        if let Some(oact_ref) = oact {
-            if let Some(current_act) = cage.signalhandler.get(&sig) {
-                oact_ref.k_sa_handler = current_act.sa_handler;
-                oact_ref.sa_flags = current_act.sa_flags as u32 as u64;
-                oact_ref.sa_restorer = 0;
-                oact_ref.sa_mask = current_act.sa_mask;
-            } else {
-                oact_ref.clone_from(&KernelSigactionStruct::default());
-            }
+    let Some(runtime) = cage::cage_runtime(cageid) else {
+        return syscall_error(Errno::ENODEV, "sigaction", "Cage runtime not registered") as i64;
+    };
+    let abi = match runtime.get_cage_abi(cageid) {
+        Ok(abi) => abi,
+        Err(error) => {
+            eprintln!("sigaction: cannot determine cage {cageid} ABI: {error:?}");
+            return syscall_error(Errno::EINVAL, "sigaction", "Unknown cage ABI") as i64;
         }
+    };
 
-        // If a new action is provided in act, update the signal handler.
-        if let Some(new_act) = act {
-            // Disallow modification for SIGKILL and SIGSTOP.
-            if sig == SIGKILL || sig == SIGSTOP {
-                return (syscall_error(
-                    Errno::EINVAL,
-                    "sigaction",
-                    "Cannot modify SIGKILL or SIGSTOP",
-                )) as i64;
-            }
-            let translated = SigactionStruct {
-                sa_handler: new_act.k_sa_handler,
-                sa_mask: new_act.sa_mask,
-                sa_flags: new_act.sa_flags as i32,
-            };
-            // Insert the new signal action into the cage's signal handler table.
-            cage.signalhandler.insert(sig, translated);
+    match abi {
+        AbiDescriptor::LinuxX86_64 if arg4 != std::mem::size_of::<u64>() as u64 => {
+            return syscall_error(Errno::EINVAL, "sigaction", "Invalid signal set size") as i64;
         }
-
-        return 0;
+        AbiDescriptor::Wasm32 if !sc_unusedarg(arg4, arg4_cageid) => {
+            panic!("sigaction_syscall: unused argument contains unexpected value -- security violation");
+        }
+        _ => {}
     }
 
-    let act = sc_convert_sigactionStruct(act_arg, act_arg_cageid, cageid);
-    let oact = sc_convert_sigactionStruct_mut(oact_arg, oact_arg_cageid, cageid);
-
-    // If oact (old action pointer) is provided, fill it with the current action.
-    if let Some(oact_ref) = oact {
-        if let Some(current_act) = cage.signalhandler.get(&sig) {
-            // Copy the current signal action into the provided memory.
-            oact_ref.clone_from(&current_act);
-        } else {
-            // If there is no current action, use a default.
-            oact_ref.clone_from(&SigactionStruct::default());
+    if act_arg != 0 && (sig == SIGKILL || sig == SIGSTOP) {
+        return syscall_error(Errno::EINVAL, "sigaction", "Cannot modify SIGKILL or SIGSTOP") as i64;
+    }
+    let action = if act_arg != 0 {
+        match read_signal_action(abi, act_arg_cageid, act_arg) {
+            Ok(action) => Some(action),
+            Err(errno) => return syscall_error(errno, "sigaction", "Cannot read action") as i64,
+        }
+    } else {
+        None
+    };
+    if oact_arg != 0 {
+        let old = cage.signalhandler.get(&sig).map(|action| *action).unwrap_or_default();
+        if let Err(errno) = write_signal_action(abi, oact_arg_cageid, oact_arg, old) {
+            return syscall_error(errno, "sigaction", "Cannot write old action") as i64;
         }
     }
-
-    // If a new action is provided in act, update the signal handler.
-    if let Some(new_act) = act {
-        // Disallow modification for SIGKILL and SIGSTOP.
-        if sig == SIGKILL || sig == SIGSTOP {
-            return (syscall_error(
-                Errno::EINVAL,
-                "sigaction",
-                "Cannot modify SIGKILL or SIGSTOP",
-            )) as i64;
-        }
-        // Insert the new signal action into the cage’s signal handler table.
-        cage.signalhandler.insert(sig, new_act.clone());
+    if let Some(action) = action {
+        cage.signalhandler.insert(sig, action);
     }
 
     0
@@ -1353,42 +1569,20 @@ pub extern "C" fn sigprocmask_syscall(
                 0
             }
             SIG_UNBLOCK => {
-                // Unblock signals in set
-                let newset = curr_sigset & !*some_set;
-                cage.sigset.store(newset, Relaxed);
-                // notify the runtime if any of the unblocked signals is pending;
-                // the read lock is released first because the runtime re-reads the queue
-                let has_unblocked_pending = cage
-                    .pending_signals
-                    .read()
-                    .iter()
-                    .any(|signo| (*some_set & convert_signal_mask(*signo)) != 0);
-                if has_unblocked_pending {
-                    cage::lind_notify_signal(cage.cageid);
-                }
+                cage.sigset.store(curr_sigset & !*some_set, Relaxed);
                 0
             }
             SIG_SETMASK => {
-                // find all signals switched from blocking to nonblocking
-                // 1. perform a xor operation to find signals that switched state
-                // all the signal masks changed from 0 to 1, or 1 to 0 are filtered in this step
-                // 2. perform an and operation to the old sigset, this further filtered masks and only
-                // left masks changed from 1 to 0
-                let unblocked_signals = (curr_sigset ^ *some_set) & curr_sigset;
-                let has_unblocked_pending = cage
-                    .pending_signals
-                    .read()
-                    .iter()
-                    .any(|signo| (unblocked_signals & convert_signal_mask(*signo)) != 0);
-                // Set sigset to set before notifying: the runtime checks
-                // deliverability against the current mask
                 cage.sigset.store(*some_set, Relaxed);
-                if has_unblocked_pending {
-                    cage::lind_notify_signal(cage.cageid);
-                }
                 0
             }
             _ => syscall_error(Errno::EINVAL, "sigprocmask", "Invalid value for how"),
+        };
+        if res == 0 {
+            cage::signal_epoch_reset_if_no_pending(cageid);
+            if !cage::lind_check_no_pending_signal(cageid) {
+                cage::lind_notify_signal(cageid);
+            }
         }
     }
     (res) as i64
@@ -1637,6 +1831,49 @@ pub extern "C" fn sigsuspend_syscall(
             return (syscall_error(Errno::EINTR, "sigsuspend", "interrupted by signal")) as i64;
         }
         unsafe { sched_yield() };
+    }
+}
+
+/// Wait until a deliverable signal interrupts the cage's main thread.
+///
+/// Like waitpid, this is main-thread-only: RawPOSIX does not receive a calling
+/// thread ID, and signal_check_trigger inspects only the main thread's epoch.
+pub extern "C" fn pause_syscall(
+    cageid: u64,
+    arg1: u64,
+    arg1_cageid: u64,
+    arg2: u64,
+    arg2_cageid: u64,
+    arg3: u64,
+    arg3_cageid: u64,
+    arg4: u64,
+    arg4_cageid: u64,
+    arg5: u64,
+    arg5_cageid: u64,
+    arg6: u64,
+    arg6_cageid: u64,
+) -> i64 {
+    if !(sc_unusedarg(arg1, arg1_cageid)
+        && sc_unusedarg(arg2, arg2_cageid)
+        && sc_unusedarg(arg3, arg3_cageid)
+        && sc_unusedarg(arg4, arg4_cageid)
+        && sc_unusedarg(arg5, arg5_cageid)
+        && sc_unusedarg(arg6, arg6_cageid))
+    {
+        panic!("pause_syscall: unused arguments contain unexpected values -- security violation");
+    }
+
+    let Some(cage) = get_cage(cageid) else {
+        return syscall_error(Errno::ESRCH, "pause", "cage does not exist") as i64;
+    };
+    // Signal notifiers take this same mutex before notifying, preventing a
+    // wakeup from being lost between the epoch check and sleeping.
+    let mut zombies = cage.zombies.lock();
+    loop {
+        if signal_check_trigger(cageid) {
+            return syscall_error(Errno::EINTR, "pause", "interrupted by signal") as i64;
+        }
+        cage.wait_cond.wait(&mut zombies);
     }
 }
 

@@ -31,18 +31,25 @@ impl LindCageManager {
     }
 
     pub fn decrement_and_is_zero(&self) -> bool {
-        self.complete_cage(0)
+        self.complete_cage(Some(0))
     }
 
     pub fn cage_exited(&self, exit_code: i32) {
-        self.complete_cage(exit_code);
+        self.complete_cage(Some(exit_code));
     }
 
-    fn complete_cage(&self, exit_code: i32) -> bool {
+    /// Retire a fork child without overwriting the initial cage's exit status.
+    pub fn child_exited(&self) {
+        self.complete_cage(None);
+    }
+
+    fn complete_cage(&self, exit_code: Option<i32>) -> bool {
         let mut completion = self.completion.lock().unwrap();
         assert!(completion.cage_count > 0, "Cage count should never be negative");
         completion.cage_count -= 1;
-        completion.exit_code = exit_code;
+        if let Some(exit_code) = exit_code {
+            completion.exit_code = exit_code;
+        }
         if completion.cage_count == 0 {
             self.condvar.notify_all();
             true
@@ -86,5 +93,14 @@ mod tests {
         let manager = LindCageManager::new(1);
         manager.cage_exited(13);
         assert_eq!(manager.wait(), 13);
+    }
+
+    #[test]
+    fn child_exit_does_not_replace_initial_cage_status() {
+        let manager = LindCageManager::new(1);
+        manager.increment();
+        manager.cage_exited(7);
+        manager.child_exited();
+        assert_eq!(manager.wait(), 7);
     }
 }

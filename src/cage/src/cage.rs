@@ -14,8 +14,15 @@ pub use std::sync::{Arc, LazyLock};
 use sysdefs::constants::lind_platform_const::{MAX_CAGEID, RUNTIME_TYPE_MPK, RUNTIME_TYPE_WASMTIME};
 use sysdefs::constants::sys_const::EXIT_SUCCESS;
 use sysdefs::constants::SIGCHLD;
-use sysdefs::data::fs_struct::SigactionStruct;
 use sysdefs::lind_log;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SignalAction {
+    pub sa_handler: u64,
+    pub sa_mask: u64,
+    pub sa_flags: i32,
+    pub sa_restorer: u64,
+}
 
 /// Represents how a cage terminated, mirroring the two primary POSIX
 /// process termination modes.
@@ -150,26 +157,19 @@ pub struct Cage {
     // Reverse mapping for shared memory of addresses in cage to shmid, used for attaching and deattaching
     // shared memory segments
     pub rev_shm: Mutex<Vec<(u64, i32)>>,
-    // signalhandler is a hash map where the key is a signal number, and the value is a SigactionStruct, which
+    // signalhandler is a hash map where the key is a signal number, and the value is a SignalAction, which
     // defines how the cage should handle a specific signal. Interacts with sigaction_syscall() to register or
     // retrieve the handler for a specific signal.
-    pub signalhandler: DashMap<i32, SigactionStruct>,
+    pub signalhandler: DashMap<i32, SignalAction>,
     // sigset is an atomic signal sets representing the signals
     // currently blocked for the cage. Interacts with sigprocmask_syscall() to
     // block / unblock / replace the signal mask for a the cage.
     pub sigset: AtomicU64,
     // pending_signals are signals that are pending to be handled
     pub pending_signals: RwLock<Vec<i32>>,
-    // epoch_handler maps Lind thread IDs (key: i32) to raw pointers of
-    // each thread's Wasmtime epoch interruption state (value:
-    // AtomicPtr<u64>). It is used by epoch_kill_all during cage-wide
-    // termination, such as exit_group or signal-triggered exits, to mark
-    // every registered thread so that its Wasm execution observes the
-    // epoch kill and exits. Each thread registers its epoch pointer when
-    // entering the runtime and removes it during cleanup. This works
-    // together with os_tid_map, which interrupts threads blocked in host
-    // syscalls so they can re-enter Wasm and observe the epoch update.
-    pub epoch_handler: DashMap<i32, AtomicPtr<u64>>,
+    // Each entry retains its runtime's epoch until the thread unregisters.
+    // Together with os_tid_map this supports interrupting blocked threads.
+    pub epoch_handler: DashMap<i32, crate::signal::signal::EpochHandler>,
     // os_tid_map maps Lind thread IDs (key: i32) to OS thread IDs from
     // gettid (value: i64). Used by epoch_kill_all to send SIGUSR2 to
     // threads blocked in host syscalls, interrupting them so they can
@@ -194,10 +194,10 @@ pub struct Cage {
     // and cage struct is cleaned up, but its exit status are inserted along with its cage id into the end of
     // its parent cage's zombies list.
     // This is a Mutex (not RwLock) because it is paired with `wait_cond` below so that
-    // wait() / waitpid() can block on the condition variable instead of busy-polling.
+    // wait() / waitpid() and pause() can block instead of busy-polling.
     pub zombies: Mutex<Vec<Zombie>>,
     // wait_cond is the condition variable paired with `zombies`. A thread blocked in
-    // wait() / waitpid() sleeps on it and is woken up when:
+    // wait() / waitpid() or pause() sleeps on it and is woken up when:
     //   1. a child cage exits and a Zombie entry is pushed into `zombies` (cage_finalize),
     //   2. a signal is delivered to this cage's main thread (signal_epoch_trigger), so the
     //      waiter can return EINTR and let the signal be handled, or

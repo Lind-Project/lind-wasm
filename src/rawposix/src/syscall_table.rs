@@ -32,7 +32,7 @@ use super::net_calls::{
 use super::sys_calls::{
     alarm_syscall, exec_syscall, exit_group_syscall, exit_syscall, fork_syscall, getegid_syscall, geteuid_syscall,
     getgid_syscall, getgroups_syscall, getpgid_syscall, getpid_syscall, getppid_syscall, gettid_syscall, getuid_syscall,
-    kill_syscall, prlimit64_syscall, rseq_syscall, sched_yield_syscall, set_robust_list_syscall,
+    kill_syscall, pause_syscall, prlimit64_syscall, rseq_syscall, sched_yield_syscall, set_robust_list_syscall,
     setitimer_syscall, sigaction_syscall, sigprocmask_syscall, sigsuspend_syscall, uname_syscall, waitpid_syscall,
 };
 use sysdefs::constants::syscall_const;
@@ -83,6 +83,7 @@ pub const SYSCALL_TABLE: &[(u64, RawCallFunc)] = &[
     (syscall_const::SHMCTL_SYSCALL as u64, shmctl_syscall),
     (syscall_const::DUP_SYSCALL as u64, dup_syscall),
     (syscall_const::DUP2_SYSCALL as u64, dup2_syscall),
+    (syscall_const::PAUSE_SYSCALL as u64, pause_syscall),
     (
         syscall_const::NANOSLEEP_SYSCALL as u64,
         nanosleep_time64_syscall,

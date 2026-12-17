@@ -1,12 +1,118 @@
-use crate::cage::get_cage;
+use crate::cage::{get_cage, SignalAction};
 use crate::runtime::registered_runtime;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::Arc;
 use sysdefs::constants::{SA_NODEFER, SA_RESETHAND, SIG_DFL};
 use sysdefs::lind_log;
 
 const EPOCH_NORMAL: u64 = 0;
 const EPOCH_SIGNAL: u64 = 0xc0ffee;
 const EPOCH_KILLED: u64 = 0xdead;
+
+/// Wasmtime must keep its epoch pointer valid and permit cross-thread access
+/// until it unregisters. Native registrations retain their atomic epoch while
+/// concurrent Core operations hold the entry.
+#[derive(Debug)]
+pub enum EpochHandler {
+    Wasm(AtomicPtr<u64>),
+    Native {
+        epoch: Arc<AtomicU64>,
+        interrupt_host_syscalls: bool,
+    },
+}
+
+impl EpochHandler {
+    fn can_interrupt_host_syscalls(&self) -> bool {
+        match self {
+            Self::Wasm(_) => true,
+            Self::Native {
+                interrupt_host_syscalls,
+                ..
+            } => *interrupt_host_syscalls,
+        }
+    }
+
+    fn get(&self) -> Option<u64> {
+        match self {
+            Self::Native { epoch, .. } => Some(epoch.load(Ordering::Acquire)),
+            Self::Wasm(ptr) => {
+                let ptr = ptr.load(Ordering::Acquire);
+                if ptr.is_null() {
+                    None
+                } else {
+                    // Wasmtime keeps its epoch memory alive until it unregisters.
+                    Some(unsafe { *ptr })
+                }
+            }
+        }
+    }
+
+    fn set_signal(&self) -> bool {
+        match self {
+            Self::Native { epoch, .. } => {
+                let _ = epoch.compare_exchange(
+                    EPOCH_NORMAL,
+                    EPOCH_SIGNAL,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                true
+            }
+            Self::Wasm(ptr) => {
+                let ptr = ptr.load(Ordering::Acquire);
+                if ptr.is_null() {
+                    return false;
+                }
+                unsafe {
+                    if *ptr != EPOCH_KILLED {
+                        *ptr = EPOCH_SIGNAL;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn set_killed(&self) -> bool {
+        match self {
+            Self::Native { epoch, .. } => epoch.store(EPOCH_KILLED, Ordering::Release),
+            Self::Wasm(ptr) => {
+                let ptr = ptr.load(Ordering::Acquire);
+                if ptr.is_null() {
+                    return false;
+                }
+                unsafe { *ptr = EPOCH_KILLED };
+            }
+        }
+        true
+    }
+
+    fn reset_signal(&self) -> bool {
+        match self {
+            Self::Native { epoch, .. } => {
+                let _ = epoch.compare_exchange(
+                    EPOCH_SIGNAL,
+                    EPOCH_NORMAL,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                true
+            }
+            Self::Wasm(ptr) => {
+                let ptr = ptr.load(Ordering::Acquire);
+                if ptr.is_null() {
+                    return false;
+                }
+                unsafe {
+                    if *ptr == EPOCH_SIGNAL {
+                        *ptr = EPOCH_NORMAL;
+                    }
+                }
+                true
+            }
+        }
+    }
+}
 
 // switch the epoch of the main thread of the cage to "signal" state
 // thread safety: this function could possibly be invoked by multiple threads of the same cage
@@ -49,9 +155,7 @@ pub fn signal_epoch_trigger_thread(cageid: u64, thread_id: u64) {
                 return;
             }
         };
-        let epoch = epoch_handler.load(Ordering::Acquire);
-
-        if epoch.is_null() {
+        if !epoch_handler.set_signal() {
             lind_log!(
                 "signal_epoch_trigger_thread: epoch pointer for thread {} is null",
                 thread_id
@@ -59,18 +163,6 @@ pub fn signal_epoch_trigger_thread(cageid: u64, thread_id: u64) {
 
             return;
         }
-        // SAFETY:
-        // `epoch` is a raw pointer into wasmtime-managed memory.
-        // AtomicPtr only makes loading/storing the pointer value thread-safe;
-        // it does not guarantee the lifetime or exclusive access of the pointed-to memory.
-        // The caller must ensure that:
-        // 1. the wasm instance / VMContext owning this epoch pointer is still alive;
-        // 2. no other thread concurrently frees or invalidates this pointer;
-        // 3. writing EPOCH_SIGNAL to this location is safe under wasmtime's epoch mechanism.
-        unsafe {
-            *epoch = EPOCH_SIGNAL;
-        }
-
         // Release the epoch_handler guard before touching the zombies mutex so
         // we never hold them in the opposite order from waitpid (which holds
         // `zombies` while calling signal_check_trigger).
@@ -84,17 +176,68 @@ pub fn signal_epoch_trigger_thread(cageid: u64, thread_id: u64) {
     }
 }
 
-// Atomically claim the exit_group for this cage. Returns true if this
-// thread won the race (and should do the full exit_group), false if
-// another thread already initiated exit_group (caller should just
-// clean up its own thread).
-pub fn try_initiate_exit_group(cageid: u64) -> bool {
-    use std::sync::atomic::Ordering;
+/// Notify a thread only while an unblocked signal remains pending. The write
+/// guard serializes this update with enqueueing and the delivery-side reset.
+pub fn signal_epoch_refresh_thread(cageid: u64, thread_id: u64) -> bool {
+    #[cfg(feature = "disable_signals")]
+    {
+        let _ = (cageid, thread_id);
+        return false;
+    }
+
+    #[cfg(not(feature = "disable_signals"))]
+    {
+        let Some(cage) = get_cage(cageid) else {
+            lind_log!("signal_epoch_refresh_thread: cage {} not found", cageid);
+            return false;
+        };
+        let pending = cage.pending_signals.write();
+        let blocked = cage.sigset.load(Ordering::Acquire);
+        if !pending
+            .iter()
+            .any(|&signo| blocked & convert_signal_mask(signo) == 0)
+        {
+            return false;
+        }
+        signal_epoch_trigger_thread(cageid, thread_id);
+        true
+    }
+}
+
+/// Clear a handled signal without losing a concurrent enqueue or a kill.
+pub fn signal_epoch_reset_if_no_pending(cageid: u64) {
+    let Some(cage) = get_cage(cageid) else {
+        lind_log!("signal_epoch_reset_if_no_pending: cage {} not found", cageid);
+        return;
+    };
+    let pending = cage.pending_signals.read();
+    let blocked = cage.sigset.load(Ordering::Acquire);
+    if !pending
+        .iter()
+        .any(|&signo| blocked & convert_signal_mask(signo) == 0)
+    {
+        signal_epoch_reset(cageid);
+    }
+}
+
+/// Claim cage-wide exit and publish its status before a competing call returns.
+/// An earlier recorded status is preserved.
+pub fn try_initiate_exit_group(cageid: u64, status: crate::cage::ExitStatus) -> bool {
     match get_cage(cageid) {
-        Some(cage) => cage
-            .exit_group_initiated
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok(),
+        Some(cage) => {
+            let mut final_status = cage.final_exit_status.write();
+            if cage
+                .exit_group_initiated
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return false;
+            }
+            if final_status.is_none() {
+                *final_status = Some(status);
+            }
+            true
+        }
         None => false, // cage already gone
     }
 }
@@ -103,7 +246,10 @@ pub fn try_initiate_exit_group(cageid: u64) -> bool {
 // thread safety: this function could be invoked by any thread of the cage (e.g. exit_group)
 pub fn epoch_kill_all(cageid: u64, caller_tid: i32) {
     #[cfg(feature = "disable_signals")]
-    return;
+    {
+        let _ = (cageid, caller_tid);
+        return;
+    }
 
     #[cfg(not(feature = "disable_signals"))]
     {
@@ -126,8 +272,7 @@ pub fn epoch_kill_all(cageid: u64, caller_tid: i32) {
                 continue;
             }
             let epoch_handler = entry.value();
-            let epoch = epoch_handler.load(Ordering::Acquire);
-            if epoch.is_null() {
+            if !epoch_handler.set_killed() {
                 lind_log!(
                     "epoch_kill_all: epoch pointer for thread {} is null",
                     entry.key()
@@ -135,25 +280,10 @@ pub fn epoch_kill_all(cageid: u64, caller_tid: i32) {
 
                 continue;
             }
-            // SAFETY: see comment at `signal_epoch_trigger`
-            unsafe {
-                *epoch = EPOCH_KILLED;
-            }
         }
 
-        // Send SIGUSR2 to interrupt threads blocked in host syscalls (futex,
-        // read, etc.).  The no-op handler causes the syscall to return EINTR,
-        // allowing the thread to re-enter WASM where it will see EPOCH_KILLED
-        // at the next epoch check and exit via asyncify.
-        let my_tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        for entry in cage.os_tid_map.iter() {
-            let os_tid = *entry.value();
-            if os_tid != my_tid {
-                unsafe {
-                    libc::syscall(libc::SYS_tkill, os_tid as i32, libc::SIGUSR2);
-                }
-            }
-        }
+        // Interrupt blocked host syscalls only for registrations that permit it.
+        interrupt_registered_threads(&cage);
 
         // A thread blocked in wait() / waitpid() sleeps on a condition variable,
         // which is not interrupted by SIGUSR2. Wake it explicitly so it observes
@@ -161,6 +291,22 @@ pub fn epoch_kill_all(cageid: u64, caller_tid: i32) {
         {
             let _zombies = cage.zombies.lock();
             cage.wait_cond.notify_all();
+        }
+    }
+}
+
+fn interrupt_registered_threads(cage: &crate::cage::Cage) {
+    let my_tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    for entry in cage.os_tid_map.iter() {
+        let os_tid = *entry.value();
+        let can_interrupt = cage
+            .epoch_handler
+            .get(entry.key())
+            .is_some_and(|epoch| epoch.can_interrupt_host_syscalls());
+        if os_tid != my_tid && can_interrupt {
+            unsafe {
+                libc::syscall(libc::SYS_tkill, os_tid as i32, libc::SIGUSR2);
+            }
         }
     }
 }
@@ -196,17 +342,15 @@ fn get_epoch_state(cageid: u64, thread_id: u64) -> u64 {
                 return EPOCH_KILLED;
             }
         };
-        let epoch = epoch_handler.load(Ordering::Acquire);
-        if epoch.is_null() {
+        let Some(epoch) = epoch_handler.get() else {
             lind_log!(
                 "get_epoch_state: epoch pointer for thread {} is null",
                 thread_id
             );
 
             return EPOCH_KILLED;
-        }
-        // SAFETY: see comment at `signal_epoch_trigger`
-        unsafe { *epoch }
+        };
+        epoch
     }
 }
 
@@ -241,17 +385,15 @@ pub fn thread_check_killed(cageid: u64, thread_id: u64) -> bool {
                 return true;
             }
         };
-        let epoch = epoch_handler.load(Ordering::Acquire);
-        if epoch.is_null() {
+        let Some(epoch) = epoch_handler.get() else {
             lind_log!(
                 "thread_check_killed: epoch pointer for thread {} is null",
                 thread_id
             );
 
             return true;
-        }
-        // SAFETY: see comment at `signal_epoch_trigger`
-        unsafe { *epoch == EPOCH_KILLED }
+        };
+        epoch == EPOCH_KILLED
     }
 }
 
@@ -261,10 +403,8 @@ pub fn thread_check_killed(cageid: u64, thread_id: u64) -> bool {
 /// other threads for death, then waits here until they've all unwound via
 /// asyncify and removed themselves from `epoch_handler`.
 ///
-/// Threads blocked in host syscalls (e.g. futex_wait, read) won't see the
-/// epoch kill immediately, so we send them SIGUSR2 to interrupt the blocking
-/// call. The no-op handler causes the syscall to return EINTR, allowing the
-/// thread to re-enter wasm where it will see the epoch and exit.
+/// Threads blocked in host syscalls may be interrupted if their runtime
+/// registered that as safe. Cooperative threads must return on their own.
 pub fn wait_all_threads_exited(cageid: u64, _except_tid: u64) {
     let cage = match get_cage(cageid) {
         Some(c) => c,
@@ -278,24 +418,13 @@ pub fn wait_all_threads_exited(cageid: u64, _except_tid: u64) {
             return;
         }
     };
-    let my_tid = unsafe { libc::syscall(libc::SYS_gettid) };
-
     loop {
         if cage.epoch_handler.len() <= 1 {
             return;
         }
 
-        // Send SIGUSR2 to all other threads to interrupt any blocking host
-        // syscalls. We do this in the loop because a thread might re-enter
-        // a blocking call before it sees the epoch kill.
-        for entry in cage.os_tid_map.iter() {
-            let os_tid = *entry.value();
-            if os_tid != my_tid {
-                unsafe {
-                    libc::syscall(libc::SYS_tkill, os_tid as i32, libc::SIGUSR2);
-                }
-            }
-        }
+        // A thread might re-enter a blocking call before it sees the kill.
+        interrupt_registered_threads(&cage);
 
         std::thread::yield_now();
     }
@@ -332,18 +461,13 @@ pub fn signal_epoch_reset(cageid: u64) {
                 return;
             }
         };
-        let epoch = epoch_handler.load(Ordering::Acquire);
-        if epoch.is_null() {
+        if !epoch_handler.reset_signal() {
             lind_log!(
                 "signal_epoch_reset: epoch pointer for thread {} is null",
                 main_threadid
             );
 
             return;
-        }
-        // SAFETY: see comment at `signal_epoch_trigger`
-        unsafe {
-            *epoch = EPOCH_NORMAL;
         }
     }
 }
@@ -380,17 +504,15 @@ pub fn signal_check_trigger(cageid: u64) -> bool {
                 return false;
             }
         };
-        let epoch = epoch_handler.load(Ordering::Acquire);
-        if epoch.is_null() {
+        let Some(epoch) = epoch_handler.get() else {
             lind_log!(
                 "signal_check_trigger: epoch pointer for thread {} is null",
                 main_threadid
             );
 
             return false;
-        }
-        // SAFETY: see comment at `signal_epoch_trigger`
-        unsafe { *epoch > EPOCH_NORMAL }
+        };
+        epoch > EPOCH_NORMAL
     }
 }
 
@@ -477,6 +599,13 @@ pub fn signal_interrupt_thread(cageid: u64, thread_id: u64) {
     let Some(cage) = get_cage(cageid) else {
         return;
     };
+    if !cage
+        .epoch_handler
+        .get(&(thread_id as i32))
+        .is_some_and(|epoch| epoch.can_interrupt_host_syscalls())
+    {
+        return;
+    }
     let os_tid = cage.os_tid_map.get(&(thread_id as i32)).map(|entry| *entry);
     if let Some(os_tid) = os_tid {
         unsafe {
@@ -541,6 +670,14 @@ pub fn convert_signal_mask(signo: i32) -> u64 {
 // and the third element is the signal mask restore callback function
 // thread safety: this function will only be invoked by main thread of the cage
 pub fn lind_get_first_signal(cageid: u64) -> Option<(i32, u64, Box<dyn Fn(u64)>)> {
+    let (signo, action, mask) = lind_take_signal(cageid)?;
+    let restorer = Box::new(move |cageid| lind_restore_signal_mask(cageid, mask));
+    Some((signo, action.sa_handler, restorer))
+}
+
+/// Take a deliverable signal, returning its handler and the mask to restore
+/// after the handler returns. The saved mask can travel with a guest frame.
+pub fn lind_take_signal(cageid: u64) -> Option<(i32, SignalAction, u64)> {
     let cage = get_cage(cageid)?;
     let mut pending_signals = cage.pending_signals.write();
     let sigset = cage.sigset.load(Ordering::Relaxed);
@@ -559,7 +696,7 @@ pub fn lind_get_first_signal(cageid: u64) -> Option<(i32, u64, Box<dyn Fn(u64)>)
 
                 // by default, we block the same signal during its execution
                 let mut mask_self = convert_signal_mask(signo);
-                let signal_handler = sigaction.sa_handler;
+                let action = *sigaction;
                 // if SA_RESETHAND is set, we reset the signal handler to default for this signal
                 if sigaction.sa_flags as u32 & SA_RESETHAND > 0 {
                     sigaction.sa_handler = SIG_DFL as u64;
@@ -573,29 +710,24 @@ pub fn lind_get_first_signal(cageid: u64) -> Option<(i32, u64, Box<dyn Fn(u64)>)
                 cage.sigset
                     .fetch_or(sigaction.sa_mask | mask_self, Ordering::Relaxed);
 
-                // restorer is called when the signal handler finishes. It should restore the signal mask
-                let restorer = Box::new(move |cageid| {
-                    if let Some(cage) = get_cage(cageid) {
-                        cage.sigset.store(sigset, Ordering::Relaxed);
-                    }
-                });
-                Some((signo, signal_handler, restorer))
+                Some((signo, action, sigset))
             }
             None => {
                 // retrieve the signal handler
                 // if no signal handler is found, SIG_DFL will be returned
-                let signal_handler = signal_get_handler(cageid, signo);
-                let restorer = Box::new(move |cageid| {
-                    if let Some(cage) = get_cage(cageid) {
-                        cage.sigset.store(sigset, Ordering::Relaxed);
-                    }
-                });
-                Some((signo, signal_handler, restorer))
+                Some((signo, SignalAction::default(), sigset))
             }
         }
     } else {
         // if there is no pending unblocked signal, we return None
         None
+    }
+}
+
+/// Restore the signal mask saved by `lind_take_signal`.
+pub fn lind_restore_signal_mask(cageid: u64, mask: u64) {
+    if let Some(cage) = get_cage(cageid) {
+        cage.sigset.store(mask, Ordering::Relaxed);
     }
 }
 
@@ -627,6 +759,35 @@ pub fn lind_check_no_pending_signal(cageid: u64) -> bool {
 // initialize the signal for a new thread
 // thread safety: this function could possibly be invoked by multiple threads of the same cage
 pub fn lind_signal_init(cageid: u64, epoch_handler: *mut u64, threadid: i32, is_mainthread: bool) {
+    register_epoch(
+        cageid,
+        EpochHandler::Wasm(AtomicPtr::new(epoch_handler)),
+        threadid,
+        is_mainthread,
+    );
+}
+
+/// Register a native runtime's epoch and retain it until the thread exits.
+/// Set `interrupt_host_syscalls` only when SIGUSR2 is safe for this thread.
+pub fn lind_signal_init_native(
+    cageid: u64,
+    epoch: Arc<AtomicU64>,
+    threadid: i32,
+    is_mainthread: bool,
+    interrupt_host_syscalls: bool,
+) {
+    register_epoch(
+        cageid,
+        EpochHandler::Native {
+            epoch,
+            interrupt_host_syscalls,
+        },
+        threadid,
+        is_mainthread,
+    );
+}
+
+fn register_epoch(cageid: u64, epoch_handler: EpochHandler, threadid: i32, is_mainthread: bool) {
     let cage = match get_cage(cageid) {
         Some(c) => c,
         None => {
@@ -645,7 +806,6 @@ pub fn lind_signal_init(cageid: u64, epoch_handler: *mut u64, threadid: i32, is_
         let mut threadid_guard = cage.main_threadid.write();
         *threadid_guard = threadid;
     }
-    let epoch_handler = AtomicPtr::new(epoch_handler);
     cage.epoch_handler.insert(threadid, epoch_handler);
 
     // Store the OS thread ID so epoch_kill_all can send SIGUSR2 to interrupt
@@ -706,20 +866,13 @@ pub fn lind_thread_exit(cageid: u64, thread_id: u64) -> bool {
                 // that EPOCH_KILLED state will only occur when all the threads is in EPOCH_KILLED state
                 // which holds true for now since EPOCH_KILLED is currently only used in epoch_kill_all
                 if saved_epoch_state == EPOCH_SIGNAL {
-                    let new_thread_epoch_ptr = entry.value().load(Ordering::Acquire);
-                    if new_thread_epoch_ptr.is_null() {
+                    if !entry.value().set_signal() {
                         lind_log!(
                             "lind_thread_exit: epoch pointer for new main thread {} is null",
                             id
                         );
                         return false;
                     }
-                    unsafe {
-                        // make sure not to overwrite EPOCH_KILLED
-                        if *new_thread_epoch_ptr != EPOCH_KILLED {
-                            *new_thread_epoch_ptr = saved_epoch_state;
-                        }
-                    };
                 }
             }
         }
@@ -744,8 +897,284 @@ pub fn signal_may_trigger(cageid: u64) {
             return;
         }
     };
-    let pending_signals = cage.pending_signals.read();
-    if !pending_signals.is_empty() {
+    let has_pending_signals = !cage.pending_signals.read().is_empty();
+    if has_pending_signals {
         lind_notify_signal(cageid);
+    }
+}
+
+#[cfg(all(test, not(feature = "disable_signals")))]
+mod tests {
+    use super::*;
+    use crate::cage::{add_cage, alloc_cage_id, remove_cage, Cage};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn new_cage() -> (u64, Arc<crate::cage::Cage>, Arc<AtomicU64>) {
+        let id = alloc_cage_id().unwrap();
+        add_cage(id, Cage::new(id, id, "/".into(), 0));
+        let cage = get_cage(id).unwrap();
+        let epoch = Arc::new(AtomicU64::new(EPOCH_NORMAL));
+        lind_signal_init_native(id, epoch.clone(), 1, true, false);
+        (id, cage, epoch)
+    }
+
+    #[test]
+    fn native_epochs_are_independent_and_preserve_kill() {
+        let (first, cage, epoch) = new_cage();
+        let (second, _, other_epoch) = new_cage();
+        let signo = libc::SIGUSR1;
+        let mask = convert_signal_mask(signo);
+        cage.pending_signals.write().push(signo);
+        cage.sigset.store(mask, Ordering::Release);
+        epoch.store(EPOCH_SIGNAL, Ordering::Release);
+        assert!(!signal_epoch_refresh_thread(first, 1));
+        signal_epoch_reset_if_no_pending(first);
+        assert!(!signal_check_trigger(first));
+
+        cage.sigset.store(0, Ordering::Release);
+        assert!(signal_epoch_refresh_thread(first, 1));
+        assert!(signal_check_trigger(first));
+        assert!(!signal_check_trigger(second));
+        signal_epoch_reset_if_no_pending(first);
+        assert!(signal_check_trigger(first));
+        cage.pending_signals.write().clear();
+        signal_epoch_reset_if_no_pending(first);
+        assert!(!signal_check_trigger(first));
+
+        epoch.store(EPOCH_KILLED, Ordering::Release);
+        cage.pending_signals.write().push(signo);
+        assert!(signal_epoch_refresh_thread(first, 1));
+        cage.pending_signals.write().clear();
+        signal_epoch_reset_if_no_pending(first);
+        assert_eq!(epoch.load(Ordering::Acquire), EPOCH_KILLED);
+        assert_eq!(other_epoch.load(Ordering::Acquire), EPOCH_NORMAL);
+        remove_cage(first);
+        remove_cage(second);
+    }
+
+    #[test]
+    fn signal_frame_restores_the_original_mask() {
+        let (id, cage, _) = new_cage();
+        let initial_mask = convert_signal_mask(libc::SIGUSR2);
+        let handler_mask = convert_signal_mask(libc::SIGALRM);
+        cage.sigset.store(initial_mask, Ordering::Release);
+        cage.signalhandler.insert(
+            libc::SIGUSR1,
+            SignalAction {
+                sa_handler: 42,
+                sa_mask: handler_mask,
+                sa_flags: 0,
+                sa_restorer: 0,
+            },
+        );
+        cage.pending_signals.write().push(libc::SIGUSR1);
+        let (signo, action, saved_mask) = lind_take_signal(id).unwrap();
+        assert_eq!((signo, action.sa_handler, saved_mask), (libc::SIGUSR1, 42, initial_mask));
+        assert_eq!(
+            cage.sigset.load(Ordering::Acquire),
+            initial_mask | handler_mask | convert_signal_mask(libc::SIGUSR1)
+        );
+        lind_restore_signal_mask(id, saved_mask);
+        assert_eq!(cage.sigset.load(Ordering::Acquire), initial_mask);
+        remove_cage(id);
+    }
+
+    #[test]
+    fn native_registration_retains_epoch_until_thread_exit() {
+        let (id, _, epoch) = new_cage();
+        let weak = Arc::downgrade(&epoch);
+        drop(epoch);
+        assert!(weak.upgrade().is_some());
+        assert!(lind_thread_exit(id, 1));
+        assert!(weak.upgrade().is_none());
+        remove_cage(id);
+    }
+
+    #[test]
+    fn migrating_main_thread_preserves_killed_epoch() {
+        let (id, _, main_epoch) = new_cage();
+        let next_epoch = Arc::new(AtomicU64::new(EPOCH_KILLED));
+        lind_signal_init_native(id, next_epoch.clone(), 2, false, false);
+        signal_epoch_trigger_thread(id, 1);
+        assert_eq!(main_epoch.load(Ordering::Acquire), EPOCH_SIGNAL);
+        assert!(!lind_thread_exit(id, 1));
+        assert_eq!(next_epoch.load(Ordering::Acquire), EPOCH_KILLED);
+        assert!(lind_thread_exit(id, 2));
+        remove_cage(id);
+    }
+
+    #[test]
+    fn killing_sibling_does_not_change_main_epoch() {
+        let (id, _, main_epoch) = new_cage();
+        let sibling_epoch = Arc::new(AtomicU64::new(EPOCH_NORMAL));
+        lind_signal_init_native(id, sibling_epoch.clone(), 2, false, false);
+        epoch_kill_all(id, 1);
+        assert_eq!(main_epoch.load(Ordering::Acquire), EPOCH_NORMAL);
+        assert_eq!(sibling_epoch.load(Ordering::Acquire), EPOCH_KILLED);
+        assert!(!lind_thread_exit(id, 2));
+        assert!(lind_thread_exit(id, 1));
+        remove_cage(id);
+    }
+
+    #[test]
+    fn exit_group_winner_publishes_its_status() {
+        let (id, cage, _) = new_cage();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                try_initiate_exit_group(id, crate::cage::ExitStatus::Exited(11))
+            });
+            let second = scope.spawn(|| {
+                start.wait();
+                try_initiate_exit_group(id, crate::cage::ExitStatus::Exited(22))
+            });
+            start.wait();
+            let first_won = first.join().unwrap();
+            let second_won = second.join().unwrap();
+            assert_ne!(first_won, second_won);
+            assert!(matches!(
+                *cage.final_exit_status.read(),
+                Some(crate::cage::ExitStatus::Exited(code))
+                    if code == if first_won { 11 } else { 22 }
+            ));
+        });
+        lind_thread_exit(id, 1);
+        remove_cage(id);
+    }
+
+    #[test]
+    fn native_host_interrupts_follow_registration_policy() {
+        for interrupt_host_syscalls in [false, true] {
+            let (id, _, _) = new_cage();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+                unsafe {
+                    assert_eq!(libc::sigemptyset(&mut set), 0);
+                    assert_eq!(libc::sigaddset(&mut set, libc::SIGUSR2), 0);
+                    assert_eq!(
+                        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()),
+                        0
+                    );
+                }
+                let epoch = Arc::new(AtomicU64::new(EPOCH_NORMAL));
+                lind_signal_init_native(id, epoch.clone(), 2, false, interrupt_host_syscalls);
+                ready_tx.send(()).unwrap();
+                done_rx.recv().unwrap();
+                assert_eq!(epoch.load(Ordering::Acquire), EPOCH_KILLED);
+                unsafe {
+                    let mut pending: libc::sigset_t = std::mem::zeroed();
+                    assert_eq!(libc::sigpending(&mut pending), 0);
+                    assert_eq!(
+                        libc::sigismember(&pending, libc::SIGUSR2),
+                        i32::from(interrupt_host_syscalls)
+                    );
+                    if interrupt_host_syscalls {
+                        let mut signal = 0;
+                        assert_eq!(libc::sigwait(&set, &mut signal), 0);
+                        assert_eq!(signal, libc::SIGUSR2);
+                    }
+                }
+                lind_thread_exit(id, 2);
+            });
+            ready_rx.recv().unwrap();
+            epoch_kill_all(id, 1);
+            signal_interrupt_thread(id, 2);
+            done_tx.send(()).unwrap();
+            worker.join().unwrap();
+            lind_thread_exit(id, 1);
+            remove_cage(id);
+        }
+    }
+
+    #[test]
+    fn native_notification_wakes_waiter() {
+        let (id, cage, _) = new_cage();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter_cage = cage.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut zombies = waiter_cage.zombies.lock();
+            ready_tx.send(()).unwrap();
+            while !signal_check_trigger(id) {
+                waiter_cage.wait_cond.wait(&mut zombies);
+            }
+            done_tx.send(()).unwrap();
+        });
+        ready_rx.recv().unwrap();
+        cage.pending_signals.write().push(libc::SIGUSR1);
+        assert!(signal_epoch_refresh_thread(id, 1));
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+        remove_cage(id);
+    }
+
+    #[test]
+    fn concurrent_reset_does_not_lose_notification() {
+        let (id, cage, epoch) = new_cage();
+        let start = std::sync::Barrier::new(3);
+        let done = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    start.wait();
+                    signal_epoch_reset_if_no_pending(id);
+                    done.wait();
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    start.wait();
+                    cage.pending_signals.write().push(libc::SIGUSR1);
+                    assert!(signal_epoch_refresh_thread(id, 1));
+                    done.wait();
+                }
+            });
+            for _ in 0..500 {
+                cage.pending_signals.write().clear();
+                epoch.store(EPOCH_SIGNAL, Ordering::Release);
+                start.wait();
+                done.wait();
+                assert!(signal_check_trigger(id));
+            }
+        });
+        remove_cage(id);
+    }
+
+    #[test]
+    fn blocking_a_signal_racing_notification_clears_the_epoch() {
+        let (id, cage, epoch) = new_cage();
+        cage.pending_signals.write().push(libc::SIGUSR1);
+        let mask = convert_signal_mask(libc::SIGUSR1);
+        let start = std::sync::Barrier::new(3);
+        let done = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    start.wait();
+                    cage.sigset.store(mask, Ordering::Release);
+                    signal_epoch_reset_if_no_pending(id);
+                    done.wait();
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    start.wait();
+                    signal_epoch_refresh_thread(id, 1);
+                    done.wait();
+                }
+            });
+            for _ in 0..500 {
+                cage.sigset.store(0, Ordering::Release);
+                epoch.store(EPOCH_NORMAL, Ordering::Release);
+                start.wait();
+                done.wait();
+                assert!(!signal_check_trigger(id));
+            }
+        });
+        remove_cage(id);
     }
 }
