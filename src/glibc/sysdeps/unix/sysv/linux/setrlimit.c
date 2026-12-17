@@ -19,6 +19,9 @@
 #include <sys/resource.h>
 #include <sysdep.h>
 #include <shlib-compat.h>
+#include <syscall-template.h>
+#include <lind_syscall_num.h>
+#include <addr_translation.h>
 
 #if !__RLIM_T_MATCHES_RLIM64_T
 
@@ -33,18 +36,14 @@
 int
 __setrlimit (enum __rlimit_resource resource, const struct rlimit *rlim)
 {
-  struct rlimit64 rlim64;
-
-  if (rlim->rlim_cur == RLIM_INFINITY)
-    rlim64.rlim_cur = RLIM64_INFINITY;
-  else
-    rlim64.rlim_cur = rlim->rlim_cur;
-  if (rlim->rlim_max == RLIM_INFINITY)
-    rlim64.rlim_max = RLIM64_INFINITY;
-  else
-    rlim64.rlim_max = rlim->rlim_max;
-
-  return INLINE_SYSCALL_CALL (prlimit64, 0, resource, &rlim64, NULL);
+  /* Pass the 32-bit struct rlimit through. RawPOSIX reads this as
+     Rlimit { rlim_cur: u32, rlim_max: u32 }. A converted rlimit64
+     would be misread. */
+  uint64_t pnew = rlim ? TRANSLATE_GUEST_POINTER_TO_HOST(rlim) : 0;
+  return MAKE_LEGACY_SYSCALL(PRLIMIT64_SYSCALL, "syscall|prlimit64",
+      0, (uint64_t) resource,
+      pnew, 0,
+      NOTUSED, NOTUSED, TRANSLATE_ERRNO_ON);
 }
 
 libc_hidden_def (__setrlimit)

@@ -1216,9 +1216,9 @@ pub extern "C" fn prlimit64_syscall(
     // get resource numeber from arg2
     let resource = sc_convert_sysarg_to_u32(arg2, arg2_cageid, cageid);
 
-    // setrlimit unsupported
+    // Limits are not stored. Refuse the write so the caller can see it,
+    // instead of aborting the runtime.
     if !sc_convert_arg_nullity(arg3, arg3_cageid, cageid) {
-        lind_debug_panic!("prlimit64: setrlimit not supported");
         return syscall_error(Errno::EPERM, "prlimit64", "setrlimit not supported") as i64;
     }
 
