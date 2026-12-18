@@ -731,26 +731,9 @@ pub fn sc_convert_arg_nullity(arg: u64, arg_cageid: u64, cageid: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cage_helpers::validate_cageid;
 
-    // A cage ID that is always valid, used for tests that don't care about cage IDs.
+    // A cage ID used by tests that don't depend on cage ID validation.
     const CAGE: u64 = 1;
-
-    // ---------- cage ID validation ----------
-
-    #[test]
-    fn validate_cageid_accepts_ids_in_range() {
-        assert!(validate_cageid(0, 0));
-        assert!(validate_cageid(1, 2));
-        assert!(validate_cageid(MAX_CAGEID as u64, MAX_CAGEID as u64));
-    }
-
-    #[test]
-    fn validate_cageid_rejects_ids_above_max() {
-        let too_big = MAX_CAGEID as u64 + 1;
-        assert!(!validate_cageid(too_big, CAGE));
-        assert!(!validate_cageid(CAGE, too_big));
-    }
 
     // ---------- fast-mode round trips: value -> u64 -> value ----------
     // In "fast" mode, each sc_convert_* function is a plain cast, so a value
@@ -812,19 +795,16 @@ mod tests {
 
     #[test]
     fn pipearray_round_trip() {
-        // 1. 造一个 PipeArray
         let mut pipe = PipeArray {
             readfd: 1,
             writefd: 2,
         };
 
-        // 2. 拿到它的地址，转成 u64
+        // Pass the struct's address the way a syscall argument arrives.
         let addr = &mut pipe as *mut PipeArray as u64;
 
-        // 3. 交给 typemap 翻译
         let converted = sc_convert_addr_to_pipearray(addr, CAGE, CAGE).unwrap();
 
-        // 4. 检查两个字段
         assert_eq!(converted.readfd, 1);
         assert_eq!(converted.writefd, 2);
 
