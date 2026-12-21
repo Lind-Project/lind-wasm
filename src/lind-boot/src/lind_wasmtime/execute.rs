@@ -87,10 +87,13 @@ pub fn execute_wasmtime(lindboot_cli: CliOptions) -> anyhow::Result<i32> {
     init_vmctx_pool();
 
     // -- Initialize the Wasmtime execution environment --
+    let fork_safe = !lindboot_cli.lind_no_fork_safe
+        && (lindboot_cli.lind_fork_safe || main_module_is_fork_safe(&lindboot_cli));
     let wt_config = make_wasmtime_config(
         lindboot_cli.wasmtime_backtrace,
         lindboot_cli.enable_fpcast,
         lindboot_cli.lind_internal_memory_reservation,
+        fork_safe,
     );
     let engine = Engine::new(&wt_config)
         .map_err(anyhow::Error::from)
@@ -927,16 +930,17 @@ pub fn precompile_module(cli: &CliOptions) -> Result<()> {
     let wasm_path = Path::new(cli.wasm_file());
     let cwasm_path = wasm_path.with_extension("cwasm");
 
+    let wasm_bytes = std::fs::read(wasm_path)
+        .with_context(|| format!("failed to read {}", wasm_path.display()))?;
     let wt_config = make_wasmtime_config(
         cli.wasmtime_backtrace,
         false,
         cli.lind_internal_memory_reservation,
+        !cli.lind_no_fork_safe && (cli.lind_fork_safe || module_bytes_are_fork_safe(&wasm_bytes)),
     );
     let engine = Engine::new(&wt_config)
         .map_err(anyhow::Error::from)
         .context("failed to create engine")?;
-    let wasm_bytes = std::fs::read(wasm_path)
-        .with_context(|| format!("failed to read {}", wasm_path.display()))?;
     let cwasm_bytes = engine
         .precompile_module(&wasm_bytes)
         .map_err(anyhow::Error::from)
@@ -950,6 +954,25 @@ pub fn precompile_module(cli: &CliOptions) -> Result<()> {
 
 /// Load the main Wasm module using the source selected by `CliOptions`.
 ///
+/// lind-wasm: a module built without Asyncify (`lind_compile --poc`) relies on
+/// position-oblivious ("fork-safe") code for `fork`, so it is compiled (or
+/// must have been precompiled) with `Config::lind_fork_safe`. Asyncify-built
+/// modules always export `asyncify_start_unwind`, and that export name is kept
+/// in both `.wasm` and `.cwasm` files.
+pub(crate) fn module_bytes_are_fork_safe(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = b"asyncify_start_unwind";
+    !bytes.windows(MARKER.len()).any(|w| w == MARKER)
+}
+
+fn main_module_is_fork_safe(cli: &CliOptions) -> bool {
+    match cli.wasm_bytes.as_ref() {
+        Some(bytes) => module_bytes_are_fork_safe(bytes),
+        None => std::fs::read(cli.wasm_file())
+            .map(|b| module_bytes_are_fork_safe(&b))
+            .unwrap_or(false),
+    }
+}
+
 /// The default is path-based loading from `WASM_FILE`. If `cli.wasm_bytes` is
 /// present, those in-memory bytes take precedence while `WASM_FILE` remains the
 /// guest-visible argv[0].
@@ -1057,8 +1080,10 @@ fn make_wasmtime_config(
     backtrace: bool,
     enable_fpcast: bool,
     lind_internal_memory_reservation: u64,
+    lind_fork_safe: bool,
 ) -> wasmtime::Config {
     let mut wt_config = wasmtime::Config::new();
+    wt_config.lind_fork_safe(lind_fork_safe);
     wt_config.wasm_backtrace(backtrace);
     wt_config.fpcast_enabled(enable_fpcast);
     wt_config.wasm_threads(true);

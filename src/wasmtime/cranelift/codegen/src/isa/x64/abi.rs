@@ -565,12 +565,27 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             inst: asm::inst::movq_mr::new(w_rbp, r_rsp).into(),
         });
 
+        // lind-wasm: self-relative frame-pointer link.
+        // `sub %rbp, (%rbp)`: the saved slot becomes `caller_fp - fp`.
+        if flags.lind_self_relative_fp() {
+            insts.push(Inst::External {
+                inst: asm::inst::subq_mr::new(Amode::imm_reg(0, regs::rbp()), r_rbp).into(),
+            });
+            if flags.unwind_info() {
+                insts.push(Inst::Unwind {
+                    inst: UnwindInst::LindSelfRelativeFp {
+                        offset_upward_to_caller_sp: frame_layout.setup_area_size,
+                    },
+                });
+            }
+        }
+
         insts
     }
 
     fn gen_epilogue_frame_restore(
         _call_conv: isa::CallConv,
-        _flags: &settings::Flags,
+        flags: &settings::Flags,
         _isa_flags: &x64_settings::Flags,
         _frame_layout: &FrameLayout,
     ) -> SmallInstVec<Self::I> {
@@ -586,6 +601,15 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         insts.push(Inst::External {
             inst: asm::inst::popq_o::new(Writable::from_reg(rbp)).into(),
         });
+        // lind-wasm: decode a self-relative link. After the pop, `rsp` is
+        // `fp + 8` and `rbp` holds `caller_fp - fp`:
+        // `lea -8(%rsp,%rbp), %rbp`.
+        if flags.lind_self_relative_fp() {
+            let mem: SyntheticAmode = Amode::imm_reg_reg_shift(-8, rsp, rbp, 0).into();
+            insts.push(Inst::External {
+                inst: asm::inst::leaq_rm::new(Writable::from_reg(regs::rbp()), mem).into(),
+            });
+        }
         insts
     }
 

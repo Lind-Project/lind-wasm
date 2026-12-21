@@ -206,6 +206,14 @@ pub enum UnwindInst {
         /// The register whose value is to be set.
         reg: RealReg,
     },
+    /// lind-wasm: the frame-pointer slot saved by `PushFrameRegs` has just
+    /// been made self-relative: it now holds `caller_fp - fp`, where `fp` is
+    /// the slot's own address (see the `lind_self_relative_fp` setting).
+    LindSelfRelativeFp {
+        /// The offset from the slot upward to the SP at the callsite (the
+        /// `offset_upward_to_caller_sp` of the preceding `PushFrameRegs`).
+        offset_upward_to_caller_sp: u32,
+    },
     /// Defines if the aarch64-specific pointer authentication available for ARM v8.3+ devices
     /// is enabled for certain pointers or not.
     Aarch64SetPointerAuth {

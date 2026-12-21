@@ -178,7 +178,9 @@ pub fn signal_handler<
             let invoke_res =
                 signal_func.call(caller.as_context_mut(), (signal_handler as i32, signo));
             if let Err(err) = invoke_res {
-                if err.is::<ThrownException>() {
+                // lind-wasm: position-oblivious `exit` from inside the handler;
+                // keep unwinding to the outermost activation (like a throw).
+                if err.is::<ThrownException>() || wasmtime::is_lind_poc_unwind(&err) {
                     // Wasm exception throw (longjmp/siglongjmp in EH mode) — pop the
                     // asyncify frame (the rewind path will not run) and propagate back
                     // through the epoch host boundary so wasmtime re-throws the pending

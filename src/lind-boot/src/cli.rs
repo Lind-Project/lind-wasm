@@ -39,6 +39,18 @@ pub struct CliOptions {
     #[arg(long = "enable-fpcast")]
     pub enable_fpcast: bool,
 
+    /// Experimental (DeCl-exp): compile with position-oblivious ("fork-safe")
+    /// codegen. `vmctx` lives in the pinned register and no absolute pointer
+    /// is live across a call (checked at compile time). See
+    /// docs/internal/decl-poc-fork.md.
+    #[arg(long = "lind-fork-safe")]
+    pub lind_fork_safe: bool,
+
+    /// Never use position-oblivious codegen, even for a module built without
+    /// Asyncify (which then cannot fork). For measuring the codegen's cost.
+    #[arg(long = "lind-no-fork-safe", conflicts_with = "lind_fork_safe")]
+    pub lind_no_fork_safe: bool,
+
     /// Optional in-memory Wasm module bytes.
     ///
     /// This is not parsed from the command line. When present, lind-boot loads

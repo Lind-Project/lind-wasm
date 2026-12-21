@@ -24,3 +24,21 @@ mod exception_table;
 pub use exception_table::*;
 mod throw;
 pub use throw::*;
+
+/// lind-wasm: whether compiled code stores frame-pointer links
+/// self-relative (`caller_fp - fp`, Cranelift's `lind_self_relative_fp`),
+/// as position-oblivious ("fork-safe") code does. Process-wide: set once
+/// when a fork-safe engine is created.
+pub static LIND_SELF_RELATIVE_FP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// lind-wasm: decode the frame-pointer link `raw` stored at `fp` in a
+/// Cranelift-compiled frame into the caller's absolute frame pointer.
+#[inline]
+pub fn decode_fp_link(fp: usize, raw: usize) -> usize {
+    if LIND_SELF_RELATIVE_FP.load(core::sync::atomic::Ordering::Relaxed) {
+        fp.wrapping_add(raw)
+    } else {
+        raw
+    }
+}

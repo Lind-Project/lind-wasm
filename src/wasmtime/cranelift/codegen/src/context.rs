@@ -55,6 +55,12 @@ pub struct Context {
 
     /// Flag: do we want a disassembly with the CompiledCode?
     pub want_disasm: bool,
+
+    /// lind-wasm: run the position-oblivious-code checker
+    /// (`lind_poc_check`) on this function after optimization. The embedder
+    /// sets it for wasm function bodies only; trampolines may legitimately
+    /// keep host state live across their call.
+    pub lind_poc_check: bool,
 }
 
 impl Context {
@@ -78,6 +84,7 @@ impl Context {
             loop_analysis: LoopAnalysis::new(),
             compiled_code: None,
             want_disasm: false,
+            lind_poc_check: false,
         }
     }
 
@@ -89,6 +96,7 @@ impl Context {
         self.loop_analysis.clear();
         self.compiled_code = None;
         self.want_disasm = false;
+        self.lind_poc_check = false;
     }
 
     /// Returns the compilation result for this function, available after any `compile` function
@@ -137,6 +145,10 @@ impl Context {
 
             self.verify_if(isa)?;
             self.optimize(isa, ctrl_plane)?;
+            // lind-wasm: enforce the position-oblivious-code invariant.
+            if self.lind_poc_check && isa.flags().lind_vmctx_in_pinned_reg() {
+                crate::lind_poc_check::verify(&self.func, isa)?;
+            }
             result = isa.compile_function(&self.func, &self.domtree, self.want_disasm, ctrl_plane);
         }
         trace!("****** DONE compiling {}\n", self.func.display_spec());

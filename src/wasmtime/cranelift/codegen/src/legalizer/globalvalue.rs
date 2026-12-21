@@ -23,6 +23,9 @@ pub fn expand_global_value(
     );
 
     match func.global_values[global_value] {
+        ir::GlobalValueData::VMContext if isa.flags().lind_vmctx_in_pinned_reg() => {
+            vmctx_pinned(inst, func, isa)
+        }
         ir::GlobalValueData::VMContext => vmctx_addr(global_value, inst, func),
         ir::GlobalValueData::IAddImm {
             base,
@@ -57,6 +60,19 @@ fn const_vector_scale(
     let pos = FuncCursor::new(func).at_inst(inst);
     pos.func.dfg.replace(inst).iconst(isa.pointer_type(), scale);
 
+    WalkCommand::Continue
+}
+
+/// lind-wasm: expand a `global_value` for a vmctx global into a read of the
+/// pinned register (see the `lind_vmctx_in_pinned_reg` setting).
+fn vmctx_pinned(inst: ir::Inst, func: &mut ir::Function, isa: &dyn TargetIsa) -> WalkCommand {
+    debug_assert!(isa.flags().enable_pinned_reg());
+    let mut pos = FuncCursor::new(func).at_inst(inst);
+    pos.use_srcloc(inst);
+    pos.func
+        .dfg
+        .replace(inst)
+        .get_pinned_reg(isa.pointer_type());
     WalkCommand::Continue
 }
 

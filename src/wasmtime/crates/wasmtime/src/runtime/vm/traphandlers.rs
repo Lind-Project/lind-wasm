@@ -502,7 +502,7 @@ mod call_thread_state {
         /// payload word in the underlying exception ABI is used to
         /// send the raw `VMExnRef`.
         #[cfg(feature = "gc")]
-        UnwindToWasm(Handler),
+        UnwindToWasm(Handler, usize),
         /// Do not unwind.
         None,
     }
@@ -786,7 +786,7 @@ impl CallThreadState {
                 // trampoline, as required by its stack-walking logic.
                 let handler = unsafe { compute_handler(store) };
                 match handler {
-                    Some(handler) => UnwindState::UnwindToWasm(handler),
+                    Some((handler, vmctx)) => UnwindState::UnwindToWasm(handler, vmctx),
                     None => UnwindState::UnwindToHost {
                         reason: UnwindReason::Trap(TrapReason::Exception),
                         backtrace: None,
@@ -841,7 +841,7 @@ impl CallThreadState {
         {
             let result = match &unwind {
                 #[cfg(feature = "gc")]
-                UnwindState::UnwindToWasm(_) => {
+                UnwindState::UnwindToWasm(..) => {
                     use wasmtime_core::alloc::PanicOnOom;
 
                     assert!(store.as_store_opaque().has_pending_exception());
@@ -928,7 +928,7 @@ impl CallThreadState {
                 }
             }
             #[cfg(feature = "gc")]
-            UnwindState::UnwindToWasm(handler) => {
+            UnwindState::UnwindToWasm(handler, handler_vmctx) => {
                 // Take the pending exception at this time and use it as payload.
                 let payload1 = usize::try_from(
                     store
@@ -938,8 +938,10 @@ impl CallThreadState {
                         .as_raw_u32(),
                 )
                 .expect("GC ref does not fit in usize");
-                // We only use one of the payload words.
-                let payload2 = 0;
+                // lind-wasm: the second payload word carries the handler
+                // frame's vmctx; fork-safe code restores its pinned
+                // register from it, other code ignores it.
+                let payload2 = handler_vmctx;
                 unsafe {
                     self.resume_to_exception_handler(
                         store.executor(),

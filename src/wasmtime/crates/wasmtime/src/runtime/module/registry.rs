@@ -143,6 +143,17 @@ impl ModuleRegistry {
         Some((ModuleWithCode::from_raw(module, &code.code), offset))
     }
 
+    /// lind-wasm: the registered id of the module whose code contains `pc`.
+    pub fn module_id_by_pc(&self, pc: usize) -> Option<RegisteredModuleId> {
+        let (_, code) = self
+            .loaded_code
+            .range(..=StoreCodePC::from_raw(pc))
+            .next_back()?;
+        let offset = StoreCodePC::offset_of(code.code.text_range(), pc)?;
+        let (_, module_id) = code.modules.range(..=offset).next_back()?;
+        Some(*module_id)
+    }
+
     /// Fetches the `StoreCode` for a given `EngineCode`.
     pub fn store_code(&self, engine_code: &EngineCode) -> Option<&StoreCode> {
         let store_code_pc = self.store_code_base(engine_code)?;

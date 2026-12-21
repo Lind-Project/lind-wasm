@@ -120,6 +120,33 @@ pub(crate) fn define() -> SettingGroup {
         false,
     );
 
+    // lind-wasm: position-oblivious codegen for fork (docs/internal/decl-poc-fork.md).
+    settings.add_bool(
+        "lind_vmctx_in_pinned_reg",
+        "Legalize the `vmctx` global value to a read of the pinned register.",
+        r#"
+            Instead of aliasing the `vmctx` global value to the function's
+            VMContext parameter, expand each use into a fresh `get_pinned_reg`.
+            Because `get_pinned_reg` is side-effecting it is never GVN'd or
+            hoisted, so no `vmctx`-derived pointer is ever kept live across a
+            call. Requires `enable_pinned_reg`; the embedder must ensure the
+            pinned register holds `vmctx` on function entry.
+        "#,
+        false,
+    );
+
+    settings.add_bool(
+        "lind_self_relative_fp",
+        "Store frame-pointer links self-relative (`caller_fp - fp`).",
+        r#"
+            The prologue stores the caller's frame pointer as an offset from
+            the new frame pointer instead of as an absolute address, so a
+            stack copied to another address stays valid without patching.
+            Stack walkers must decode links as `fp + [fp]`. x86-64 only.
+        "#,
+        false,
+    );
+
     settings.add_enum(
         "tls_model",
         "Defines the model used to perform TLS accesses.",

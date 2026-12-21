@@ -168,6 +168,20 @@ impl NullCompiler {
             ptr_to_object,
             i32::try_from(wasmtime_environ::VM_GC_HEADER_TYPE_INDEX_OFFSET).unwrap(),
         );
+        // lind-wasm: `ptr_to_next` is an absolute pointer and the grow path
+        // above is a call; in fork-safe mode re-derive it here instead of
+        // keeping it live across that call.
+        let ptr_to_next = if func_env.lind_fork_safe() {
+            let vmctx = func_env.vmctx_val(&mut builder.cursor());
+            builder.ins().load(
+                pointer_type,
+                ir::MemFlags::trusted().with_readonly(),
+                vmctx,
+                i32::from(func_env.offsets.ptr.vmctx_gc_heap_data()),
+            )
+        } else {
+            ptr_to_next
+        };
         builder
             .ins()
             .store(ir::MemFlags::trusted(), end_of_object, ptr_to_next, 0);

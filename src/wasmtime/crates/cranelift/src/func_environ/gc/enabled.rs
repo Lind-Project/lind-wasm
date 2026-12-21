@@ -5,7 +5,7 @@ use crate::translate::{Heap, HeapData, StructFieldsVec, TargetEnvironment};
 use crate::trap::TranslateTrap;
 use crate::{Reachability, TRAP_INTERNAL_ASSERT};
 use cranelift_codegen::ir::immediates::Offset32;
-use cranelift_codegen::ir::{BlockArg, ExceptionTableData, ExceptionTableItem};
+use cranelift_codegen::ir::{ExceptionTableData, ExceptionTableItem};
 use cranelift_codegen::{
     cursor::FuncCursor,
     ir::{self, InstBuilder, condcodes::IntCC},
@@ -550,12 +550,13 @@ pub fn translate_exn_throw_ref(
     let current_block = builder.current_block().unwrap();
     builder.insert_block_after(continuation, current_block);
     let continuation_call = builder.func.dfg.block_call(continuation, &[]);
-    let mut table_items = vec![ExceptionTableItem::Context(vmctx)];
+    let context = func_env.exception_context(builder);
+    let mut table_items = vec![ExceptionTableItem::Context(context)];
     for (tag, block) in func_env.stacks.handlers.handlers() {
         let block_call = builder
             .func
             .dfg
-            .block_call(block, &[BlockArg::TryCallExn(0)]);
+            .block_call(block, func_env.exception_handler_block_args());
         table_items.push(match tag {
             Some(tag) => ExceptionTableItem::Tag(tag, block_call),
             None => ExceptionTableItem::Default(block_call),

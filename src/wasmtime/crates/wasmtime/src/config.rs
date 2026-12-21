@@ -1799,6 +1799,17 @@ impl Config {
         self
     }
 
+    /// lind-wasm:
+    /// Enables position-oblivious ("fork-safe") code generation, so the wasm
+    /// part of a cage's native stack can be copied verbatim on `fork`
+    /// without patching any pointers. `vmctx` is kept in Cranelift's pinned
+    /// register and no `vmctx`-derived pointer is kept live across a call.
+    /// See `docs/internal/decl-poc-fork.md`.
+    pub fn lind_fork_safe(&mut self, enable: bool) -> &mut Self {
+        self.tunables.lind_fork_safe = Some(enable);
+        self
+    }
+
     /// Indicates whether linear memories may relocate their base pointer at
     /// runtime.
     ///
@@ -2708,6 +2719,29 @@ impl Config {
         self.compiler_config_mut()
             .settings
             .insert("preserve_frame_pointers".into(), "true".into());
+
+        // lind-wasm: position-oblivious codegen keeps `vmctx` in the pinned
+        // register (docs/internal/decl-poc-fork.md).
+        if tunables.lind_fork_safe {
+            if target.architecture != target_lexicon::Architecture::X86_64 {
+                bail!("`lind_fork_safe` is currently only supported on x86_64");
+            }
+            for flag in [
+                "enable_pinned_reg",
+                "lind_vmctx_in_pinned_reg",
+                "lind_self_relative_fp",
+            ] {
+                if !self
+                    .compiler_config_mut()
+                    .ensure_setting_unset_or_given(flag, "true")
+                {
+                    bail!("`lind_fork_safe` requires the Cranelift setting `{flag}`");
+                }
+                self.compiler_config_mut()
+                    .settings
+                    .insert(flag.into(), "true".into());
+            }
+        }
 
         if !tunables.signals_based_traps {
             let mut ok = self

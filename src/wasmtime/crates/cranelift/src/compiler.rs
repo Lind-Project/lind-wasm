@@ -259,6 +259,10 @@ impl wasmtime_environ::Compiler for Compiler {
             context.func.collect_debug_info();
         }
 
+        // lind-wasm: check the position-oblivious-code invariant on wasm
+        // function bodies (not trampolines).
+        context.lind_poc_check = self.tunables.lind_fork_safe;
+
         let mut func_env = FuncEnvironment::new(self, translation, types, wasm_func_ty, key);
 
         // The `stack_limit` global value below is the implementation of stack
@@ -1332,6 +1336,16 @@ impl Compiler {
         let func = ir::Function::with_name_signature(key_to_name(trampoline_key), array_call_sig);
         let (mut builder, block0) = compiler.builder(func);
 
+        // lind-wasm: in fork-safe mode wasm code owns the pinned register
+        // (it holds `vmctx`) and does not preserve it, but the host ABI treats
+        // it as callee-saved (`r15`/`x21`). Save the host's value here and
+        // restore it on both the normal and the exceptional return path.
+        let host_pinned = if self.tunables.lind_fork_safe {
+            Some(builder.ins().get_pinned_reg(pointer_type))
+        } else {
+            None
+        };
+
         let try_call_block = builder.create_block();
         builder.ins().jump(try_call_block, []);
         builder.switch_to_block(try_call_block);
@@ -1421,6 +1435,9 @@ impl Compiler {
         // On the normal return path store all the results in the array we were
         // provided and return "true" for "returned successfully".
         builder.switch_to_block(normal_return);
+        if let Some(host_pinned) = host_pinned {
+            builder.ins().set_pinned_reg(host_pinned);
+        }
         self.store_values_to_array(
             &mut builder,
             callee_sig.results(),
@@ -1435,6 +1452,9 @@ impl Compiler {
         // succeed". Note that register restoration is part of the `try_call`
         // and handler implementation.
         builder.switch_to_block(exceptional_return);
+        if let Some(host_pinned) = host_pinned {
+            builder.ins().set_pinned_reg(host_pinned);
+        }
         let false_return = builder.ins().iconst(ir::types::I8, 0);
         builder.ins().return_(&[false_return]);
 

@@ -47,6 +47,9 @@ usage: $(basename "$0") [OPTIONS] <source> [-- <clang args>]
     --print-args, --debug-args  print parsed arguments after option handling
     --compile-grate             add grate-specific clang flags (exports pass_fptr_to_wt);
                                 compatible with dynamic and static backends
+    --poc                       position-oblivious build: no Asyncify; fork is done by
+                                copying the native wasm stack (static build only; also
+                                enabled by LIND_POC=1). See docs/internal/decl-poc-fork.md
     --fpcast-emu                enable function-pointer-cast emulation via wasm-opt
                                 (applies to full and --opt-only modes; for dynamic/library
                                 builds also passes --pass-arg=relocatable-fpcast)
@@ -81,6 +84,8 @@ MODE="full"          # full, compile-only, opt-only, precompile-only
 PRINT_CMDS="false"
 SHARED_BUILD="true"
 WITH_FPCAST="false"
+POC_BUILD="${LIND_POC:-false}"
+[[ "${POC_BUILD}" == "1" ]] && POC_BUILD="true"
 PRINT_ARGS="false"
 NO_DEFAULT_CLANG_FLAGS="false"
 COMPILE_GRATE="false"
@@ -129,6 +134,9 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --fpcast-emu)
       WITH_FPCAST="true"
+      ;;
+    --poc)
+      POC_BUILD="true"
       ;;
     --print-args|--debug-args)
       PRINT_ARGS="true"
@@ -191,6 +199,11 @@ if [[ "${PRINT_ARGS}" == "true" ]]; then
   printf '[DEBUG] extra clang args: ' >&2
   printf '%q ' "${EXTRA_CLANG_ARGS[@]}" >&2
   printf '\n' >&2
+fi
+
+if [[ "${POC_BUILD}" == "true" && ( "${SHARED_BUILD}" == "true" || "${COMPILE_LIBRARY}" == "true" ) ]]; then
+  echo "error: --poc (LIND_POC=1) currently supports static builds only; add -s" >&2
+  exit 2
 fi
 
 # --- repo root discovery (env var -> script dir -> git) ---
@@ -488,7 +501,9 @@ do_optimize() {
   elif [[ "${COMPILE_LIBRARY}" == "true" ]]; then
     run_cmd "${LIND_WASM_OPT_BIN}" --target=library "${fpcast_flag[@]}" "${OUT_WASM}" -o "${OUT_WASM}"
   else
-    run_cmd "${LIND_WASM_OPT_BIN}" --static "${fpcast_flag[@]}" "${OUT_WASM}" -o "${OUT_WASM}"
+    local poc_flag=()
+    [[ "${POC_BUILD}" == "true" ]] && poc_flag=(--without-asyncify)
+    run_cmd "${LIND_WASM_OPT_BIN}" --static "${fpcast_flag[@]}" "${poc_flag[@]}" "${OUT_WASM}" -o "${OUT_WASM}"
   fi
 }
 

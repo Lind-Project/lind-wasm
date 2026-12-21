@@ -105,6 +105,14 @@ impl Engine {
         let config = config.clone();
         let (mut tunables, features) = config.validate()?;
 
+        // lind-wasm: fork-safe code stores self-relative frame-pointer links;
+        // tell the stack walker how to decode them (process-wide).
+        #[cfg(feature = "runtime")]
+        if tunables.lind_fork_safe {
+            wasmtime_unwinder::LIND_SELF_RELATIVE_FP
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+
         #[cfg(feature = "runtime")]
         if tunables.signals_based_traps {
             // Ensure that crate::runtime::vm's signal handlers are
@@ -261,6 +269,12 @@ impl Engine {
     }
 
     #[inline]
+    /// lind-wasm: whether this engine compiles position-oblivious
+    /// ("fork-safe") code (`Config::lind_fork_safe`).
+    pub fn lind_fork_safe(&self) -> bool {
+        self.tunables().lind_fork_safe
+    }
+
     pub(crate) fn tunables(&self) -> &Tunables {
         &self.inner.tunables
     }
@@ -456,7 +470,11 @@ information about this check\
             // otherwise if they are enabled it could change the behavior of
             // generated code.
             "enable_llvm_abi_extensions" => *value == FlagValue::Bool(false),
-            "enable_pinned_reg" => *value == FlagValue::Bool(false),
+            // lind-wasm: position-oblivious codegen keeps `vmctx` in the
+            // pinned register; both settings must match `lind_fork_safe`.
+            "enable_pinned_reg" | "lind_vmctx_in_pinned_reg" | "lind_self_relative_fp" => {
+                *value == FlagValue::Bool(self.tunables().lind_fork_safe)
+            }
             "use_colocated_libcalls" => *value == FlagValue::Bool(false),
             "use_pinned_reg_as_heap_base" => *value == FlagValue::Bool(false),
 

@@ -4454,8 +4454,20 @@ fn create_catch_block(
         64 => (wasmparser::ValType::I64, I64),
         _ => panic!("Unsupported pointer width"),
     };
-    let block = block_with_params(builder, [exn_payload_wasm_ty], environ)?;
+    // lind-wasm: in fork-safe mode the handler also receives the frame's
+    // `vmctx` as a second payload and restores the pinned register from it
+    // before anything else, since the unwinder resumes here with host
+    // register state (see `FuncEnvironment::exception_handler_block_args`).
+    let block = if environ.lind_fork_safe() {
+        block_with_params(builder, [exn_payload_wasm_ty, exn_payload_wasm_ty], environ)?
+    } else {
+        block_with_params(builder, [exn_payload_wasm_ty], environ)?
+    };
     builder.switch_to_block(block);
+    if environ.lind_fork_safe() {
+        let handler_vmctx = builder.func.dfg.block_params(block)[1];
+        builder.ins().set_pinned_reg(handler_vmctx);
+    }
     let exn_ref = builder.func.dfg.block_params(block)[0];
     debug_assert!(exn_ref_ty.bits() <= exn_payload_ty.bits());
     let exn_ref = if exn_ref_ty.bits() < exn_payload_ty.bits() {

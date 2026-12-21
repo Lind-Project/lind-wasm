@@ -258,7 +258,10 @@ impl FrameCursor {
 
             // Get the next older frame pointer from the current Wasm
             // frame pointer.
-            let next_older_fp = *(self.fp as *mut usize).add(unwind.next_older_fp_from_fp_offset());
+            let next_older_fp = crate::decode_fp_link(
+                self.fp,
+                *(self.fp as *mut usize).add(unwind.next_older_fp_from_fp_offset()),
+            );
 
             // Because the stack always grows down, the older FP must be greater
             // than the current FP.

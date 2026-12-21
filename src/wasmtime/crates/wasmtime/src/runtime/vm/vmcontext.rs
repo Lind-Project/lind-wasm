@@ -1271,7 +1271,10 @@ impl VMStoreContext {
             // SAFETY: We require that trampoline_fp points to a valid
             // frame, which will (by definition) contain an old FP value
             // that we can load.
-            unsafe { *(trampoline_fp as *const usize) }
+            // lind-wasm: links may be self-relative (fork-safe code).
+            unsafe {
+                wasmtime_unwinder::decode_fp_link(trampoline_fp, *(trampoline_fp as *const usize))
+            }
         } else {
             0
         }

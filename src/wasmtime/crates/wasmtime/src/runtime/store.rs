@@ -508,6 +508,11 @@ pub struct StoreOpaque {
     host_globals: TryPrimaryMap<DefinedGlobalIndex, StoreBox<VMHostGlobalContext>>,
 
     asyncify_state: AsyncifyState,
+    // lind-wasm: a position-oblivious (no-Asyncify) process operation such as
+    // `exit` has completed its host-side work and wants the current wasm
+    // activation unwound to its entry; the host import that observes this
+    // returns a `LindPocUnwind` error. See `lind_poc.rs`.
+    lind_poc_unwind_pending: bool,
     // signal asyncify data, holds the sequence of the parameters for signal handler
     signal_asyncify_data: Vec<SignalAsyncifyData>,
     signal_asyncify_counter: u64,
@@ -801,6 +806,7 @@ impl<T> Store<T> {
             instances: TryPrimaryMap::new(),
             signal_handler: None,
             asyncify_state: super::AsyncifyState::Normal,
+            lind_poc_unwind_pending: false,
             signal_asyncify_data: Vec::new(),
             signal_asyncify_counter: 0,
             library_symbols: SymbolTable::new(),
@@ -925,6 +931,7 @@ impl<T> Store<T> {
             instances: TryPrimaryMap::new(),
             signal_handler: None,
             asyncify_state: super::AsyncifyState::Normal,
+            lind_poc_unwind_pending: false,
             signal_asyncify_data: Vec::new(),
             signal_asyncify_counter: 0,
             library_symbols: symbol_table,
@@ -2080,6 +2087,17 @@ fn set_fuel(
 
 #[doc(hidden)]
 impl StoreOpaque {
+    /// lind-wasm: request that the current wasm activation be unwound to its
+    /// entry once the host import returns (position-oblivious `exit`).
+    pub fn lind_poc_request_unwind(&mut self) {
+        self.lind_poc_unwind_pending = true;
+    }
+
+    /// lind-wasm: take a pending unwind request (see `lind_poc_request_unwind`).
+    pub fn lind_poc_take_unwind(&mut self) -> bool {
+        core::mem::take(&mut self.lind_poc_unwind_pending)
+    }
+
     pub fn id(&self) -> StoreId {
         self.store_data.id()
     }
@@ -2274,6 +2292,31 @@ impl StoreOpaque {
             &self.modules,
             self.instances[id].handle.get_mut(),
         )
+    }
+
+    /// lind-wasm: the `vmctx` of the single real instance in this store whose
+    /// module contains the code at `pc`, if there is exactly one.
+    ///
+    /// Position-oblivious (fork-safe) code doesn't store `vmctx` in its
+    /// frames, so exception handling resolves a frame's instance this way.
+    /// That is unambiguous for static (single-instance-per-module) cages.
+    pub(crate) fn lind_unique_vmctx_for_pc(
+        &self,
+        pc: usize,
+    ) -> Option<core::ptr::NonNull<crate::runtime::vm::VMContext>> {
+        let module_id = self.modules.module_id_by_pc(pc)?;
+        let mut found = None;
+        for (_, inst) in self.instances.iter() {
+            if let StoreInstanceKind::Real { module_id: id } = inst.kind {
+                if id == module_id {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(inst.handle.get().vmctx());
+                }
+            }
+        }
+        found
     }
 
     /// Get all instances (ignoring dummy instances) within this store.

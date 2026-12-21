@@ -64,6 +64,10 @@ pub(crate) enum CallFrameInstruction {
     Aarch64SetPointerAuth {
         return_addresses: bool,
     },
+    /// lind-wasm: register `reg` was saved self-relatively in the slot at
+    /// `CFA + offset`: its value in the caller is `slot + [slot]`. This maps
+    /// to `gimli::ValExpression(reg, CFA offset plus dup deref plus)`.
+    LindSelfRelative(Register, i32),
 }
 
 impl From<gimli::write::CallFrameInstruction> for CallFrameInstruction {
@@ -125,6 +129,16 @@ impl From<CallFrameInstruction> for gimli::write::CallFrameInstruction {
                 });
                 const RA_SIGN_STATE: Register = Register(34);
                 GimliCfi::ValExpression(RA_SIGN_STATE, expr)
+            }
+            ClifCfi::LindSelfRelative(reg, offset) => {
+                // DW_CFA_val_expression starts with the CFA on the stack.
+                let mut expr = Expression::new();
+                expr.op_consts(i64::from(offset));
+                expr.op(gimli::DW_OP_plus); // slot = CFA + offset
+                expr.op(gimli::DW_OP_dup);
+                expr.op_deref(); // [slot] = caller_fp - slot
+                expr.op(gimli::DW_OP_plus); // caller_fp
+                GimliCfi::ValExpression(Register(reg), expr)
             }
         }
     }
@@ -263,6 +277,17 @@ pub(crate) fn create_unwind_info_from_insts<MR: RegisterMapper<Reg>>(
                 instructions.push((
                     instruction_offset,
                     CallFrameInstruction::Aarch64SetPointerAuth { return_addresses },
+                ));
+            }
+            &UnwindInst::LindSelfRelativeFp {
+                offset_upward_to_caller_sp,
+            } => {
+                instructions.push((
+                    instruction_offset,
+                    CallFrameInstruction::LindSelfRelative(
+                        mr.fp().unwrap(),
+                        -(offset_upward_to_caller_sp as i32),
+                    ),
                 ));
             }
         }

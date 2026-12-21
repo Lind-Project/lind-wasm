@@ -127,6 +127,11 @@ fn add_syscall_to_linker<
             //
             // In lind-boot we forward syscalls directly to RawPOSIX, so we replicate the state
             // check here to early-return when we are on a rewind replay path.
+            // lind-wasm: ends a fork-timing interval (LIND_FORK_TIMING): the
+            // Asyncify rewind reaching the replayed clone, or a POC child's
+            // first syscall after resuming.
+            wasmtime_lind_multi_process::fork_timing::finish();
+
             if call_number as i32 == CLONE3_SYSCALL {
                 if let Some(rewind_res) = wasmtime_lind_multi_process::catch_rewind(&mut caller) {
                     if rewind_res > 0 {
@@ -204,7 +209,16 @@ fn add_syscall_to_linker<
                 arg6cageid,
             );
 
-            if call_number as i32 == CLONE3_SYSCALL {
+            // lind-wasm (position-oblivious mode, no Asyncify): a process
+            // operation such as `exit` finished its host-side work and asked
+            // for the wasm activation to be unwound to its entry.
+            if caller.as_context_mut().0.lind_poc_take_unwind() {
+                return Err(wasmtime::Error::new(wasmtime::LindPocUnwind));
+            }
+
+            // (Position-oblivious mode has no rewind replay: the parent gets
+            // `retval` right here.)
+            if call_number as i32 == CLONE3_SYSCALL && !caller.engine().lind_fork_safe() {
                 // Save the grate-defined return value produced by the normal clone execution. 
                 // The guest-visible parent return is produced later during Asyncify rewind 
                 // replay, so this value must be carried across that boundary.
@@ -234,6 +248,10 @@ fn add_syscall_to_linker<
                     return Ok(0);
                 } else {
                     caller.as_context_mut().pop_syscall_asyncify_data();
+                }
+                // lind-wasm: the handler (or a kill) requested a POC exit.
+                if caller.as_context_mut().0.lind_poc_take_unwind() {
+                    return Err(wasmtime::Error::new(wasmtime::LindPocUnwind));
                 }
             }
 
@@ -345,6 +363,10 @@ fn add_runtime_to_linker<
         "epoch_callback",
         move |mut caller: Caller<'_, T>| -> wasmtime::Result<()> {
             wasmtime_lind_multi_process::signal::signal_handler(&mut caller)?;
+            // lind-wasm: e.g. a `killed` thread exiting without Asyncify.
+            if caller.as_context_mut().0.lind_poc_take_unwind() {
+                return Err(wasmtime::Error::new(wasmtime::LindPocUnwind));
+            }
             Ok(())
         },
     )?;

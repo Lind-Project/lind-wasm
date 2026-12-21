@@ -298,6 +298,49 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         self.isa.pointer_type()
     }
 
+    /// The dynamic context recorded in a `try_call`'s exception table (read by
+    /// the unwinder to resolve tags). Normally the caller's `vmctx`; in
+    /// fork-safe mode a constant 0, because an absolute `vmctx` spilled into
+    /// the frame would not survive a stack copy. The runtime then resolves the
+    /// frame's instance from its PC (`lind_unique_vmctx_for_pc`).
+    pub(crate) fn exception_context(&mut self, builder: &mut FunctionBuilder) -> ir::Value {
+        if self.tunables.lind_fork_safe {
+            builder.ins().iconst(self.pointer_type(), 0)
+        } else {
+            self.vmctx_val(&mut builder.cursor())
+        }
+    }
+
+    /// lind-wasm: in fork-safe mode, whether an indirect call may reach a host
+    /// (imported) function, i.e. whether some imported function escapes into a
+    /// table/funcref or a table is imported. Such calls must clobber every
+    /// register, like direct import calls.
+    pub(crate) fn lind_indirect_may_reach_host(&self) -> bool {
+        self.tunables.lind_fork_safe
+            && (self.module.num_imported_tables > 0
+                || (0..self.module.num_imported_funcs).any(|i| {
+                    self.module.functions[FuncIndex::from_u32(u32::try_from(i).unwrap())]
+                        .is_escaping()
+                }))
+    }
+
+    /// lind-wasm: whether position-oblivious (fork-safe) codegen is enabled.
+    pub(crate) fn lind_fork_safe(&self) -> bool {
+        self.tunables.lind_fork_safe
+    }
+
+    /// The block-call arguments passed from a `try_call` to a wasm exception
+    /// handler block. Payload 0 is the `exnref`. In fork-safe mode payload 1
+    /// is the handler frame's `vmctx`, which the handler moves into the
+    /// pinned register: the unwinder resumes with host register state.
+    pub(crate) fn exception_handler_block_args(&self) -> &'static [BlockArg] {
+        if self.tunables.lind_fork_safe {
+            &[BlockArg::TryCallExn(0), BlockArg::TryCallExn(1)]
+        } else {
+            &[BlockArg::TryCallExn(0)]
+        }
+    }
+
     pub(crate) fn vmctx(&mut self, func: &mut Function) -> ir::GlobalValue {
         self.vmctx.unwrap_or_else(|| {
             let vmctx = func.create_global_value(ir::GlobalValueData::VMContext);
@@ -1733,6 +1776,9 @@ struct Call<'a, 'func, 'module_env> {
     env: &'a mut FuncEnvironment<'module_env>,
     srcloc: ir::SourceLoc,
     tail: bool,
+    /// lind-wasm: emit this call as a `try_call` even without handlers, so
+    /// that it clobbers every register (see `may_reach_host`).
+    clobber_all: bool,
 }
 
 enum CheckIndirectCallTypeSignature {
@@ -1759,6 +1805,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             env,
             srcloc,
             tail: false,
+            clobber_all: false,
         }
     }
 
@@ -1773,6 +1820,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             env,
             srcloc,
             tail: true,
+            clobber_all: false,
         }
     }
 
@@ -1784,11 +1832,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         wasm_call_args: &[ir::Value],
     ) -> WasmResult<CallRets> {
         let mut real_call_args = Vec::with_capacity(wasm_call_args.len() + 2);
-        let caller_vmctx = self
-            .builder
-            .func
-            .special_param(ArgumentPurpose::VMContext)
-            .unwrap();
+        let caller_vmctx = self.caller_vmctx();
 
         // Handle direct calls to locally-defined functions.
         if let Some(def_func_index) = self.env.module.defined_func_index(callee_index) {
@@ -1811,6 +1855,12 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
 
         // Handle direct calls to imported functions. We use an indirect call
         // so that we don't have to patch the code at runtime.
+        //
+        // lind-wasm: an import may be the host `fork`; in fork-safe mode make
+        // the call clobber every register so the caller's state is entirely in
+        // its (copyable) frame and no callee-saved register state is held by
+        // host frames.
+        self.clobber_all = self.env.tunables.lind_fork_safe;
         let pointer_type = self.env.pointer_type();
         let vmctx = self.env.vmctx(self.builder.func);
         let base = self.builder.ins().global_value(pointer_type, vmctx);
@@ -1889,6 +1939,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         callee: ir::Value,
         call_args: &[ir::Value],
     ) -> WasmResult<Option<CallRets>> {
+        self.clobber_all = self.env.lind_indirect_may_reach_host();
         let (code_ptr, callee_vmctx) = match self.check_and_load_code_and_callee_vmctx(
             features,
             table_index,
@@ -2104,11 +2155,12 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
 
     /// Call a typed function reference.
     pub fn call_ref(
-        self,
+        mut self,
         sig_ref: ir::SigRef,
         callee: ir::Value,
         args: &[ir::Value],
     ) -> WasmResult<CallRets> {
+        self.clobber_all = self.env.lind_indirect_may_reach_host();
         // FIXME: the wasm type system tracks enough information to know whether
         // `callee` is a null reference or not. In some situations it can be
         // statically known here that `callee` cannot be null in which case this
@@ -2175,7 +2227,14 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         (func_addr, callee_vmctx)
     }
 
-    fn caller_vmctx(&self) -> ir::Value {
+    fn caller_vmctx(&mut self) -> ir::Value {
+        // lind-wasm: in fork-safe mode `vmctx` lives in the pinned register
+        // and the VMContext parameter is dead after function entry, so it is
+        // never kept live (spilled) across a call.
+        if self.env.tunables.lind_fork_safe {
+            let ptr = self.env.pointer_type();
+            return self.builder.ins().get_pinned_reg(ptr);
+        }
         self.builder
             .func
             .special_param(ArgumentPurpose::VMContext)
@@ -2209,7 +2268,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         &mut self,
         sig: ir::SigRef,
     ) -> Option<(ir::ExceptionTable, Block, CallRets)> {
-        if !self.tail && !self.env.stacks.handlers.is_empty() {
+        if !self.tail && (self.clobber_all || !self.env.stacks.handlers.is_empty()) {
             let continuation_block = self.builder.create_block();
             let mut args = vec![];
             let mut results = smallvec![];
@@ -2229,13 +2288,14 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
                 .func
                 .dfg
                 .block_call(continuation_block, args.iter());
-            let mut handlers = vec![ExceptionTableItem::Context(self.caller_vmctx())];
+            let context = self.env.exception_context(self.builder);
+            let mut handlers = vec![ExceptionTableItem::Context(context)];
             for (tag, block) in self.env.stacks.handlers.handlers() {
                 let block_call = self
                     .builder
                     .func
                     .dfg
-                    .block_call(block, &[BlockArg::TryCallExn(0)]);
+                    .block_call(block, self.env.exception_handler_block_args());
                 handlers.push(match tag {
                     Some(tag) => ExceptionTableItem::Tag(tag, block_call),
                     None => ExceptionTableItem::Default(block_call),
@@ -3662,6 +3722,17 @@ impl FuncEnvironment<'_> {
     }
 
     pub fn before_translate_function(&mut self, builder: &mut FunctionBuilder) -> WasmResult<()> {
+        // lind-wasm: position-oblivious codegen. Move `vmctx` into the pinned
+        // register before anything reads it; from here on every `vmctx` use is
+        // legalized to `get_pinned_reg` (`lind_vmctx_in_pinned_reg`).
+        if self.tunables.lind_fork_safe {
+            let vmctx = builder
+                .func
+                .special_param(ArgumentPurpose::VMContext)
+                .expect("wasm function without a vmctx parameter");
+            builder.ins().set_pinned_reg(vmctx);
+        }
+
         // If an explicit stack limit is requested, emit one here at the start
         // of the function.
         if let Some(gv) = self.stack_limit_at_function_entry {

@@ -12,7 +12,11 @@ use wasmtime_unwinder::{Frame, Handler};
 ///
 /// The stored last-exit state in `store` either must be valid, or
 /// must have a zeroed exit FP if no Wasm is on the stack.
-pub unsafe fn compute_handler(store: &mut dyn VMStore) -> Option<Handler> {
+///
+/// lind-wasm: also returns the handler frame's `vmctx` (or 0 if the frame
+/// records no dynamic context), which is passed to the handler as the second
+/// exception payload so fork-safe code can restore its pinned register.
+pub unsafe fn compute_handler(store: &mut dyn VMStore) -> Option<(Handler, usize)> {
     let mut nogc = AutoAssertNoGc::new(store.store_opaque_mut());
 
     // Get the tag identity relative to the store.
@@ -48,6 +52,7 @@ pub unsafe fn compute_handler(store: &mut dyn VMStore) -> Option<Handler> {
     // Walk the stack, looking up the module with each PC, and using
     // that module to resolve local tag indices into (instance, tag)
     // tuples.
+    let handler_vmctx = core::cell::Cell::new(0usize);
     let handler_lookup = |frame: &Frame| -> Option<(usize, usize)> {
         log::trace!(
             "exception-throw stack walk: frame at FP={:x} PC={:x}",
@@ -75,6 +80,16 @@ pub unsafe fn compute_handler(store: &mut dyn VMStore) -> Option<Handler> {
                         .unwrap();
                     let frame_vmctx = unsafe { frame.read_slot_from_fp(fp_offset) };
                     log::trace!("-> read vmctx from frame: {frame_vmctx:x}");
+                    // lind-wasm: fork-safe code stores a 0 context (an
+                    // absolute vmctx in the frame would not survive a stack
+                    // copy); resolve the frame's instance from its PC.
+                    let frame_vmctx = if frame_vmctx == 0 {
+                        nogc.lind_unique_vmctx_for_pc(frame.pc())
+                            .expect("fork-safe frame: cannot resolve a unique instance")
+                            .as_ptr() as usize
+                    } else {
+                        frame_vmctx
+                    };
                     let frame_vmctx =
                         NonNull::new(frame_vmctx as *mut VMContext).expect("null vmctx in frame");
 
@@ -109,6 +124,15 @@ pub unsafe fn compute_handler(store: &mut dyn VMStore) -> Option<Handler> {
             };
             if is_match {
                 let fp_to_sp = fp_to_sp.expect("frame offset must be known if we found a handler");
+                if let Some(ctx_off) = handler.context_sp_offset {
+                    let fp_offset = fp_to_sp + isize::try_from(ctx_off).unwrap();
+                    handler_vmctx.set(unsafe { frame.read_slot_from_fp(fp_offset) });
+                }
+                if handler_vmctx.get() == 0 {
+                    if let Some(v) = nogc.lind_unique_vmctx_for_pc(frame.pc()) {
+                        handler_vmctx.set(v.as_ptr() as usize);
+                    }
+                }
                 return Some((
                     (module.store_code().text_range().start
                         + usize::try_from(handler.handler_offset)
@@ -123,5 +147,5 @@ pub unsafe fn compute_handler(store: &mut dyn VMStore) -> Option<Handler> {
     let unwinder = nogc.unwinder();
     let action = unsafe { Handler::find(unwinder, handler_lookup, exit_pc, exit_fp, entry_fp) };
     log::trace!("throw action: {action:?}");
-    action
+    action.map(|h| (h, handler_vmctx.get()))
 }

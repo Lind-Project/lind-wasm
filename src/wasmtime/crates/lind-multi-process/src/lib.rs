@@ -316,6 +316,25 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
     // 5. fork the memory region to child (including saved unwind context)
     // 6. start the rewind for both parent and child
     pub fn fork_call(&self, mut caller: &mut Caller<'_, T>, child_cageid: u64) -> Result<i32> {
+        let t_fork = fork_timing::now();
+        // lind-wasm: position-oblivious fork (no Asyncify). Capture the wasm
+        // part of the native stack now; the child resumes on a verbatim copy
+        // of it (see wasmtime `lind_poc.rs`), and the parent simply returns
+        // from this host call.
+        let poc_stack = if caller.engine().lind_fork_safe() {
+            Some(caller.lind_poc_capture_fork_stack()?)
+        } else {
+            None
+        };
+        let poc = poc_stack.is_some();
+        if let Some(stack) = poc_stack.as_ref() {
+            fork_timing::report(
+                "poc-parent-capture",
+                t_fork,
+                &format!("bytes={}", stack.len()),
+            );
+        }
+
         // get the base address of the memory
         let address = get_memory_base(&mut caller) as *mut u8;
 
@@ -336,7 +355,11 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
         let unwind_data_start_sys = address as u64 + unwind_data_start_usr;
 
         // start unwind
-        let asyncify_start_unwind_func = caller.get_asyncify_start_unwind().unwrap();
+        let asyncify_start_unwind_func = if poc {
+            None
+        } else {
+            Some(caller.get_asyncify_start_unwind().unwrap())
+        };
 
         // store the parameter at the top of the stack
         // we need to tell two parameters to Asyncify:
@@ -357,13 +380,15 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
         // |         .....          | |
         // |         .....          | |
         // -------------------------- <----- stack high
-        unsafe {
-            // Write buf[0] (start) and buf[4] (end) as u32 to match the 32-bit
-            // asyncify data structure.  A u64 write would zero buf[4] (the high
-            // word), making start > end and firing the bounds-check ud2 every time.
-            *(unwind_data_start_sys as *mut u32) =
-                (unwind_data_start_usr + UNWIND_METADATA_SIZE) as u32;
-            *((unwind_data_start_sys + 4) as *mut u32) = stack_pointer as u32;
+        if !poc {
+            unsafe {
+                // Write buf[0] (start) and buf[4] (end) as u32 to match the 32-bit
+                // asyncify data structure.  A u64 write would zero buf[4] (the high
+                // word), making start > end and firing the bounds-check ud2 every time.
+                *(unwind_data_start_sys as *mut u32) =
+                    (unwind_data_start_usr + UNWIND_METADATA_SIZE) as u32;
+                *((unwind_data_start_sys + 4) as *mut u32) = stack_pointer as u32;
+            }
         }
 
         let get_cx = self.get_cx.clone();
@@ -385,12 +410,20 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
         let global_snapshots = caller.as_context_mut().get_global_snapshot();
 
         // mark the start of unwind
-        let _res = asyncify_start_unwind_func.call(&mut caller, unwind_data_start_usr as i32);
+        if let Some(f) = &asyncify_start_unwind_func {
+            let _res = f.call(&mut caller, unwind_data_start_usr as i32);
+        }
 
         // get the asyncify_stop_unwind and asyncify_start_rewind, which will later
         // be used when the unwind process finished
-        let asyncify_stop_unwind_func = caller.get_asyncify_stop_unwind().unwrap();
-        let asyncify_start_rewind_func = caller.get_asyncify_start_rewind().unwrap();
+        let asyncify_funcs = if poc {
+            None
+        } else {
+            Some((
+                caller.get_asyncify_stop_unwind().unwrap(),
+                caller.get_asyncify_start_rewind().unwrap(),
+            ))
+        };
 
         // we want to send this address to child thread
         let _cloned_address = address as u64;
@@ -413,440 +446,470 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
         let syscall_asyncify_data = store.get_syscall_asyncify_data();
         let is_parent_thread = store.is_thread();
 
-        store.set_on_called(Box::new(move |mut store| {
-            // unwind finished and we need to stop the unwind
-            let _res = asyncify_stop_unwind_func.call(&mut store, ());
+        // use a barrier to make sure the child has fully copied parent's memory before parent
+        // resumes its execution
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_clone = Arc::clone(&barrier);
 
-            // use a barrier to make sure the child has fully copied parent's memory before parent
-            // resumes its execution
-            let barrier = Arc::new(Barrier::new(2));
-            let barrier_clone = Arc::clone(&barrier);
+        // The child cage's thread body.
+        let child_main = move || {
+            // create a new instance
+            let store_inner =
+                Store::<T>::new_inner(&engine, symbol_table).expect("failed to create store inner");
 
-            let builder = thread::Builder::new()
-                .name(format!("lind-fork-{}", child_cageid))
-                .stack_size(thread_stack_size);
-            builder
-                .spawn(move || {
-                    // create a new instance
-                    let store_inner = Store::<T>::new_inner(&engine, symbol_table)
-                        .expect("failed to create store inner");
+            // get child context
+            let child_ctx = get_cx(&mut child_host);
+            child_ctx.cageid = child_cageid as i32;
 
-                    // get child context
-                    let child_ctx = get_cx(&mut child_host);
-                    child_ctx.cageid = child_cageid as i32;
+            // main module is the first module in the module list
+            let mut main_module = &mut child_ctx.modules.get_mut(0).unwrap().2;
 
-                    // main module is the first module in the module list
-                    let mut main_module = &mut child_ctx.modules.get_mut(0).unwrap().2;
+            let lind_manager = child_ctx.lind_manager.clone();
+            let module = main_module.clone();
+            let modules = child_ctx.modules.clone();
+            let dlopen_modules = child_ctx.dlopen_modules.clone();
 
-                    let lind_manager = child_ctx.lind_manager.clone();
-                    let module = main_module.clone();
-                    let modules = child_ctx.modules.clone();
-                    let dlopen_modules = child_ctx.dlopen_modules.clone();
+            let mut child_got = if dylink_enabled {
+                let got = child_ctx.got_table.as_ref().unwrap();
+                let got_guard = got.lock().unwrap();
+                Some(got_guard.clone_with_cache())
+            } else {
+                None
+            };
 
-                    let mut child_got = if dylink_enabled {
-                        let got = child_ctx.got_table.as_ref().unwrap();
-                        let got_guard = got.lock().unwrap();
-                        Some(got_guard.clone_with_cache())
-                    } else {
-                        None
-                    };
+            let mut store = Store::new_with_inner(&engine, child_host, store_inner)
+                .expect("failed to create store");
 
-                    let mut store = Store::new_with_inner(&engine, child_host, store_inner)
-                        .expect("failed to create store");
+            let (mut linker, memory_base_table, epoch_handler, child_memory_base) =
+                Linker::new_child_linker(
+                    &mut store,
+                    &engine,
+                    &mut child_got,
+                    &snapshot.0,
+                    &snapshot.1,
+                    &snapshot.2,
+                )
+                .expect("failed to create child linker");
 
-                    let (mut linker, memory_base_table, epoch_handler, child_memory_base) =
-                        Linker::new_child_linker(
-                            &mut store,
-                            &engine,
-                            &mut child_got,
-                            &snapshot.0,
-                            &snapshot.1,
-                            &snapshot.2,
-                        )
-                        .expect("failed to create child linker");
+            // early init vmmap
+            cage::init_vmmap(child_cageid, child_memory_base.unwrap() as usize, None);
 
-                    // early init vmmap
-                    cage::init_vmmap(child_cageid, child_memory_base.unwrap() as usize, None);
+            // update the linker for the child instance, since new linker contains some child-specific defines
+            // e.g. __stack_pointer, __indirect_function_table, etc.
 
-                    // update the linker for the child instance, since new linker contains some child-specific defines
-                    // e.g. __stack_pointer, __indirect_function_table, etc.
-
-                    let child_table = if dylink_enabled {
-                        let mut table_size: u64 = 0;
-                        for import in module.imports() {
-                            if let wasmtime::ExternType::Table(table) = import.ty() {
-                                table_size = table.minimum();
-                            }
-                        }
-                        let mut child_table = linker
-                            .attach_function_table(&mut store, table_size as u32)
-                            .unwrap();
-
-                        linker.attach_asyncify(&mut store).unwrap();
-
-                        for (name, path, module) in modules.iter().skip(1) {
-                            // Read dylink metadata for this preloaded (library) module.
-                            // This contains the module's declared table/memory requirements.
-                            let dylink_info = module.dylink_meminfo();
-                            let dylink_info = dylink_info.as_ref().unwrap();
-                            // Append this library's function table region to the shared table.
-                            // `table_start` is the starting index of the library's reserved range
-                            // within the global indirect function table.
-                            let table_start = child_table.size(&mut store) as i32;
-
-                            lind_log!(
-                                DYLINK,
-                                "[debug] library table_start: {}, grow: {}",
-                                table_start,
-                                dylink_info.table_size
-                            );
-                            // Grow the shared indirect function table by the amount requested by the
-                            // library (as recorded in its dylink section). New slots are initialized
-                            // to null funcref.
-                            child_table
-                                .grow(
-                                    &mut store,
-                                    dylink_info.table_size as u64,
-                                    wasmtime::Ref::Func(None),
-                                )
-                                .unwrap();
-
-                            let module_name = module.name().unwrap_or_else(|| {
-                                lind_debug_panic!("module has no name");
-                                "" // best-effort fallback in LogOnly/NoAction mode
-                            });
-                            let module_memory_base = *memory_base_table
-                                .get(module_name)
-                                .expect("memory base not found for library");
-
-                            linker.allow_shadowing(true);
-                            // Link the library instance into the main linker namespace.
-                            // The linker records the module under `name` and uses `table_start`
-                            // to relocate/interpret the library's function references into the
-                            // shared table. GOT entries are patched through the shared LindGOT.
-                            let module_name = module.name().unwrap_or_else(|| {
-                                lind_debug_panic!("module has no name");
-                                "" // best-effort fallback in LogOnly/NoAction mode
-                            });
-                            linker
-                                .module_with_child(
-                                    &mut store,
-                                    child_cageid,
-                                    &name,
-                                    &module,
-                                    &mut child_table,
-                                    table_start,
-                                    module_memory_base,
-                                    ChildLibraryType::Process,
-                                    global_snapshots
-                                        .get(module_name)
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]),
-                                )
-                                .unwrap();
-                            linker.allow_shadowing(false);
-                        }
-
-                        Some(child_table)
-                    } else {
-                        None
-                    };
-
-                    store.set_stack_snapshots(parent_stack_snapshots);
-
-                    // if parent is a thread, so does the child
-                    if is_parent_thread {
-                        store.set_is_thread(true);
+            let child_table = if dylink_enabled {
+                let mut table_size: u64 = 0;
+                for import in module.imports() {
+                    if let wasmtime::ExternType::Table(table) = import.ty() {
+                        table_size = table.minimum();
                     }
+                }
+                let mut child_table = linker
+                    .attach_function_table(&mut store, table_size as u32)
+                    .unwrap();
 
-                    // don't use child's stack_arena_base since it is not initialized yet, use parent's stack_arena_base instead
-                    let (instance, _, grate_instanceid) = linker
-                        .instantiate_with_lind(
+                linker.attach_asyncify(&mut store).unwrap();
+
+                for (name, path, module) in modules.iter().skip(1) {
+                    // Read dylink metadata for this preloaded (library) module.
+                    // This contains the module's declared table/memory requirements.
+                    let dylink_info = module.dylink_meminfo();
+                    let dylink_info = dylink_info.as_ref().unwrap();
+                    // Append this library's function table region to the shared table.
+                    // `table_start` is the starting index of the library's reserved range
+                    // within the global indirect function table.
+                    let table_start = child_table.size(&mut store) as i32;
+
+                    lind_log!(
+                        DYLINK,
+                        "[debug] library table_start: {}, grow: {}",
+                        table_start,
+                        dylink_info.table_size
+                    );
+                    // Grow the shared indirect function table by the amount requested by the
+                    // library (as recorded in its dylink section). New slots are initialized
+                    // to null funcref.
+                    child_table
+                        .grow(
                             &mut store,
-                            &module,
-                            InstantiateType::InstantiateChild {
-                                parent_cageid: parent_cageid as u64,
-                                child_cageid: child_cageid,
-                            },
+                            dylink_info.table_size as u64,
+                            wasmtime::Ref::Func(None),
                         )
                         .unwrap();
 
-                    // Global snapshot workflow:
-                    // 1. register_named_instance: record the child's main module instance under
-                    //    its wasm intrinsic name so that get_global_snapshot (called at the top of
-                    //    this fork path) could locate it. Also used for name-collision detection.
-                    // 2. apply_global_snapshots: restore the parent's Wasm globals (GOT cell
-                    //    addresses, stack pointer, memory base pointers) into the child instance.
-                    //    This ensures the child starts with a consistent view of all symbol
-                    //    addresses rather than the zero-initialized defaults from instantiation.
-                    //    Snapshots are looked up by module name from the HashMap captured before
-                    //    the unwind; backup instances are never registered so they are naturally
-                    //    excluded from the snapshot map.
-                    let main_module_name = module.name().unwrap_or_else(|| {
+                    let module_name = module.name().unwrap_or_else(|| {
                         lind_debug_panic!("module has no name");
                         "" // best-effort fallback in LogOnly/NoAction mode
                     });
-                    store
-                        .as_context_mut()
-                        .register_named_instance(main_module_name.to_string(), grate_instanceid);
-                    instance.apply_global_snapshots(
-                        &mut store,
-                        global_snapshots
-                            .get(main_module_name)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]),
-                    );
+                    let module_memory_base = *memory_base_table
+                        .get(module_name)
+                        .expect("memory base not found for library");
 
-                    if dylink_enabled {
-                        let mut child_table = child_table.unwrap();
-                        let fpcast_enabled = engine.fpcast_enabled();
-                        instance.apply_GOT_relocs(
+                    linker.allow_shadowing(true);
+                    // Link the library instance into the main linker namespace.
+                    // The linker records the module under `name` and uses `table_start`
+                    // to relocate/interpret the library's function references into the
+                    // shared table. GOT entries are patched through the shared LindGOT.
+                    let module_name = module.name().unwrap_or_else(|| {
+                        lind_debug_panic!("module has no name");
+                        "" // best-effort fallback in LogOnly/NoAction mode
+                    });
+                    linker
+                        .module_with_child(
                             &mut store,
-                            None,
-                            &child_table,
-                            None,
-                            fpcast_enabled,
-                        );
-
-                        linker
-                            .instance_dylink(&mut store, "env", instance, vec!["signal_callback"])
-                            .unwrap();
-
-                        for (name, _path, module) in dlopen_modules.iter() {
-                            // Read dylink metadata for this dlopen'd module.
-                            // This contains the module's declared table/memory requirements.
-                            let dylink_info = module.dylink_meminfo();
-                            let dylink_info = dylink_info.as_ref().unwrap();
-                            // Append this library's function table region to the shared table.
-                            // `table_start` is the starting index of the library's reserved range
-                            // within the global indirect function table.
-                            let table_start = child_table.size(&mut store) as i32;
-
-                            lind_log!(
-                                DYLINK,
-                                "[debug] library table_start: {}, grow: {}",
-                                table_start,
-                                dylink_info.table_size
-                            );
-                            // Grow the shared indirect function table by the amount requested by the
-                            // library (as recorded in its dylink section). New slots are initialized
-                            // to null funcref.
-                            child_table
-                                .grow(
-                                    &mut store,
-                                    dylink_info.table_size as u64,
-                                    wasmtime::Ref::Func(None),
-                                )
-                                .unwrap();
-
-                            let module_name = module.name().unwrap_or_else(|| {
-                                lind_debug_panic!("module has no name");
-                                "" // best-effort fallback in LogOnly/NoAction mode
-                            });
-                            let module_memory_base = *memory_base_table
-                                .get(module_name)
-                                .expect("memory base not found for library");
-
-                            linker.allow_shadowing(true);
-                            // Link the library instance into the main linker namespace.
-                            // The linker records the module under `name` and uses `table_start`
-                            // to relocate/interpret the library's function references into the
-                            // shared table. GOT entries are patched through the shared LindGOT.
-                            linker
-                                .module_with_child(
-                                    &mut store,
-                                    child_cageid,
-                                    &name,
-                                    &module,
-                                    &mut child_table,
-                                    table_start,
-                                    module_memory_base,
-                                    ChildLibraryType::Process,
-                                    global_snapshots
-                                        .get(module_name)
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]),
-                                )
-                                .unwrap();
-                            linker.allow_shadowing(false);
-                        }
-                    }
-
-                    let epoch_pointer = if epoch_handler.is_some() {
-                        epoch_handler.unwrap() as *mut u64
-                    } else {
-                        cfg_if! {
-                            // The disable_signals feature allows Wasmtime to run Lind binaries without inserting an epoch.
-                            // It sets the signal pointer to 0, so any signals will trigger a fault in RawPOSIX.
-                            // This is intended for debugging only and should not be used in production.
-                            if #[cfg(feature = "disable_signals")] {
-                                &mut 0
-                            } else {
-                                // retrieve the epoch global
-                                let lind_epoch = instance
-                                    .get_export(&mut store, "epoch")
-                                    .and_then(|export| export.into_global())
-                                    .expect("Failed to find epoch global export!");
-
-                                // retrieve the handler (underlying pointer) for the epoch global
-                                lind_epoch.get_handler_as_u64(&mut store)
-                            }
-                        }
-                    };
-
-                    // initialize the signal for the main thread of forked cage
-                    lind_signal_init(
-                        child_cageid,
-                        epoch_pointer,
-                        THREAD_START_ID,
-                        true, /* this is the main thread */
-                    );
-
-                    // new cage created, increment the cage counter
-                    lind_manager.increment();
-
-                    // Notify threei of the cage runtime type
-                    threei::set_cage_runtime(child_cageid, threei_const::RUNTIME_TYPE_WASMTIME);
-
-                    barrier_clone.wait();
-
-                    // update the linker for the child instance, since new linker contains some child-specific defines
-                    let mut new_child_host = store.data_mut();
-                    let new_child_ctx = get_cx(&mut new_child_host);
-                    let cloned_linker = linker.clone();
-                    new_child_ctx.attach_linker(linker);
-                    new_child_ctx.attach_got_table(child_got);
-
-                    let grate_storeopaque = store.inner_mut();
-                    let grate_instancehandler = grate_storeopaque.instance(grate_instanceid);
-                    let vmctx_ptr: *mut c_void = grate_instancehandler.vmctx().as_ptr().cast();
-
-                    // 2) Extract vmctx pointer and put in a Send+Sync wrapper
-                    let vmctx_wrapper = VmCtxWrapper {
-                        vmctx: NonNull::new(vmctx_ptr).unwrap(),
-                    };
-
-                    // 3) Store the vmctx wrapper in the global table for later retrieval during syscalls
-                    let rc = set_vmctx_thread(child_cageid, THREAD_START_ID as u64, vmctx_wrapper);
-
-                    // Only rebuild a worker pool for the child if the parent actually
-                    // registered a grate handler; skips the fork_vmmap copy cost for
-                    // the common non-grate case instead of just deferring it.
-                    if !dylink_enabled && is_grate_handler_registered(parent_cageid as usize) {
-                        let grate_template = GrateTemplate {
-                            engine: module.engine().clone(),
-                            module: module.clone(),
-                            linker: cloned_linker,
-                        };
-
-                        // register grate workers for this cage
-                        create_handler_for_cage(
-                            &grate_template,
-                            store.data().clone(),
                             child_cageid,
-                            ConcurrencyMode::Parallel,
+                            &name,
+                            &module,
+                            &mut child_table,
+                            table_start,
+                            module_memory_base,
+                            ChildLibraryType::Process,
+                            global_snapshots
+                                .get(module_name)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
                         )
-                        .with_context(|| {
-                            format!("failed to register grate workers for cage {}", child_cageid)
-                        })
-                        .expect("create_handler_for_cage failed");
+                        .unwrap();
+                    linker.allow_shadowing(false);
+                }
 
-                        fork_grate_handler_flag_for_child(
-                            parent_cageid as usize,
-                            child_cageid as usize,
-                        );
-                    }
+                Some(child_table)
+            } else {
+                None
+            };
 
-                    // get the asyncify_rewind_start and module start function
-                    let child_rewind_start;
+            store.set_stack_snapshots(parent_stack_snapshots);
 
-                    match instance.get_typed_func::<i32, ()>(&mut store, ASYNCIFY_START_REWIND) {
-                        Ok(func) => {
-                            child_rewind_start = func;
-                        }
-                        Err(_error) => {
-                            return -1;
-                        }
-                    };
+            // if parent is a thread, so does the child
+            if is_parent_thread {
+                store.set_is_thread(true);
+            }
 
-                    // mark the child to rewind state
-                    let _ = child_rewind_start.call(&mut store, unwind_data_start_usr as i32);
-
-                    // set up rewind state and fork return value for child
-                    store
-                        .as_context_mut()
-                        .set_asyncify_state(AsyncifyState::Rewind(0));
-
-                    if store.is_thread() {
-                        // fork inside a thread is currently not supported
-                        return -1;
-                    } else {
-                        // main thread calls fork, then we just call _start function
-                        let child_start_func = instance
-                            .get_func(&mut store, "_start")
-                            .ok_or_else(|| anyhow!("no func export named `_start` found"))
-                            .unwrap();
-
-                        let ty = child_start_func.ty(&store);
-
-                        let values = Vec::new();
-                        let mut results = vec![Val::null_func_ref(); ty.results().len()];
-
-                        store.as_context_mut().set_stack_top(parent_stack_low);
-                        store.as_context_mut().set_stack_base(parent_stack_high);
-                        store
-                            .as_context_mut()
-                            .set_signal_asyncify_data(signal_asyncify_data);
-                        store
-                            .as_context_mut()
-                            .set_syscall_asyncify_data(syscall_asyncify_data);
-
-                        let invoke_res = child_start_func.call(&mut store, &values, &mut results);
-                        // Wasm instance crashed — perform the same cleanup
-                        // as the signal-handler error path so the parent
-                        // sees a proper zombie and resources are freed.
-                        if let Err(err) = invoke_res {
-                            lind_log!(Default, "Child Error: {:?}", err);
-                            cage::cage_record_exit_status(
-                                child_cageid,
-                                cage::ExitStatus::Exited(1),
-                            );
-                            if let Some(c) = cage::get_cage(child_cageid) {
-                                c.is_dead.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                            threei::EXITING_TABLE.insert(child_cageid);
-                            threei::handler_table::_rm_grate_from_handler(child_cageid);
-                            cage::signal::lind_thread_exit(child_cageid, THREAD_START_ID as u64);
-                            cage::cage_finalize(child_cageid);
-                            if !rm_vmctx_thread(child_cageid, 0) {
-                                lind_log!(
-                                    Default,
-                                    "[wasmtime|fork-crash] Failed to remove VMContext for cage {}",
-                                    child_cageid
-                                );
-                            }
-                            lind_manager.decrement();
-                            return 0;
-                        }
-
-                        // get the exit code of the module
-                        let exit_code = results
-                            .get(0)
-                            .expect("_start function does not have a return value");
-                        match exit_code {
-                            Val::I32(val) => {}
-                            _ => {
-                                lind_log!(Default, "unexpected _start function return type!");
-                            }
-                        }
-                    }
-
-                    return 0;
-                })
+            // don't use child's stack_arena_base since it is not initialized yet, use parent's stack_arena_base instead
+            let (instance, _, grate_instanceid) = linker
+                .instantiate_with_lind(
+                    &mut store,
+                    &module,
+                    InstantiateType::InstantiateChild {
+                        parent_cageid: parent_cageid as u64,
+                        child_cageid: child_cageid,
+                    },
+                )
                 .unwrap();
+
+            // Global snapshot workflow:
+            // 1. register_named_instance: record the child's main module instance under
+            //    its wasm intrinsic name so that get_global_snapshot (called at the top of
+            //    this fork path) could locate it. Also used for name-collision detection.
+            // 2. apply_global_snapshots: restore the parent's Wasm globals (GOT cell
+            //    addresses, stack pointer, memory base pointers) into the child instance.
+            //    This ensures the child starts with a consistent view of all symbol
+            //    addresses rather than the zero-initialized defaults from instantiation.
+            //    Snapshots are looked up by module name from the HashMap captured before
+            //    the unwind; backup instances are never registered so they are naturally
+            //    excluded from the snapshot map.
+            let main_module_name = module.name().unwrap_or_else(|| {
+                lind_debug_panic!("module has no name");
+                "" // best-effort fallback in LogOnly/NoAction mode
+            });
+            store
+                .as_context_mut()
+                .register_named_instance(main_module_name.to_string(), grate_instanceid);
+            instance.apply_global_snapshots(
+                &mut store,
+                global_snapshots
+                    .get(main_module_name)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            );
+
+            if dylink_enabled {
+                let mut child_table = child_table.unwrap();
+                let fpcast_enabled = engine.fpcast_enabled();
+                instance.apply_GOT_relocs(&mut store, None, &child_table, None, fpcast_enabled);
+
+                linker
+                    .instance_dylink(&mut store, "env", instance, vec!["signal_callback"])
+                    .unwrap();
+
+                for (name, _path, module) in dlopen_modules.iter() {
+                    // Read dylink metadata for this dlopen'd module.
+                    // This contains the module's declared table/memory requirements.
+                    let dylink_info = module.dylink_meminfo();
+                    let dylink_info = dylink_info.as_ref().unwrap();
+                    // Append this library's function table region to the shared table.
+                    // `table_start` is the starting index of the library's reserved range
+                    // within the global indirect function table.
+                    let table_start = child_table.size(&mut store) as i32;
+
+                    lind_log!(
+                        DYLINK,
+                        "[debug] library table_start: {}, grow: {}",
+                        table_start,
+                        dylink_info.table_size
+                    );
+                    // Grow the shared indirect function table by the amount requested by the
+                    // library (as recorded in its dylink section). New slots are initialized
+                    // to null funcref.
+                    child_table
+                        .grow(
+                            &mut store,
+                            dylink_info.table_size as u64,
+                            wasmtime::Ref::Func(None),
+                        )
+                        .unwrap();
+
+                    let module_name = module.name().unwrap_or_else(|| {
+                        lind_debug_panic!("module has no name");
+                        "" // best-effort fallback in LogOnly/NoAction mode
+                    });
+                    let module_memory_base = *memory_base_table
+                        .get(module_name)
+                        .expect("memory base not found for library");
+
+                    linker.allow_shadowing(true);
+                    // Link the library instance into the main linker namespace.
+                    // The linker records the module under `name` and uses `table_start`
+                    // to relocate/interpret the library's function references into the
+                    // shared table. GOT entries are patched through the shared LindGOT.
+                    linker
+                        .module_with_child(
+                            &mut store,
+                            child_cageid,
+                            &name,
+                            &module,
+                            &mut child_table,
+                            table_start,
+                            module_memory_base,
+                            ChildLibraryType::Process,
+                            global_snapshots
+                                .get(module_name)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                        )
+                        .unwrap();
+                    linker.allow_shadowing(false);
+                }
+            }
+
+            let epoch_pointer = if epoch_handler.is_some() {
+                epoch_handler.unwrap() as *mut u64
+            } else {
+                cfg_if! {
+                    // The disable_signals feature allows Wasmtime to run Lind binaries without inserting an epoch.
+                    // It sets the signal pointer to 0, so any signals will trigger a fault in RawPOSIX.
+                    // This is intended for debugging only and should not be used in production.
+                    if #[cfg(feature = "disable_signals")] {
+                        &mut 0
+                    } else {
+                        // retrieve the epoch global
+                        let lind_epoch = instance
+                            .get_export(&mut store, "epoch")
+                            .and_then(|export| export.into_global())
+                            .expect("Failed to find epoch global export!");
+
+                        // retrieve the handler (underlying pointer) for the epoch global
+                        lind_epoch.get_handler_as_u64(&mut store)
+                    }
+                }
+            };
+
+            // initialize the signal for the main thread of forked cage
+            lind_signal_init(
+                child_cageid,
+                epoch_pointer,
+                THREAD_START_ID,
+                true, /* this is the main thread */
+            );
+
+            // new cage created, increment the cage counter
+            lind_manager.increment();
+
+            // Notify threei of the cage runtime type
+            threei::set_cage_runtime(child_cageid, threei_const::RUNTIME_TYPE_WASMTIME);
+
+            barrier_clone.wait();
+
+            // update the linker for the child instance, since new linker contains some child-specific defines
+            let mut new_child_host = store.data_mut();
+            let new_child_ctx = get_cx(&mut new_child_host);
+            let cloned_linker = linker.clone();
+            new_child_ctx.attach_linker(linker);
+            new_child_ctx.attach_got_table(child_got);
+
+            let grate_storeopaque = store.inner_mut();
+            let grate_instancehandler = grate_storeopaque.instance(grate_instanceid);
+            let vmctx_ptr: *mut c_void = grate_instancehandler.vmctx().as_ptr().cast();
+
+            // 2) Extract vmctx pointer and put in a Send+Sync wrapper
+            let vmctx_wrapper = VmCtxWrapper {
+                vmctx: NonNull::new(vmctx_ptr).unwrap(),
+            };
+
+            // 3) Store the vmctx wrapper in the global table for later retrieval during syscalls
+            let rc = set_vmctx_thread(child_cageid, THREAD_START_ID as u64, vmctx_wrapper);
+
+            // Only rebuild a worker pool for the child if the parent actually
+            // registered a grate handler; skips the fork_vmmap copy cost for
+            // the common non-grate case instead of just deferring it.
+            if !dylink_enabled && is_grate_handler_registered(parent_cageid as usize) {
+                let grate_template = GrateTemplate {
+                    engine: module.engine().clone(),
+                    module: module.clone(),
+                    linker: cloned_linker,
+                };
+
+                // register grate workers for this cage
+                create_handler_for_cage(
+                    &grate_template,
+                    store.data().clone(),
+                    child_cageid,
+                    ConcurrencyMode::Parallel,
+                )
+                .with_context(|| {
+                    format!("failed to register grate workers for cage {}", child_cageid)
+                })
+                .expect("create_handler_for_cage failed");
+
+                fork_grate_handler_flag_for_child(parent_cageid as usize, child_cageid as usize);
+            }
+
+            // Wasm instance crashed — perform the same cleanup
+            // as the signal-handler error path so the parent
+            // sees a proper zombie and resources are freed.
+            let child_crash_cleanup = |err: &wasmtime::Error| {
+                lind_log!(Default, "Child Error: {:?}", err);
+                cage::cage_record_exit_status(child_cageid, cage::ExitStatus::Exited(1));
+                if let Some(c) = cage::get_cage(child_cageid) {
+                    c.is_dead.store(true, std::sync::atomic::Ordering::Release);
+                }
+                threei::EXITING_TABLE.insert(child_cageid);
+                threei::handler_table::_rm_grate_from_handler(child_cageid);
+                cage::signal::lind_thread_exit(child_cageid, THREAD_START_ID as u64);
+                cage::cage_finalize(child_cageid);
+                if !rm_vmctx_thread(child_cageid, 0) {
+                    lind_log!(
+                        Default,
+                        "[wasmtime|fork-crash] Failed to remove VMContext for cage {}",
+                        child_cageid
+                    );
+                }
+                lind_manager.decrement();
+            };
+
+            // lind-wasm: position-oblivious fork. Resume the child on a
+            // verbatim copy of the parent's wasm stack, with only the
+            // reserved registers set for the child; `fork()` returns 0.
+            if let Some(stack) = poc_stack.as_ref() {
+                if store.is_thread() {
+                    // fork inside a thread is currently not supported
+                    return -1;
+                }
+                store.as_context_mut().set_stack_top(parent_stack_low);
+                store.as_context_mut().set_stack_base(parent_stack_high);
+                let vmctx = NonNull::new(vmctx_ptr).unwrap();
+                fork_timing::arm("poc-child-resume");
+                // SAFETY: `vmctx` is this store's instance of the
+                // parent's module, with copied memory and globals.
+                let res = unsafe { wasmtime::lind_poc_resume_forked(&mut store, vmctx, stack, 0) };
+                if let Err(err) = res {
+                    child_crash_cleanup(&err);
+                }
+                return 0;
+            }
+
+            // get the asyncify_rewind_start and module start function
+            let child_rewind_start;
+
+            match instance.get_typed_func::<i32, ()>(&mut store, ASYNCIFY_START_REWIND) {
+                Ok(func) => {
+                    child_rewind_start = func;
+                }
+                Err(_error) => {
+                    return -1;
+                }
+            };
+
+            // mark the child to rewind state
+            let _ = child_rewind_start.call(&mut store, unwind_data_start_usr as i32);
+
+            // set up rewind state and fork return value for child
+            store
+                .as_context_mut()
+                .set_asyncify_state(AsyncifyState::Rewind(0));
+
+            if store.is_thread() {
+                // fork inside a thread is currently not supported
+                return -1;
+            } else {
+                // main thread calls fork, then we just call _start function
+                let child_start_func = instance
+                    .get_func(&mut store, "_start")
+                    .ok_or_else(|| anyhow!("no func export named `_start` found"))
+                    .unwrap();
+
+                let ty = child_start_func.ty(&store);
+
+                let values = Vec::new();
+                let mut results = vec![Val::null_func_ref(); ty.results().len()];
+
+                store.as_context_mut().set_stack_top(parent_stack_low);
+                store.as_context_mut().set_stack_base(parent_stack_high);
+                store
+                    .as_context_mut()
+                    .set_signal_asyncify_data(signal_asyncify_data);
+                store
+                    .as_context_mut()
+                    .set_syscall_asyncify_data(syscall_asyncify_data);
+
+                fork_timing::arm("asyncify-child-rewind");
+                let invoke_res = child_start_func.call(&mut store, &values, &mut results);
+                if let Err(err) = invoke_res {
+                    child_crash_cleanup(&err);
+                    return 0;
+                }
+
+                // get the exit code of the module
+                let exit_code = results
+                    .get(0)
+                    .expect("_start function does not have a return value");
+                match exit_code {
+                    Val::I32(val) => {}
+                    _ => {
+                        lind_log!(Default, "unexpected _start function return type!");
+                    }
+                }
+            }
+
+            return 0;
+        };
+
+        let spawn_child = move |child_main| {
+            let builder = thread::Builder::new()
+                .name(format!("lind-fork-{}", child_cageid))
+                .stack_size(thread_stack_size);
+            builder.spawn(child_main).unwrap();
+        };
+
+        // lind-wasm: position-oblivious fork. No unwind: start the child now,
+        // wait until it has copied our memory, and return to the caller.
+        if poc {
+            spawn_child(child_main);
+            barrier.wait();
+            return Ok(child_cageid as i32);
+        }
+        let (asyncify_stop_unwind_func, asyncify_start_rewind_func) = asyncify_funcs.unwrap();
+
+        store.set_on_called(Box::new(move |mut store| {
+            fork_timing::report("asyncify-parent-unwind", t_fork, "");
+            // unwind finished and we need to stop the unwind
+            let _res = asyncify_stop_unwind_func.call(&mut store, ());
+
+            spawn_child(child_main);
 
             // wait until child has fully copied the memory
             barrier.wait();
+            fork_timing::arm("asyncify-parent-rewind");
 
             // mark the parent to rewind state
             let _ = asyncify_start_rewind_func.call(&mut store, unwind_data_start_usr as i32);
@@ -1612,6 +1675,33 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
         let deferred_cageid = self.cageid as u64;
         let deferred_tid = self.tid as u64;
         let deferred_lind_manager = self.lind_manager.clone();
+
+        // lind-wasm: position-oblivious mode (no Asyncify). Do the same
+        // deferred teardown, but reach the entry by unwinding: the host import
+        // that called us returns `LindPocUnwind` (see `lind_poc_take_unwind`),
+        // Wasmtime unwinds the activation to its entry trampoline, and the
+        // entry call runs the `on_called` callback and finishes normally.
+        if caller.engine().lind_fork_safe() {
+            let store = caller.as_context_mut().0;
+            store.set_on_called(Box::new(move |_store| {
+                let is_last = cage::signal::lind_thread_exit(deferred_cageid, deferred_tid);
+                if is_last {
+                    cage::cage_finalize(deferred_cageid);
+                    if !rm_vmctx_thread(deferred_cageid, 0) {
+                        lind_log!(
+                            Default,
+                            "[wasmtime|exit] Failed to remove VMContext for cage_id {}",
+                            deferred_cageid
+                        );
+                    }
+                    deferred_lind_manager.decrement();
+                }
+                Ok(OnCalledAction::Finish(vec![Val::I32(code)]))
+            }));
+            store.lind_poc_request_unwind();
+            return;
+        }
+
         // get the base address of the memory
         let address = get_memory_base(&mut caller) as *mut u8;
 
@@ -2283,6 +2373,63 @@ where
 ///
 /// This VMContext is then used to re-enter Wasmtime and invoke
 /// `ctx.exit_call`, completing the control transfer.
+/// lind-wasm: optional timing of the fork mechanism itself (Asyncify
+/// unwind/rewind vs position-oblivious capture/resume), printed to stderr
+/// when `LIND_FORK_TIMING` is set. Measurement aid; off by default.
+pub mod fork_timing {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    fn enabled() -> bool {
+        static E: OnceLock<bool> = OnceLock::new();
+        *E.get_or_init(|| std::env::var_os("LIND_FORK_TIMING").is_some())
+    }
+
+    thread_local! {
+        static PENDING: Cell<Option<(&'static str, Instant)>> = const { Cell::new(None) };
+    }
+
+    /// A start timestamp, if timing is enabled.
+    pub fn now() -> Option<Instant> {
+        if enabled() {
+            Some(Instant::now())
+        } else {
+            None
+        }
+    }
+
+    /// Report the time since `since` under `what`.
+    pub fn report(what: &str, since: Option<Instant>, extra: &str) {
+        if let Some(t) = since {
+            eprintln!(
+                "[fork-timing] {what} {:.2} us {extra}",
+                t.elapsed().as_secs_f64() * 1e6
+            );
+        }
+    }
+
+    /// Start an interval on this thread that `finish` (called on the next
+    /// `make-syscall` entry) ends.
+    pub fn arm(what: &'static str) {
+        if enabled() {
+            PENDING.with(|p| p.set(Some((what, Instant::now()))));
+        }
+    }
+
+    /// End the interval started by `arm` on this thread, if any.
+    pub fn finish() {
+        if enabled() {
+            if let Some((what, t)) = PENDING.with(|p| p.take()) {
+                eprintln!(
+                    "[fork-timing] {what} {:.2} us",
+                    t.elapsed().as_secs_f64() * 1e6
+                );
+            }
+        }
+    }
+}
+
 pub fn exit_syscall<T, U>(
     cageid: u64,
     exit_code: u64,

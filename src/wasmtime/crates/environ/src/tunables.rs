@@ -80,6 +80,12 @@ define_tunables! {
         /// `memory_reservation`.
         pub lind_internal_memory_reservation: u64,
 
+        /// lind-wasm: emit position-oblivious code so a cage's wasm stack can
+        /// be copied verbatim on `fork` (docs/internal/decl-poc-fork.md).
+        /// `vmctx` lives in the pinned register and no `vmctx`-derived
+        /// pointer is kept live across a call.
+        pub lind_fork_safe: bool,
+
         /// Whether or not to generate native DWARF debug information.
         pub debug_native: bool,
 
@@ -219,6 +225,7 @@ impl Tunables {
             memory_guard_size: 0,
             memory_reservation_for_growth: 0,
             lind_internal_memory_reservation: 10 * (1 << 20),
+            lind_fork_safe: false,
 
             // General options which have the same defaults regardless of
             // architecture.

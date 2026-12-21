@@ -1031,6 +1031,18 @@ impl Func {
                 VMFuncRef::array_call(func_ref, vm, caller, params_and_returns)
             });
 
+            // lind-wasm: a position-oblivious `exit` from a nested activation
+            // (e.g. a signal handler entered from the host) must unwind every
+            // activation on this thread; only the outermost one runs the exit
+            // callback.
+            if let Err(e) = &result {
+                if crate::runtime::lind_poc::is_lind_poc_unwind(e)
+                    && crate::runtime::vm::tls::with(|s| s.is_some())
+                {
+                    break;
+                }
+            }
+
             // check if there is any callback set on wasm module exiting
             if let Some(callback) = store.0.on_called.take() {
                 // firstly invoke the callback, which is set under lind-multi-process after start unwind
@@ -1043,6 +1055,14 @@ impl Func {
                     // Finish means we can just do the normal exit and there is no need to invoke again
                     // For example, exit syscall uses this routine after it finishes the unwind process
                     Ok(OnCalledAction::Finish(ret)) => {
+                        // lind-wasm: a position-oblivious `exit` unwinds the
+                        // activation with `LindPocUnwind`; that is a normal
+                        // finish once its callback has run.
+                        if let Err(e) = &result {
+                            if crate::runtime::lind_poc::is_lind_poc_unwind(e) {
+                                result = Ok(());
+                            }
+                        }
                         // propogate the exit code
                         let retval = ret.get(0).unwrap();
                         if let Val::I32(res) = retval {

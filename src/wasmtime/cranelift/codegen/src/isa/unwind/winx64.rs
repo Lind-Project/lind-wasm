@@ -284,7 +284,7 @@ pub(crate) fn create_unwind_info_from_insts<MR: RegisterMapper<crate::machinst::
                     });
                 }
             },
-            &UnwindInst::RegStackOffset { .. } => {
+            &UnwindInst::RegStackOffset { .. } | &UnwindInst::LindSelfRelativeFp { .. } => {
                 unreachable!("only supported with DWARF");
             }
             &UnwindInst::Aarch64SetPointerAuth { .. } => {
