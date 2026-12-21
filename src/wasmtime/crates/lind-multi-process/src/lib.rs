@@ -1553,37 +1553,48 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
                 .and_then(|ext| ext.into_shared_memory())
         });
 
-        // get the base address of the memory
-        let address = get_memory_base(&mut caller);
+        // lind-wasm: position-oblivious mode (no Asyncify). As in `exit_call`,
+        // the old program's stack is discarded by unwinding: the import that
+        // called us returns `LindPocUnwind`, Wasmtime unwinds to the entry
+        // trampoline, and the entry call runs the `on_called` callback below,
+        // which starts the new program.
+        let poc = caller.engine().lind_fork_safe();
 
-        // get the wasm stack top address
-        let parent_stack_low_usr = caller.as_context().get_stack_top();
+        let asyncify_stop_unwind_func = if poc {
+            None
+        } else {
+            // get the base address of the memory
+            let address = get_memory_base(&mut caller);
 
-        // we store the unwind at the top of the user stack
-        let parent_unwind_data_start_usr = parent_stack_low_usr;
-        let parent_unwind_data_start_sys = address as u64 + parent_unwind_data_start_usr;
+            // get the wasm stack top address
+            let parent_stack_low_usr = caller.as_context().get_stack_top();
 
-        // get the current stack pointer
-        let stack_pointer = caller.get_stack_pointer().unwrap();
+            // we store the unwind at the top of the user stack
+            let parent_unwind_data_start_usr = parent_stack_low_usr;
+            let parent_unwind_data_start_sys = address as u64 + parent_unwind_data_start_usr;
 
-        // start unwind
-        let asyncify_start_unwind_func = caller.get_asyncify_start_unwind().unwrap();
+            // get the current stack pointer
+            let stack_pointer = caller.get_stack_pointer().unwrap();
 
-        // store the parameter at the top of the stack
-        // reference comments in fork_call
-        unsafe {
-            *(parent_unwind_data_start_sys as *mut u32) =
-                (parent_unwind_data_start_usr + UNWIND_METADATA_SIZE) as u32;
-            *((parent_unwind_data_start_sys + 4) as *mut u32) = stack_pointer as u32;
-        }
+            // start unwind
+            let asyncify_start_unwind_func = caller.get_asyncify_start_unwind().unwrap();
 
-        // mark the start of unwind
-        let _res =
-            asyncify_start_unwind_func.call(&mut caller, parent_unwind_data_start_usr as i32);
+            // store the parameter at the top of the stack
+            // reference comments in fork_call
+            unsafe {
+                *(parent_unwind_data_start_sys as *mut u32) =
+                    (parent_unwind_data_start_usr + UNWIND_METADATA_SIZE) as u32;
+                *((parent_unwind_data_start_sys + 4) as *mut u32) = stack_pointer as u32;
+            }
 
-        // get the asyncify_stop_unwind and asyncify_start_rewind, which will later
-        // be used when the unwind process finished
-        let asyncify_stop_unwind_func = caller.get_asyncify_stop_unwind().unwrap();
+            // mark the start of unwind
+            let _res =
+                asyncify_start_unwind_func.call(&mut caller, parent_unwind_data_start_usr as i32);
+
+            // get the asyncify_stop_unwind, which will later be used when the
+            // unwind process finished
+            Some(caller.get_asyncify_stop_unwind().unwrap())
+        };
 
         let store = caller.as_context_mut().0;
 
@@ -1594,11 +1605,13 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
         let exec_call = self.exec_host.clone();
 
         store.set_on_called(Box::new(move |mut store| {
-            // unwind finished and we need to stop the unwind
-            let _res = asyncify_stop_unwind_func.call(&mut store, ());
+            if let Some(asyncify_stop_unwind_func) = asyncify_stop_unwind_func {
+                // unwind finished and we need to stop the unwind
+                let _res = asyncify_stop_unwind_func.call(&mut store, ());
 
-            // for exec, we do not need to do rewind after unwinding is done
-            store.set_asyncify_state(AsyncifyState::Normal);
+                // for exec, we do not need to do rewind after unwinding is done
+                store.set_asyncify_state(AsyncifyState::Normal);
+            }
 
             // Unset original vmctx for the grate, since the exec-ed module will have a new vmctx.
             if !rm_vmctx_thread(cloned_cageid as u64, 0) {
@@ -1654,8 +1667,12 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
             return Ok(OnCalledAction::Finish(ret.unwrap()));
         }));
 
-        // set asyncify state to unwind
-        store.set_asyncify_state(AsyncifyState::Unwind);
+        if poc {
+            store.lind_poc_request_unwind();
+        } else {
+            // set asyncify state to unwind
+            store.set_asyncify_state(AsyncifyState::Unwind);
+        }
 
         // after returning from here, unwind process should start
         // we use 0 to tell upstream (e.g. rawposix) that exec is successful

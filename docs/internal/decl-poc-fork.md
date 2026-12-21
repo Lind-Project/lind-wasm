@@ -235,6 +235,19 @@ running. `--lind-fork-safe` forces fork-safe mode.
 
 ## Status / not yet supported in POC mode
 
-Fork and exit work. Still Asyncify-only: `pthread_create`, `execve`, signal
-delivery that needs unwinding, asyncify-setjmp, dylink, grates; aarch64.
+Fork, exit and `execve` work. `execve` discards the old program the same way
+as `exit` (`lind_poc_request_unwind` plus an `on_called` callback that starts
+the new program). Also working, without needing Asyncify: the default
+wasm-exception setjmp/longjmp, and signal handlers, which run in a nested
+activation, including `exit` inside a handler.
+
+Validated: the 8 exec unit tests; a static POC bash, with builtins,
+subshells, `$(...)`, pipelines, background jobs, traps, longjmp error
+recovery and exec; and all 102 coreutils tools in bash scenarios. Their
+output matches the Asyncify builds exactly, and bash's interpreter loop runs
+2.3x faster. Exec targets must also be POC builds: the engine rejects an
+Asyncify-built cwasm with ENOEXEC.
+
+Still unsupported in POC mode: `pthread_create`, fork inside a signal
+handler, asyncify-setjmp (`LIND_ASYNCIFY_SETJMP`), dylink, grates; aarch64.
 
