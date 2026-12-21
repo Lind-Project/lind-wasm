@@ -176,7 +176,11 @@ pub fn check(func: &Function, isa: &dyn TargetIsa) -> PocReport {
         for inst in func.layout.block_insts(block).rev() {
             let data = &func.dfg.insts[inst];
             let op = data.opcode();
-            if op.is_call() && !op.is_return() {
+            // Calls known never to reach `fork` are not stack-copy points.
+            if op.is_call()
+                && !op.is_return()
+                && !func.stencil.lind_nonforking_calls.contains(&inst)
+            {
                 let mut after = live.clone();
                 // `try_call`'s normal-return/handler arguments are used after
                 // the call returns.

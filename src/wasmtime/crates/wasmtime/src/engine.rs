@@ -475,6 +475,8 @@ information about this check\
             "enable_pinned_reg" | "lind_vmctx_in_pinned_reg" | "lind_self_relative_fp" => {
                 *value == FlagValue::Bool(self.tunables().lind_fork_safe)
             }
+            // Only an optimization switch; either value is ABI-compatible.
+            "lind_no_pinned_cse" => true,
             "use_colocated_libcalls" => *value == FlagValue::Bool(false),
             "use_pinned_reg_as_heap_base" => *value == FlagValue::Bool(false),
 

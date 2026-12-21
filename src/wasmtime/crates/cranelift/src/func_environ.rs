@@ -324,6 +324,40 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
                 }))
     }
 
+    /// lind-wasm: whether the imported function `index` can never reach a
+    /// position-oblivious `fork`. Calls to it are then ordinary calls (they
+    /// need not clobber every register) and are not stack-copy points, so
+    /// `vmctx`-derived values may stay live across them.
+    ///
+    /// Only lind runtime imports that cannot fork are listed: the epoch /
+    /// signal callback (a signal handler runs in a nested activation, where
+    /// `fork` is rejected; `exit` unwinds without copying), and simple
+    /// getters. `make-syscall` is the fork entry point and is not listed.
+    pub(crate) fn lind_import_never_forks(&self, index: FuncIndex) -> bool {
+        self.lind_call_never_forks(index)
+    }
+
+    /// lind-wasm: whether a direct call to `index` (imported or defined) can
+    /// never reach `fork`, by `wasmtime_environ::LindForkInfo`.
+    pub(crate) fn lind_call_never_forks(&self, index: FuncIndex) -> bool {
+        self.tunables.lind_fork_safe
+            && self
+                .translation
+                .lind_fork_info
+                .as_ref()
+                .is_some_and(|info| !info.call_may_fork(index))
+    }
+
+    /// lind-wasm: whether a `call_indirect` of type `ty` can never reach
+    /// `fork`.
+    pub(crate) fn lind_indirect_call_never_forks(&self, ty: TypeIndex) -> bool {
+        self.tunables.lind_fork_safe
+            && self.module.types[ty]
+                .as_module_type_index()
+                .zip(self.translation.lind_fork_info.as_ref())
+                .is_some_and(|(ty, info)| !info.indirect_call_may_fork(ty))
+    }
+
     /// lind-wasm: whether position-oblivious (fork-safe) codegen is enabled.
     pub(crate) fn lind_fork_safe(&self) -> bool {
         self.tunables.lind_fork_safe
@@ -1779,6 +1813,9 @@ struct Call<'a, 'func, 'module_env> {
     /// lind-wasm: emit this call as a `try_call` even without handlers, so
     /// that it clobbers every register (see `may_reach_host`).
     clobber_all: bool,
+    /// lind-wasm: record the call in `lind_nonforking_calls` (see
+    /// `lind_import_never_forks`).
+    nonforking: bool,
 }
 
 enum CheckIndirectCallTypeSignature {
@@ -1806,6 +1843,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             srcloc,
             tail: false,
             clobber_all: false,
+            nonforking: false,
         }
     }
 
@@ -1821,6 +1859,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             srcloc,
             tail: true,
             clobber_all: false,
+            nonforking: false,
         }
     }
 
@@ -1846,6 +1885,8 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             // Then append the regular call arguments.
             real_call_args.extend_from_slice(wasm_call_args);
 
+            self.nonforking = !self.tail && self.env.lind_call_never_forks(callee_index);
+
             // Finally, make the direct call!
             let callee = self
                 .env
@@ -1860,7 +1901,8 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         // the call clobber every register so the caller's state is entirely in
         // its (copyable) frame and no callee-saved register state is held by
         // host frames.
-        self.clobber_all = self.env.tunables.lind_fork_safe;
+        self.nonforking = self.env.lind_import_never_forks(callee_index);
+        self.clobber_all = self.env.tunables.lind_fork_safe && !self.nonforking;
         let pointer_type = self.env.pointer_type();
         let vmctx = self.env.vmctx(self.builder.func);
         let base = self.builder.ins().global_value(pointer_type, vmctx);
@@ -1940,6 +1982,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         call_args: &[ir::Value],
     ) -> WasmResult<Option<CallRets>> {
         self.clobber_all = self.env.lind_indirect_may_reach_host();
+        self.nonforking = !self.tail && self.env.lind_indirect_call_never_forks(ty_index);
         let (code_ptr, callee_vmctx) = match self.check_and_load_code_and_callee_vmctx(
             features,
             table_index,
@@ -2383,6 +2426,9 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
     }
 
     fn attach_tags(&mut self, inst: ir::Inst) {
+        if self.nonforking {
+            self.builder.func.stencil.lind_nonforking_calls.push(inst);
+        }
         let tags = self.env.debug_tags(self.srcloc);
         if !tags.is_empty() {
             self.builder.func.debug_tags.set(inst, tags);

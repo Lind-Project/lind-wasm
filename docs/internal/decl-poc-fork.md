@@ -121,6 +121,75 @@ would give us the same structure (future work).
   across a call. `LIND_POC_DUMP=<dir>` dumps offending functions (path inside
   lindfs). The whole static libc + test programs pass it.
 
+### Codegen optimizations
+
+* **`lind_pinned_cse`** (`cranelift/codegen/src/lind_pinned_cse.rs`): every
+  use of the `vmctx` global value is legalized to its own
+  `get_pinned_reg`. That instruction has side effects, so the e-graph never
+  merged or hoisted the `readonly`/`can_move` loads derived from it, and the
+  heap base was re-derived (two dependent loads) before every memory access.
+  The invariant only forbids such values being live *across a call*, so
+  after legalization this pass replaces a `get_pinned_reg` with an earlier
+  one when no call or `set_pinned_reg` lies on any path between them (a
+  forward dataflow). GVN and LICM then treat the derived loads as usual
+  within each call-free region. Cranelift setting `lind_no_pinned_cse`
+  (or `LIND_NO_PINNED_CSE=1` when compiling) turns the pass off.
+* **Non-forking imports** (`FunctionStencil::lind_nonforking_calls`): calls
+  to lind imports that can never reach `fork` are ordinary calls rather than
+  clobber-all ones, the pass doesn't treat them as kills, and the checker
+  allows pointers live across them. The list is in
+  `FuncEnvironment::lind_import_never_forks`: `epoch_callback` and some
+  trivial getters. `epoch_callback` can't fork: a signal handler runs in a
+  nested activation, where `fork` is rejected, and `exit` unwinds without
+  copying. This matters with epoch injection, which puts an
+  `epoch_callback` call (rarely taken) in every loop.
+* **Seeding and rematerialization** (also in `lind_pinned_cse`): before
+  the merge, a `get_pinned_reg` is inserted after every call that may fork,
+  so the first read after a call that precedes a loop sits outside the loop
+  and the derived loads are loop-invariant. After the e-graph, `remat` gives
+  every use of a `get_pinned_reg` result its own `get_pinned_reg` and drops
+  the unused ones. The merged/hoisted *derived* values stay, but the root
+  is never kept in, or spilled from, another register; it is always in r15.
+* **Whole-module may-fork analysis** (`environ/src/compile/lind_may_fork.rs`,
+  `ModuleTranslation::lind_fork_info`): a defined function may fork only if
+  it can reach a forking import. A `call_indirect` of type `T` may reach any
+  escaping function of type `T`; this is only trusted when tables are
+  neither imported nor exported and there is no subtyping or reference
+  passing, and `call_ref` always counts as forking. Calls that cannot fork
+  go in `lind_nonforking_calls` too. Every syscall goes through
+  `make_threei_call` -> `make-syscall`, so anything that makes a syscall
+  (`malloc`, `clock_gettime`, stdio) counts as forking: in `fork_bench` 419
+  of 586 functions do. The effect is modest (121 functions changed, 0.6%
+  fewer instructions). A finer version would track constant syscall numbers
+  into `make_threei_call`. `LIND_FORK_INFO_DEBUG=1` at compile time prints
+  the result.
+* **Prologue without a read-modify-write**: the self-relative link is
+  computed in `r11` and pushed (`lea 8(%rbp),%r11; sub %rsp,%r11; push %r11;
+  mov %rsp,%rbp`) instead of `push %rbp; mov; sub %rbp,(%rbp)`. The slot
+  contents and the CFI rule are unchanged. The RMW on a slot that a short
+  function's epilogue pops right back cost two store-forwards per call: fib
+  went from 2.14 to 1.74 ms.
+
+Compute kernels after all of the above (ms, median of 5, pinned to P-cores;
+`fork_bench compute`):
+
+| kernel | asyncify+ep | POC initial+ep | POC final+ep | std+ep | asyncify | POC initial | POC final | std |
+|---|---|---|---|---|---|---|---|---|
+| fib30 | 6.04 | 3.11 | 2.83 | 3.23 | 2.05 | 2.16 | 1.74 | 2.13 |
+| sieve 20M | 116.6 | 95.8 | 97.9 | 83.8 | 60.8 | 64.4 | 55.5 | 57.6 |
+| matmul 256 | 14.34 | 14.39 | 11.23 | 10.75 | 5.19 | 11.86 | 5.10 | 5.05 |
+| qsort 1M | 201.6 | 219.4 | 205.8 | 173.3 | 168.8 | 186.5 | 179.7 | 153.8 |
+
+What is left is mostly the reserved register. With epoch injection, sieve's
+inner loop matches standard codegen's except for one more spilled value.
+qsort's `msort_with_tmp` has 18% more instructions than with standard
+codegen, because it has one register fewer and the heap base and
+`call_indirect` type id are re-derived after each comparator call.
+Treating every indirect call as non-forking (an unsound experiment) did not
+help, because the values then spill across the call instead. Closing the
+gap would need r15 to be allocatable between calls, with vmctx modelled as a
+fixed-r15 operand and result of every call.
+
 ### Runtime fork (`runtime/lind_poc.rs`, `lind-multi-process` `fork_call`)
 
 1. In the `fork` import, `Caller::lind_poc_capture_fork_stack` checks for a

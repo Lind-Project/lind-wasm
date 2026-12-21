@@ -545,6 +545,49 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         let r_rbp = Gpr::RBP;
         let w_rbp = Writable::from_reg(r_rbp);
         let mut insts = SmallVec::new();
+
+        // lind-wasm: self-relative frame-pointer link. The saved slot holds
+        // `caller_fp - fp` instead of `caller_fp`, where `fp` is the address
+        // of the slot (`rsp - 8` here, at entry). Compute it in `r11` (never
+        // an argument register) and push it, rather than pushing `rbp` and
+        // patching the slot in place: a memory read-modify-write on the slot
+        // that the epilogue `pop`s again puts two store-forwards on every
+        // call. `lea 8(%rbp), %r11; sub %rsp, %r11; push %r11`.
+        if flags.lind_self_relative_fp() {
+            let r11 = regs::r11();
+            let w_r11 = Writable::from_reg(r11);
+            insts.push(Inst::External {
+                inst: asm::inst::leaq_rm::new(w_r11, Amode::imm_reg(8, regs::rbp())).into(),
+            });
+            insts.push(Inst::External {
+                inst: asm::inst::subq_rm::new(Writable::from_reg(Gpr::unwrap_new(r11)), r_rsp)
+                    .into(),
+            });
+            insts.push(Inst::External {
+                inst: asm::inst::pushq_o::new(Gpr::unwrap_new(r11)).into(),
+            });
+            if flags.unwind_info() {
+                insts.push(Inst::Unwind {
+                    inst: UnwindInst::PushFrameRegs {
+                        offset_upward_to_caller_sp: frame_layout.setup_area_size,
+                    },
+                });
+                // Same offset as the push: overrides its plain rule for rbp
+                // ("saved at CFA-16"). `rbp` still holds the caller's value
+                // until the `mov` below; the rule recovers that value either
+                // way.
+                insts.push(Inst::Unwind {
+                    inst: UnwindInst::LindSelfRelativeFp {
+                        offset_upward_to_caller_sp: frame_layout.setup_area_size,
+                    },
+                });
+            }
+            insts.push(Inst::External {
+                inst: asm::inst::movq_mr::new(w_rbp, r_rsp).into(),
+            });
+            return insts;
+        }
+
         // `push %rbp`
         // RSP before the call will be 0 % 16.  So here, it is 8 % 16.
         insts.push(Inst::External {
@@ -564,21 +607,6 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         insts.push(Inst::External {
             inst: asm::inst::movq_mr::new(w_rbp, r_rsp).into(),
         });
-
-        // lind-wasm: self-relative frame-pointer link.
-        // `sub %rbp, (%rbp)`: the saved slot becomes `caller_fp - fp`.
-        if flags.lind_self_relative_fp() {
-            insts.push(Inst::External {
-                inst: asm::inst::subq_mr::new(Amode::imm_reg(0, regs::rbp()), r_rbp).into(),
-            });
-            if flags.unwind_info() {
-                insts.push(Inst::Unwind {
-                    inst: UnwindInst::LindSelfRelativeFp {
-                        offset_upward_to_caller_sp: frame_layout.setup_area_size,
-                    },
-                });
-            }
-        }
 
         insts
     }

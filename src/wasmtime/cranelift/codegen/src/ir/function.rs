@@ -207,6 +207,13 @@ pub struct FunctionStencil {
     /// ensure that a trap happens if the stack pointer goes below the
     /// threshold specified here.
     pub stack_limit: Option<ir::GlobalValue>,
+
+    /// lind-wasm: call instructions that are known never to reach a
+    /// position-oblivious `fork` (e.g. lind's `epoch_callback` import). At
+    /// such calls `vmctx`-derived pointers may stay live: no stack copy can
+    /// happen while they are on the stack. Used by `lind_pinned_cse` and
+    /// `lind_poc_check`; the embedder fills it in.
+    pub lind_nonforking_calls: alloc::vec::Vec<Inst>,
 }
 
 impl FunctionStencil {
@@ -220,6 +227,7 @@ impl FunctionStencil {
         self.srclocs.clear();
         self.debug_tags.clear();
         self.stack_limit = None;
+        self.lind_nonforking_calls.clear();
     }
 
     /// Creates a jump table in the function, to be used by `br_table` instructions.
@@ -412,6 +420,7 @@ impl Function {
                 srclocs: SecondaryMap::new(),
                 stack_limit: None,
                 debug_tags: DebugTags::default(),
+                lind_nonforking_calls: alloc::vec::Vec::new(),
             },
             params: FunctionParameters::new(),
         }

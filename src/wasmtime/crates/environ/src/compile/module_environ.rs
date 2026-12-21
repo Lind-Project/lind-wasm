@@ -64,6 +64,10 @@ pub struct ModuleTranslation<'data> {
     /// References to the function bodies.
     pub function_body_inputs: PrimaryMap<DefinedFuncIndex, FunctionBodyData<'data>>,
 
+    /// lind-wasm: which calls may reach a position-oblivious `fork`
+    /// (computed only for fork-safe compilation).
+    pub lind_fork_info: Option<super::LindForkInfo>,
+
     /// For each imported function, the single statically-known function that
     /// always satisfies that import, if any.
     ///
@@ -128,6 +132,7 @@ impl<'data> ModuleTranslation<'data> {
             wasm: &[],
             wasm_module_offset: 0,
             function_body_inputs: PrimaryMap::default(),
+            lind_fork_info: None,
             known_imported_functions: SecondaryMap::default(),
             exported_signatures: Vec::default(),
             debuginfo: DebugInfoData::default(),
@@ -241,6 +246,11 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
 
         for payload in parser.parse_all(data) {
             self.translate_payload(payload?)?;
+        }
+
+        if self.tunables.lind_fork_safe {
+            self.result.lind_fork_info =
+                Some(super::lind_may_fork::compute(&self.result, self.types)?);
         }
 
         Ok(self.result)

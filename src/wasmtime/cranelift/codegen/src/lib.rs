@@ -59,6 +59,7 @@ pub mod flowgraph;
 pub mod inline;
 pub mod ir;
 pub mod isa;
+pub mod lind_pinned_cse;
 pub mod lind_poc_check;
 pub mod loop_analysis;
 pub mod print_errors;

@@ -194,8 +194,26 @@ impl Context {
 
         self.func.dfg.resolve_all_aliases();
 
+        // lind-wasm: let vmctx-derived values be merged/hoisted within
+        // call-free regions (see `lind_pinned_cse`).
+        if opt_level != OptLevel::None
+            && isa.flags().lind_vmctx_in_pinned_reg()
+            && !isa.flags().lind_no_pinned_cse()
+        {
+            crate::lind_pinned_cse::run(&mut self.func, &self.cfg, &self.domtree);
+        }
+
         if opt_level != OptLevel::None {
             self.egraph_pass(isa, ctrl_plane)?;
+        }
+
+        // lind-wasm: re-split the merged `get_pinned_reg` roots per use, so
+        // they are never spilled (see `lind_pinned_cse::remat`).
+        if opt_level != OptLevel::None
+            && isa.flags().lind_vmctx_in_pinned_reg()
+            && !isa.flags().lind_no_pinned_cse()
+        {
+            crate::lind_pinned_cse::remat(&mut self.func);
         }
 
         Ok(())

@@ -2741,6 +2741,13 @@ impl Config {
                     .settings
                     .insert(flag.into(), "true".into());
             }
+            // Measurement/debugging switch for the `lind_pinned_cse` pass.
+            #[cfg(feature = "std")]
+            if std::env::var_os("LIND_NO_PINNED_CSE").is_some() {
+                self.compiler_config_mut()
+                    .settings
+                    .insert("lind_no_pinned_cse".into(), "true".into());
+            }
         }
 
         if !tunables.signals_based_traps {

@@ -147,6 +147,17 @@ pub(crate) fn define() -> SettingGroup {
         false,
     );
 
+    settings.add_bool(
+        "lind_no_pinned_cse",
+        "Disable reuse of `get_pinned_reg` within call-free regions.",
+        r#"
+            With `lind_vmctx_in_pinned_reg`, the `lind_pinned_cse` pass lets
+            vmctx-derived values be merged and hoisted between calls. This
+            turns it off (for measurement and debugging).
+        "#,
+        false,
+    );
+
     settings.add_enum(
         "tls_model",
         "Defines the model used to perform TLS accesses.",
