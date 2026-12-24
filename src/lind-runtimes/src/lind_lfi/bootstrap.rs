@@ -46,7 +46,7 @@ fn call(cage: CageId, number: i32, args: [u64; 6]) -> LindResult<u64> {
     }
 }
 
-fn map(cage: CageId, address: usize, length: usize, fixed: bool) -> LindResult<usize> {
+pub(super) fn map(cage: CageId, address: usize, length: usize, fixed: bool) -> LindResult<usize> {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | if fixed { libc::MAP_FIXED } else { 0 };
     let result = call(
         cage,

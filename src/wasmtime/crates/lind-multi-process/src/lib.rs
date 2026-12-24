@@ -32,7 +32,22 @@ use wasmtime::{
     VMContext, VMOpaqueContext, Val, ValRaw, ValType,
 };
 
+thread_local! {
+    /// Set once this host thread handed its cage to another runtime
+    /// (cross-runtime exec). The cage then no longer belongs to the thread's
+    /// failure cleanup.
+    static EXEC_HANDED_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling host thread handed its cage to another runtime.
+pub fn exec_handed_off() -> bool {
+    EXEC_HANDED_OFF.with(|handed_off| handed_off.get())
+}
+
 fn fail_fork_child(child: &Arc<cage::Cage>, manager: &LindCageManager) {
+    if exec_handed_off() {
+        return;
+    }
     if cage::get_cage(child.cageid).is_some_and(|current| Arc::ptr_eq(&current, child)) {
         eprintln!("[lind-wasm] fork child {} exited during startup or execution", child.cageid);
         if crashed_thread_exit(child.cageid, THREAD_START_ID as u64) {
@@ -1706,6 +1721,67 @@ impl<T: Clone + Send + 'static + std::marker::Sync, U: Clone + Send + 'static + 
         // after returning from here, unwind process should start
     }
 
+    /// Cross-runtime exec (Lind-IF `ReleaseExecImage`): unwinds the calling
+    /// thread like `exit_call`. Once the unwind finished, the cage's
+    /// VMContexts and stack arena are released and `handoff` runs in place
+    /// of Core's `ThreadExited`; the host thread then returns.
+    pub fn release_exec(
+        &self,
+        mut caller: &mut Caller<'_, T>,
+        handoff: Box<dyn FnOnce(lind_if::ThreadId) -> lind_if::ExecHandoffResult + Send>,
+    ) {
+        let cageid = self.cageid as u64;
+        let tid = self.tid as lind_if::ThreadId;
+        let lind_manager = self.lind_manager.clone();
+        let dylink_enabled = self.modules.get(0).unwrap().2.dylink_meminfo().is_some();
+        let address = get_memory_base(&mut caller) as *mut u8;
+        let parent_stack_low_usr = caller.as_context().get_stack_top();
+        let parent_unwind_data_start_usr = parent_stack_low_usr;
+        let parent_unwind_data_start_sys = address as u64 + parent_unwind_data_start_usr;
+        let stack_pointer = caller.get_stack_pointer().unwrap();
+        let asyncify_start_unwind_func = caller.get_asyncify_start_unwind().unwrap();
+        // reference comments in fork_call
+        unsafe {
+            *(parent_unwind_data_start_sys as *mut u32) =
+                (parent_unwind_data_start_usr + UNWIND_METADATA_SIZE) as u32;
+            *((parent_unwind_data_start_sys + 4) as *mut u32) = stack_pointer as u32;
+        }
+        let _res =
+            asyncify_start_unwind_func.call(&mut caller, parent_unwind_data_start_usr as i32);
+        let asyncify_stop_unwind_func = caller.get_asyncify_stop_unwind().unwrap();
+
+        // `on_called` callbacks must be `Sync`.
+        let handoff = std::sync::Mutex::new(Some(handoff));
+        let store = caller.as_context_mut().0;
+        store.set_on_called(Box::new(move |mut store| {
+            let _res = asyncify_stop_unwind_func.call(&mut store, ());
+            store.set_asyncify_state(AsyncifyState::Normal);
+            let handoff = handoff.lock().unwrap().take().expect("exec handoff runs once");
+
+            // Scheduling point: the thread runs no more guest code. Release
+            // the runtime state other cages and runtimes could observe before
+            // the cage changes hands; the store itself (and with it the
+            // linear memory) is dropped when this host thread returns.
+            rm_vmctx_thread(cageid, 0);
+            if !dylink_enabled && sysdefs::constants::lind_platform_const::get_stack_arena_base(cageid as usize).is_some() {
+                let _ = unset_stack_arena_base(cageid as usize);
+            }
+            match handoff(tid) {
+                lind_if::ExecHandoffResult::HandedOff => {
+                    EXEC_HANDED_OFF.with(|handed_off| handed_off.set(true));
+                    Ok(OnCalledAction::Finish(vec![Val::I32(0)]))
+                }
+                lind_if::ExecHandoffResult::Exited(code) => {
+                    // Core already retired the thread and finalized the cage.
+                    EXEC_HANDED_OFF.with(|handed_off| handed_off.set(true));
+                    lind_manager.cage_exited(code);
+                    Ok(OnCalledAction::Finish(vec![Val::I32(code)]))
+                }
+            }
+        }));
+        store.set_asyncify_state(AsyncifyState::Unwind);
+    }
+
     // setjmp call
     // Basically do an unwind and rewind to the current process, and store the unwind_data into a hashmap
     // with the hash of the unwind_data as the key. The hash of the unwind_data also serves as the jmp_buf data.
@@ -2301,6 +2377,29 @@ where
             let host = caller.data().clone();
             let ctx = host.get_ctx();
             ctx.exit_call(&mut caller, exit_code);
+            0
+        })
+    }
+}
+
+/// Releases the image of `cageid` for a cross-runtime exec on its calling
+/// thread `tid` (see [`LindCtx::release_exec`]).
+pub fn exec_release<T, U>(cageid: u64, tid: u64, handoff: lind_if::ExecHandoff) -> i32
+where
+    T: LindHost<T, U> + Clone + Send + Sync + 'static,
+    U: Clone + Send + Sync + 'static,
+{
+    let Some(vmctx_wrapper) = get_vmctx_thread(cageid, tid) else {
+        return -(Errno::ESRCH as i32);
+    };
+    unsafe {
+        let opaque: *mut VMOpaqueContext = vmctx_wrapper.as_ptr() as *mut VMOpaqueContext;
+        let vmctx_raw: *mut VMContext =
+            VMContext::from_opaque(NonNull::new_unchecked(opaque)).as_ptr();
+        Caller::with(vmctx_raw, |mut caller: Caller<'_, T>| {
+            let host = caller.data().clone();
+            let ctx = host.get_ctx();
+            ctx.release_exec(&mut caller, handoff);
             0
         })
     }

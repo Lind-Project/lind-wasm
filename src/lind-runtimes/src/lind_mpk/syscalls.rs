@@ -76,6 +76,19 @@ thread_local! {
     /// Exit committed by Lind-IF `TerminateThread` on this OS thread:
     /// (exiting cage, status). For a forked cage this is its parent worker.
     static PENDING_EXIT: std::cell::Cell<Option<(u64, i32)>> = const { std::cell::Cell::new(None) };
+    /// Cross-runtime exec committed by Lind-IF `ReleaseExecImage` on this OS
+    /// thread. Runs in place of Core's `ThreadExited` when the pending exit
+    /// is retired.
+    static PENDING_HANDOFF: std::cell::RefCell<Option<lind_if::ExecHandoff>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Commits the calling thread of `cage_id` to release the cage to another
+/// runtime (Lind-IF `ReleaseExecImage`). Like an exit, it completes at the
+/// thread's next scheduling point.
+pub(crate) fn defer_exec_handoff(cage_id: u64, handoff: lind_if::ExecHandoff) {
+    PENDING_HANDOFF.with(|pending| *pending.borrow_mut() = Some(handoff));
+    defer_thread_exit(cage_id, 0);
 }
 
 /// Commits the calling thread of `cage_id` to exit with `status` (Lind-IF
@@ -2246,11 +2259,32 @@ extern "C" fn mpk_exit_syscall_entry_inner(exit_status: u64, exiting_cageid: u64
                 .find(|entry| *entry.value() == cage_tid as i64)
                 .map(|entry| *entry.key())
                 .expect("mpk_exit: current OS thread is not registered in os_tid_map");
-            // Core completes the thread exit; for the last thread it releases
-            // the cage's runtime state (release_cage_runtime via
-            // TerminateCage) and finalizes the cage.
-            let is_last =
-                lind_if::core().thread_exited(exiting_cageid, lind_tid as lind_if::ThreadId);
+            let handoff = PENDING_HANDOFF.with(|pending| pending.borrow_mut().take());
+            let mut manager_status = Some(exit_status as i32);
+            let is_last = if let Some(handoff) = handoff {
+                // Cross-runtime exec: release the MPK state of the cage as
+                // TerminateCage would, then Core hands the cage to the next
+                // runtime instead of retiring it.
+                if let Err(error) = lind_if::LindRuntime::terminate_cage(
+                    &super::lind_if::MpkRuntime,
+                    exiting_cageid,
+                ) {
+                    eprintln!("[lind-mpk] cage {exiting_cageid} release for exec failed: {error:?}");
+                }
+                // The next runtime's threads are spawned from this thread
+                // and inherit its GS base, which belongs to this image.
+                gs_fork::set_gs_base(0);
+                manager_status = match handoff(lind_tid as lind_if::ThreadId) {
+                    lind_if::ExecHandoffResult::HandedOff => None,
+                    lind_if::ExecHandoffResult::Exited(code) => Some(code),
+                };
+                true
+            } else {
+                // Core completes the thread exit; for the last thread it releases
+                // the cage's runtime state (release_cage_runtime via
+                // TerminateCage) and finalizes the cage.
+                lind_if::core().thread_exited(exiting_cageid, lind_tid as lind_if::ThreadId)
+            };
             mpk_debug(format!(
                 "mpk_exit: cage {} is_last_thread: {}",
                 exiting_cageid, is_last
@@ -2262,11 +2296,12 @@ extern "C" fn mpk_exit_syscall_entry_inner(exit_status: u64, exiting_cageid: u64
                         thread_info,
                     );
                 }
-                // Decrement the cage counter
-                if let Some(lind_manager) = LIND_MANAGER.get() {
+                // Decrement the cage counter, unless another runtime took
+                // the cage over.
+                if let (Some(lind_manager), Some(status)) = (LIND_MANAGER.get(), manager_status) {
                     // Boot owns process-wide teardown, even when an MPK
                     // thread is the last guest thread across all runtimes.
-                    lind_manager.cage_exited(exit_status as i32);
+                    lind_manager.cage_exited(status);
                 }
             } else {
                 if let Some(mpk_info) = mpk_info.as_ref() {
@@ -2418,6 +2453,11 @@ pub extern "C" fn mpk_make_threei_call_wrapper(
     arg6: u64,
     arg6_cageid: u64,
 ) -> i64 {
+    // Unlike Wasm, native pointers do not need translation by the guest
+    // wrapper. Strip its translation flag before Core uses the cage ID;
+    // Core's normal address translation still handles relocated cages.
+    const GRATE_MEMORY_FLAG: u64 = 1u64 << 63;
+    let cage_id = |id| if id == UNUSED_ID { id } else { id & !GRATE_MEMORY_FLAG };
     let retval = with_guest_fork_return(|| {
         let retval = threei::make_syscall(
             self_cageid,
@@ -2425,17 +2465,17 @@ pub extern "C" fn mpk_make_threei_call_wrapper(
             syscall_name,
             target_cageid,
             arg1,
-            arg1_cageid,
+            cage_id(arg1_cageid),
             arg2,
-            arg2_cageid,
+            cage_id(arg2_cageid),
             arg3,
-            arg3_cageid,
+            cage_id(arg3_cageid),
             arg4,
-            arg4_cageid,
+            cage_id(arg4_cageid),
             arg5,
-            arg5_cageid,
+            cage_id(arg5_cageid),
             arg6,
-            arg6_cageid,
+            cage_id(arg6_cageid),
         );
         //TODO: This should check all cages for which we can handle signals in this OS thread, not just self_cageid
         if !exit_pending(self_cageid) {

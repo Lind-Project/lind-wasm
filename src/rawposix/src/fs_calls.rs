@@ -22,6 +22,7 @@ use sysdefs::constants::lind_platform_const::{
 };
 use sysdefs::constants::syscall_const::{MMAP_SYSCALL, MPROTECT_SYSCALL};
 use sysdefs::constants::sys_const::{DEFAULT_GID, DEFAULT_UID, SIGPIPE};
+use sysdefs::data::fs_struct::{IpcPermStruct, ShmidsStruct};
 use sysdefs::{lind_debug_panic, lind_log};
 use typemap::cage_helpers::*;
 use typemap::datatype_conversion::*;
@@ -241,6 +242,42 @@ pub extern "C" fn open_syscall(
             syscall_error(Errno::EMFILE, "open_syscall", "Too many files opened") as i64
         }
     }
+}
+
+/// Linux creat is open with O_CREAT | O_WRONLY | O_TRUNC.
+pub extern "C" fn creat_syscall(
+    cageid: u64,
+    path_arg: u64,
+    path_cageid: u64,
+    mode_arg: u64,
+    mode_cageid: u64,
+    arg3: u64,
+    arg3_cageid: u64,
+    arg4: u64,
+    arg4_cageid: u64,
+    arg5: u64,
+    arg5_cageid: u64,
+    arg6: u64,
+    arg6_cageid: u64,
+) -> i64 {
+    if !sc_unusedarg(arg3, arg3_cageid) {
+        panic!("creat_syscall: unused argument contains unexpected value -- security violation");
+    }
+    open_syscall(
+        cageid,
+        path_arg,
+        path_cageid,
+        (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64,
+        cageid,
+        mode_arg,
+        mode_cageid,
+        arg4,
+        arg4_cageid,
+        arg5,
+        arg5_cageid,
+        arg6,
+        arg6_cageid,
+    )
 }
 
 /// Reference to Linux: https://man7.org/linux/man-pages/man2/read.2.html
@@ -583,6 +620,78 @@ pub extern "C" fn mknod_syscall(
         return (handle_errno(errno, "mknod")) as i64;
     }
     (ret) as i64
+}
+
+// Keep absolute paths and AT_FDCWD relative to the cage's root/cwd, while
+// preserving relative paths for the kernel's directory-fd lookup.
+fn resolve_at_path(
+    cageid: u64,
+    dirfd_arg: u64,
+    dirfd_cageid: u64,
+    path_arg: u64,
+    path_cageid: u64,
+) -> Result<(i32, CString), Errno> {
+    let path = sc_convert_path_to_host(path_arg, path_cageid, cageid)?;
+    let raw_path =
+        get_cstr(sc_convert_ptr_to_host(path_arg, path_cageid)).map_err(|_| Errno::EFAULT)?;
+    if raw_path.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let dirfd = sc_convert_sysarg_to_i32(dirfd_arg, dirfd_cageid, cageid);
+    if raw_path.starts_with('/') || dirfd == AT_FDCWD {
+        return Ok((AT_FDCWD, path));
+    }
+    let host_fd = convert_fd_to_host(dirfd as u64, dirfd_cageid, cageid);
+    if host_fd < 0 {
+        return Err(
+            Errno::from_discriminant(-host_fd)
+                .expect("convert_fd_to_host returned an invalid errno"),
+        );
+    }
+    Ok((host_fd, CString::new(raw_path).map_err(|_| Errno::EINVAL)?))
+}
+
+/// Create a node relative to a cage directory descriptor (Linux syscall 259).
+pub extern "C" fn mknodat_syscall(
+    cageid: u64,
+    dirfd_arg: u64,
+    dirfd_cageid: u64,
+    path_arg: u64,
+    path_cageid: u64,
+    mode_arg: u64,
+    mode_cageid: u64,
+    dev_arg: u64,
+    dev_cageid: u64,
+    arg5: u64,
+    arg5_cageid: u64,
+    arg6: u64,
+    arg6_cageid: u64,
+) -> i64 {
+    if !(sc_unusedarg(arg5, arg5_cageid) && sc_unusedarg(arg6, arg6_cageid)) {
+        panic!("mknodat_syscall: unused arguments contain unexpected values -- security violation");
+    }
+    let (host_fd, path) = match resolve_at_path(cageid, dirfd_arg, dirfd_cageid, path_arg, path_cageid) {
+        Ok(path) => path,
+        Err(errno) => {
+            return syscall_error(errno, "mknodat", "path or descriptor conversion failed") as i64;
+        }
+    };
+    let mode = sc_convert_sysarg_to_u32(mode_arg, mode_cageid, cageid);
+    // The kernel mknodat ABI takes a 32-bit device number, unlike libc's dev_t.
+    let dev = sc_convert_sysarg_to_u32(dev_arg, dev_cageid, cageid);
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_mknodat,
+            host_fd,
+            path.as_ptr(),
+            apply_umask(cageid, mode),
+            dev,
+        )
+    };
+    if ret < 0 {
+        return handle_errno(get_errno(), "mknodat") as i64;
+    }
+    ret as i64
 }
 
 /// Reference to Linux: https://man7.org/linux/man-pages/man2/pipe.2.html
@@ -2545,7 +2654,7 @@ pub extern "C" fn unlinkat_syscall(
 /// Reference: https://man7.org/linux/man-pages/man2/fchmodat.2.html
 ///
 /// `fchmodat` changes the permissions of a file relative to a directory fd.
-/// Modeled on `unlinkat_syscall` for the dirfd handling.
+/// Linux syscall 268 has three arguments; Lind's Wasm libc also passes flags.
 pub extern "C" fn fchmodat_syscall(
     cageid: u64,
     dirfd_arg: u64,
@@ -2561,9 +2670,17 @@ pub extern "C" fn fchmodat_syscall(
     arg6: u64,
     arg6_cageid: u64,
 ) -> i64 {
-    let dirfd = sc_convert_sysarg_to_i32(dirfd_arg, dirfd_cageid, cageid);
     let mode = sc_convert_sysarg_to_u32(mode_arg, mode_cageid, cageid);
-    let flags = sc_convert_sysarg_to_i32(flags_arg, flags_cageid, cageid);
+    let Some(runtime) = cage::cage_runtime(cageid) else {
+        return syscall_error(Errno::ENODEV, "fchmodat", "Cage runtime not registered") as i64;
+    };
+    let flags = match runtime.get_cage_abi(cageid) {
+        Ok(cage::AbiDescriptor::LinuxX86_64) => 0,
+        Ok(cage::AbiDescriptor::Wasm32) => {
+            sc_convert_sysarg_to_i32(flags_arg, flags_cageid, cageid)
+        }
+        Err(_) => return syscall_error(Errno::EINVAL, "fchmodat", "Unknown cage ABI") as i64,
+    };
 
     if !(sc_unusedarg(arg5, arg5_cageid) && sc_unusedarg(arg6, arg6_cageid)) {
         panic!(
@@ -2572,22 +2689,17 @@ pub extern "C" fn fchmodat_syscall(
         );
     }
 
-    let c_path;
-    let kernel_fd = if dirfd == AT_FDCWD {
-        c_path = match sc_convert_path_to_host(pathname_arg, pathname_cageid, cageid) {
-            Ok(path) => path,
-            Err(e) => return (syscall_error(e, "fchmodat", "path conversion failed")) as i64,
-        };
-        AT_FDCWD
-    } else {
-        let wrappedvfd = fdtables::translate_virtual_fd(cageid, dirfd as u64);
-        if wrappedvfd.is_err() {
-            return (syscall_error(Errno::EBADF, "fchmodat", "Bad File Descriptor")) as i64;
+    let (kernel_fd, c_path) = match resolve_at_path(
+        cageid,
+        dirfd_arg,
+        dirfd_cageid,
+        pathname_arg,
+        pathname_cageid,
+    ) {
+        Ok(path) => path,
+        Err(errno) => {
+            return syscall_error(errno, "fchmodat", "path or descriptor conversion failed") as i64;
         }
-        let vfd = wrappedvfd.unwrap();
-        let tmp_cstr = get_cstr(pathname_arg).unwrap();
-        c_path = CString::new(tmp_cstr).unwrap();
-        vfd.underfd as i32
     };
 
     let ret = unsafe { libc::fchmodat(kernel_fd, c_path.as_ptr(), mode, flags) };
@@ -5512,6 +5624,81 @@ pub extern "C" fn shmdt_syscall(
     0
 }
 
+// Linux wasm32 uses 32-bit words for size and attachment count and pairs
+// of 32-bit words for each timestamp.
+#[repr(C)]
+struct WasmShmidDs {
+    perm: IpcPermStruct,
+    size: u32,
+    atime: [u32; 2],
+    dtime: [u32; 2],
+    ctime: [u32; 2],
+    cpid: u32,
+    lpid: u32,
+    nattch: u32,
+    reserved: [u32; 2],
+}
+
+fn shmid_stat_bytes(abi: cage::AbiDescriptor, info: &ShmidsStruct) -> Vec<u8> {
+    use std::mem::{offset_of, size_of};
+
+    let (size, perm, segsz, atime, dtime, ctime, cpid, lpid, nattch) = match abi {
+        cage::AbiDescriptor::Wasm32 => (
+            size_of::<WasmShmidDs>(),
+            offset_of!(WasmShmidDs, perm),
+            offset_of!(WasmShmidDs, size),
+            offset_of!(WasmShmidDs, atime),
+            offset_of!(WasmShmidDs, dtime),
+            offset_of!(WasmShmidDs, ctime),
+            offset_of!(WasmShmidDs, cpid),
+            offset_of!(WasmShmidDs, lpid),
+            offset_of!(WasmShmidDs, nattch),
+        ),
+        cage::AbiDescriptor::LinuxX86_64 => (
+            size_of::<libc::shmid_ds>(),
+            offset_of!(libc::shmid_ds, shm_perm),
+            offset_of!(libc::shmid_ds, shm_segsz),
+            offset_of!(libc::shmid_ds, shm_atime),
+            offset_of!(libc::shmid_ds, shm_dtime),
+            offset_of!(libc::shmid_ds, shm_ctime),
+            offset_of!(libc::shmid_ds, shm_cpid),
+            offset_of!(libc::shmid_ds, shm_lpid),
+            offset_of!(libc::shmid_ds, shm_nattch),
+        ),
+    };
+    let mut bytes = vec![0; size];
+    macro_rules! put {
+        ($offset:expr, $value:expr) => {{
+            let value = $value.to_le_bytes();
+            bytes[$offset..$offset + value.len()].copy_from_slice(&value);
+        }};
+    }
+    let p = &info.shm_perm;
+    put!(perm + offset_of!(IpcPermStruct, __key), p.__key);
+    put!(perm + offset_of!(IpcPermStruct, uid), p.uid);
+    put!(perm + offset_of!(IpcPermStruct, gid), p.gid);
+    put!(perm + offset_of!(IpcPermStruct, cuid), p.cuid);
+    put!(perm + offset_of!(IpcPermStruct, cgid), p.cgid);
+    put!(perm + offset_of!(IpcPermStruct, mode), u32::from(p.mode));
+    put!(perm + offset_of!(IpcPermStruct, __seq), p.__seq);
+    match abi {
+        cage::AbiDescriptor::Wasm32 => {
+            put!(segsz, info.shm_segsz);
+            put!(nattch, info.shm_nattch);
+        }
+        cage::AbiDescriptor::LinuxX86_64 => {
+            put!(segsz, u64::from(info.shm_segsz));
+            put!(nattch, u64::from(info.shm_nattch));
+        }
+    }
+    put!(atime, info.shm_atime as i64);
+    put!(dtime, info.shm_dtime as i64);
+    put!(ctime, info.shm_ctime as i64);
+    put!(cpid, info.shm_cpid);
+    put!(lpid, info.shm_lpid);
+    bytes
+}
+
 /// Linux reference: https://man7.org/linux/man-pages/man3/shmctl.3p.html
 ///
 /// It converts and validates the `shmid`, `cmd`, and optional `buf` arguments, enforces that unused
@@ -5562,8 +5749,6 @@ pub extern "C" fn shmctl_syscall(
 ) -> i64 {
     let shmid = sc_convert_sysarg_to_i32(shmid_arg, shmid_cageid, cageid);
     let cmd = sc_convert_sysarg_to_i32(cmd_arg, cmd_cageid, cageid);
-    let buf = sc_convert_addr_to_shmidstruct(buf_arg, buf_cageid, cageid).unwrap();
-
     // Validate unused args
     if !(sc_unusedarg(arg4, arg4_cageid)
         && sc_unusedarg(arg5, arg5_cageid)
@@ -5580,7 +5765,22 @@ pub extern "C" fn shmctl_syscall(
     if let Some(mut segment) = metadata.shmtable.get_mut(&shmid) {
         match cmd {
             IPC_STAT => {
-                *buf = segment.shminfo;
+                let info = segment.shminfo;
+                drop(segment);
+                let Some(runtime) = cage::cage_runtime(cageid) else {
+                    return syscall_error(Errno::ENODEV, "shmctl", "Cage runtime not registered") as i64;
+                };
+                let abi = match runtime.get_cage_abi(cageid) {
+                    Ok(abi) => abi,
+                    Err(error) => {
+                        eprintln!("shmctl: cannot determine cage {cageid} ABI: {error:?}");
+                        return syscall_error(Errno::EINVAL, "shmctl", "Unknown cage ABI") as i64;
+                    }
+                };
+                let bytes = shmid_stat_bytes(abi, &info);
+                if let Err(errno) = cage::memory::copy_to_cage(buf_cageid, buf_arg, &bytes) {
+                    return syscall_error(errno, "shmctl", "Cannot write segment metadata") as i64;
+                }
             }
             IPC_RMID => {
                 segment.rmid = true;

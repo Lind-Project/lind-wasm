@@ -5,14 +5,14 @@
 //! Keep these in sync with glibc's lind_syscall_num.h
 use super::fs_calls::{
     access_syscall, brk_syscall, chdir_syscall, chmod_syscall, chown_syscall,
-    clock_gettime_syscall, close_syscall, copy_file_range_syscall, dup2_syscall, dup3_syscall,
+    clock_gettime_syscall, close_syscall, copy_file_range_syscall, creat_syscall, dup2_syscall, dup3_syscall,
     dup_syscall, faccessat_syscall, fchdir_syscall, fchmod_syscall, fchmodat_syscall,
     fchownat_syscall, fcntl_syscall, fdatasync_syscall, flock_syscall, fstat_syscall,
     fstatat_syscall, fstatfs_syscall, fsync_syscall, ftruncate_syscall, futex_syscall,
     getcwd_syscall, getdents_syscall, getrandom_syscall, gettimeofday_syscall, ioctl_syscall, lchown_syscall,
     link_syscall, linkat_syscall, listxattr_syscall, lseek_syscall, lstat_syscall, madvise_syscall,
     mkdir_syscall,
-    mknod_syscall, mmap_syscall, mprotect_syscall, munmap_syscall, nanosleep_time64_syscall,
+    mknod_syscall, mknodat_syscall, mmap_syscall, mprotect_syscall, munmap_syscall, nanosleep_time64_syscall,
     open_syscall, openat_syscall, pipe2_syscall, pipe_syscall, pread_syscall, preadv_syscall,
     pwrite_syscall, pwritev_syscall, read_syscall, readlink_syscall, readlinkat_syscall,
     readv_syscall, rename_syscall, renameat2_syscall, renameat_syscall, rmdir_syscall,
@@ -26,7 +26,7 @@ use super::net_calls::{
     accept4_syscall, accept_syscall, bind_syscall, connect_syscall, epoll_create1_syscall,
     epoll_create_syscall, epoll_ctl_syscall, epoll_wait_syscall, gethostname_syscall,
     getpeername_syscall, getsockname_syscall, getsockopt_syscall, listen_syscall, poll_syscall,
-    ppoll_syscall, recvfrom_syscall, recvmsg_syscall, select_syscall, sendmsg_syscall,
+    ppoll_syscall, pselect6_syscall, recvfrom_syscall, recvmsg_syscall, select_syscall, sendmsg_syscall,
     sendto_syscall, setsockopt_syscall, shutdown_syscall, socket_syscall, socketpair_syscall,
 };
 use super::sys_calls::{
@@ -132,6 +132,7 @@ pub const SYSCALL_TABLE: &[(u64, RawCallFunc)] = &[
     (syscall_const::RENAME_SYSCALL as u64, rename_syscall),
     (syscall_const::MKDIR_SYSCALL as u64, mkdir_syscall),
     (syscall_const::RMDIR_SYSCALL as u64, rmdir_syscall),
+    (syscall_const::CREAT_SYSCALL as u64, creat_syscall),
     (syscall_const::LINK_SYSCALL as u64, link_syscall),
     (syscall_const::UNLINK_SYSCALL as u64, unlink_syscall),
     (syscall_const::SYMLINK_SYSCALL as u64, symlink_syscall),
@@ -177,6 +178,7 @@ pub const SYSCALL_TABLE: &[(u64, RawCallFunc)] = &[
     (syscall_const::EPOLL_WAIT_SYSCALL as u64, epoll_wait_syscall),
     (syscall_const::EPOLL_CTL_SYSCALL as u64, epoll_ctl_syscall),
     (syscall_const::OPENAT_SYSCALL as u64, openat_syscall),
+    (syscall_const::MKNODAT_SYSCALL as u64, mknodat_syscall),
     (syscall_const::FCHOWNAT_SYSCALL as u64, fchownat_syscall),
     (syscall_const::NEWFSTATAT_SYSCALL as u64, fstatat_syscall),
     (syscall_const::UNLINKAT_SYSCALL as u64, unlinkat_syscall),
@@ -187,6 +189,7 @@ pub const SYSCALL_TABLE: &[(u64, RawCallFunc)] = &[
     (syscall_const::FCHMODAT_SYSCALL as u64, fchmodat_syscall),
     (syscall_const::FACCESSAT_SYSCALL as u64, faccessat_syscall),
     (syscall_const::PPOLL_SYSCALL as u64, ppoll_syscall),
+    (syscall_const::PSELECT6_SYSCALL as u64, pselect6_syscall),
     (
         syscall_const::SYNC_FILE_RANGE_SYSCALL as u64,
         sync_file_range_syscall,

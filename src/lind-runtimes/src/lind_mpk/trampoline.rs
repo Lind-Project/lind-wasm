@@ -4,11 +4,14 @@ use crate::lind_mpk::RuntimeInfo::{
     mpk_running_cage,
 };
 use crate::lind_mpk::gs_fork;
+use crate::lind_mpk::lind_if::MpkRuntime;
+use lind_if::{CageId, HandlerReturn, LindError, LindHandlerCall, LindResult, LindRuntime};
 use std::arch::naked_asm;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
 use sysdefs::constants::lind_platform_const::{THREEI_CAGEID, UNUSED_ARG, UNUSED_ID};
-use threei::threei_const::{REGISTER_HANDLER_SYSCALL, RUNTIME_TYPE_MPK};
+use sysdefs::constants::Errno;
+use threei::threei_const::{GRATE_ERR, REGISTER_HANDLER_SYSCALL, RUNTIME_TYPE_MPK};
 
 const GS_CURRENT_CONTEXT_OFFSET: usize = offset_of!(MPKSupervisorCtxStack, current_context);
 pub const GS_OS_TID_OFFSET: usize = offset_of!(MPKSupervisorCtxStack, os_tid);
@@ -178,23 +181,40 @@ pub extern "C" fn grate_callback_trampoline(
     arg6: u64,
     arg6cageid: u64,
 ) -> i64 {
-    let gs_data = current_context_stack();
+    let call = LindHandlerCall::from_3i(in_grate_fn_ptr_u64, [
+        (arg1, arg1cageid),
+        (arg2, arg2cageid),
+        (arg3, arg3cageid),
+        (arg4, arg4cageid),
+        (arg5, arg5cageid),
+        (arg6, arg6cageid),
+    ]);
+    MpkRuntime.run_handler(cageid, &call).unwrap_or_else(|error| {
+        eprintln!("[lind-mpk] grate call in cage {cageid} failed: {error:?}");
+        GRATE_ERR
+    })
+}
+
+pub(super) fn run_handler(cageid: CageId, call: &LindHandlerCall) -> LindResult<HandlerReturn> {
+    let gs_data = current_ctx_stack.get();
+    if gs_data.is_null() {
+        return Err(LindError::Other(Errno::ESRCH));
+    }
     let current_context_index = unsafe { (*gs_data).current_context };
-    assert!(
-        current_context_index < LIND_MPK_MAX_CONTEXTS - 2,
-        "inner_grate_callback_trampoline: supervisor context stack is full"
-    );
+    if current_context_index >= LIND_MPK_MAX_CONTEXTS - 2 {
+        return Err(LindError::Other(Errno::EOVERFLOW));
+    }
     let switch_to_context_index = current_context_index + 1;
     let os_tid = unsafe { (*gs_data).os_tid as libc::pid_t };
     let (grate_stack, grate_fs_base, thread_gs_data, grate_pkru) = {
         let mpk_info = mpk_running_cage(cageid)
-            .expect("inner_grate_callback_trampoline: cage not found or not using MPK");
+            .ok_or(LindError::Other(Errno::ESRCH))?;
         let (image, thread_map) = mpk_info.running()
-            .expect("inner_grate_callback_trampoline: cage is not running");
+            .ok_or(LindError::Other(Errno::ESRCH))?;
         let threads = thread_map.read();
         let cage_thread = threads
             .get(&os_tid)
-            .expect("inner_grate_callback_trampoline: thread is not registered in cage");
+            .ok_or(LindError::Other(Errno::ESRCH))?;
         (
             cage_thread
                 .stack_addr
@@ -204,25 +224,11 @@ pub extern "C" fn grate_callback_trampoline(
             image.pkru,
         )
     };
-    assert!(
-        !thread_gs_data.is_null(),
-        "inner_grate_callback_trampoline: null GS context"
-    );
-    assert_eq!(
-        thread_gs_data, gs_data,
-        "inner_grate_callback_trampoline: thread context does not match current_ctx_stack"
-    );
-    current_ctx_stack.set(thread_gs_data);
-
-    //determine next stack.
-    //TODO: in case of reentry, a new frame on the grate stack needs to be used.
-    let next_stack = grate_stack;
-    assert!(
-        next_stack != 0,
-        "inner_grate_callback_trampoline: grate stack is not initialized"
-    );
+    if thread_gs_data != gs_data || grate_stack == 0 {
+        return Err(LindError::Other(Errno::EINVAL));
+    }
     unsafe {
-        (*gs_data).contexts[switch_to_context_index].rsp = (next_stack & !0xf) as u64;
+        (*gs_data).contexts[switch_to_context_index].rsp = (grate_stack & !0xf) as u64;
         (*gs_data).contexts[switch_to_context_index].cage_id = cageid;
         (*gs_data).contexts[switch_to_context_index].fs_base = grate_fs_base;
         (*gs_data).contexts[switch_to_context_index]
@@ -230,27 +236,26 @@ pub extern "C" fn grate_callback_trampoline(
             .pkru = grate_pkru as u64;
     }
 
-    let return_value = gs_fork::call_with_cage_gs(cageid, || unsafe {
+    let [a, b, c, d, e, f] = call.args;
+    Ok(gs_fork::call_with_cage_gs(cageid, || unsafe {
         inner_grate_callback_trampoline_asm(
             cageid,
-            arg1,
-            arg1cageid,
-            arg2,
-            arg2cageid,
-            arg3,
-            arg3cageid,
-            arg4,
-            arg4cageid,
-            arg5,
-            arg5cageid,
-            arg6,
-            arg6cageid,
-            in_grate_fn_ptr_u64,
+            a.value,
+            a.owner_cage_id,
+            b.value,
+            b.owner_cage_id,
+            c.value,
+            c.owner_cage_id,
+            d.value,
+            d.owner_cage_id,
+            e.value,
+            e.owner_cage_id,
+            f.value,
+            f.owner_cage_id,
+            call.handler,
             thread_gs_data,
         )
-    });
-
-    return_value
+    }))
 }
 
 #[unsafe(naked)]

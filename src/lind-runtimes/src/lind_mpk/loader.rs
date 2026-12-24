@@ -117,6 +117,28 @@ fn validate_elf_for_loader(path: &Path, elf: &Elf) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_exec_image(path: &Path) -> Result<()> {
+    let file_bytes = read_elf_image(path)?;
+    parse_elf_image(path, &file_bytes)
+        .and_then(|elf| {
+            validate_elf_for_loader(path, &elf)?;
+            // `map_elf_into_vmmap` needs a loadable segment.
+            if !elf.program_headers.iter().any(|ph| ph.p_type == PT_LOAD && ph.p_memsz > 0) {
+                bail!("no PT_LOAD segments found in {}", path.display());
+            }
+            Ok(())
+        })
+        .context(std::io::Error::from_raw_os_error(libc::ENOEXEC))
+}
+
+fn read_elf_image(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("failed to read ELF file {}", path.display()))
+}
+
+fn parse_elf_image<'a>(path: &Path, bytes: &'a [u8]) -> Result<Elf<'a>> {
+    Elf::parse(bytes).with_context(|| format!("failed to parse ELF {}", path.display()))
+}
+
 fn map_segment(
     vmmap: &mut Vmmap,
     file_bytes: &[u8],
@@ -229,10 +251,8 @@ fn map_segment(
 }
 
 fn map_elf_into_vmmap(vmmap: &mut Vmmap, path: &Path) -> Result<LoadedImage> {
-    let file_bytes = std::fs::read(path)
-        .with_context(|| format!("failed to read ELF file {}", path.display()))?;
-    let elf = Elf::parse(&file_bytes)
-        .with_context(|| format!("failed to parse ELF {}", path.display()))?;
+    let file_bytes = read_elf_image(path)?;
+    let elf = parse_elf_image(path, &file_bytes)?;
     validate_elf_for_loader(path, &elf)?;
 
     let mut min_vaddr_page = usize::MAX;

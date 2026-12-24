@@ -20,9 +20,10 @@ use sysdefs::constants::fs_const::MAP_RUNTIME;
 use sysdefs::constants::lind_platform_const::{MAX_CAGEID, get_stack_arena_base, unset_stack_arena_base};
 use typemap::datatype_conversion::sc_convert_ptr_to_host;
 use wasmtime_lind_multi_process::{
-    PreparedExec, THREAD_START_ID, clone_syscall, exec_apply, exit_thread, prepare_exec,
-    release_cage_contexts,
+    PreparedExec, THREAD_START_ID, clone_syscall, exec_apply, exec_release, exit_thread,
+    prepare_exec, release_cage_contexts,
 };
+use crate::image::ImageKind;
 
 /// Exec images loaded by `init_cage` until `apply_staging_cage` replaces the
 /// target's image with them.
@@ -101,8 +102,13 @@ impl LindRuntime for WasmRuntime {
         super::execute::init_runtime(args)
     }
 
-    fn belongs_to_runtime(&self, _exe_path: &str) -> LindResult<bool> {
-        unsupported()
+    fn belongs_to_runtime(&self, exe_path: &str) -> LindResult<bool> {
+        // Wasm handles interpreter scripts: `prepare_exec` resolves the
+        // interpreter named by the shebang.
+        Ok(matches!(
+            crate::image::classify(exe_path),
+            ImageKind::Wasm | ImageKind::CWasm | ImageKind::Script
+        ))
     }
 
     fn get_host_address(
@@ -183,6 +189,11 @@ impl LindRuntime for WasmRuntime {
         target_cage_id: CageId,
         commit: lind_if::ExecCommit,
     ) -> LindResult<()> {
+        match threei::get_cage_runtime(target_cage_id) {
+            Some(threei::threei_const::RUNTIME_TYPE_WASMTIME) => {}
+            Some(_) => return Err(LindError::Other(Errno::ENOSYS)),
+            None => return Err(LindError::Other(Errno::ESRCH)),
+        }
         let staged = STAGED_EXECS
             .take(staging_id)
             .ok_or(LindError::Other(Errno::EINVAL))?;
@@ -198,6 +209,36 @@ impl LindRuntime for WasmRuntime {
             target_cage_id,
             staged.image,
             commit,
+        );
+        if ret < 0 {
+            return Err(LindError::from_errno_return(ret));
+        }
+        Ok(())
+    }
+
+    fn release_exec_image(
+        &self,
+        cage_id: CageId,
+        thread_id: ThreadId,
+        handoff: lind_if::ExecHandoff,
+    ) -> LindResult<()> {
+        if threei::get_cage_runtime(cage_id) != Some(threei::threei_const::RUNTIME_TYPE_WASMTIME) {
+            return Err(LindError::Other(Errno::ESRCH));
+        }
+        // The initial-image entry is dropped before Core starts the next
+        // runtime, so a later Wasm image can reserve this cage again.
+        let handoff: lind_if::ExecHandoff = Box::new(move |thread_id| {
+            if let Err(error) = WasmRuntime.terminate_cage(cage_id) {
+                eprintln!("[lind-wasm] cage {cage_id} release for exec failed: {error:?}");
+            }
+            handoff(thread_id)
+        });
+        // Starts an Asyncify unwind of the calling thread; the release and
+        // the handoff run once it finished (`LindCtx::release_exec`).
+        let ret = exec_release::<super::host::HostCtx, super::WasmConfig>(
+            cage_id,
+            thread_id as u64,
+            handoff,
         );
         if ret < 0 {
             return Err(LindError::from_errno_return(ret));
@@ -444,8 +485,8 @@ impl LindRuntime for WasmRuntime {
         signal::notify_epoch_thread(cage_id, thread_id)
     }
 
-    fn run_handler(&self, _cage_id: CageId, _call: &LindHandlerCall) -> LindResult<HandlerReturn> {
-        unsupported()
+    fn run_handler(&self, cage_id: CageId, call: &LindHandlerCall) -> LindResult<HandlerReturn> {
+        super::trampoline::run_handler(cage_id, call)
     }
 
     fn do_mmap(

@@ -3,7 +3,7 @@ use fdtables;
 use lazy_static::lazy_static;
 use libc::*;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::{mem, ptr};
 use sysdefs::constants::err_const::{get_errno, handle_errno, syscall_error, Errno};
 use sysdefs::constants::lind_platform_const::{UNUSED_ARG, UNUSED_ID};
@@ -13,6 +13,57 @@ use sysdefs::data::net_struct::SockAddr;
 use typemap::cage_helpers::convert_fd_to_host;
 use typemap::datatype_conversion::*;
 use typemap::network_helpers::{convert_host_sockaddr, convert_sockpair, copy_out_sockaddr};
+
+const WAIT_CHUNK: Duration = Duration::from_millis(100);
+
+fn read_wait_timespec(cageid: u64, address: u64) -> Result<Option<Duration>, Errno> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let mut bytes = [0u8; 16];
+    cage::memory::copy_from_cage(cageid, address, &mut bytes)?;
+    let seconds = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
+    let nanos = i64::from_ne_bytes(bytes[8..].try_into().unwrap());
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(Some(Duration::new(seconds as u64, nanos as u32)))
+}
+
+fn read_wait_mask(cageid: u64, address: u64, size: u64) -> Result<Option<u64>, Errno> {
+    if address == 0 {
+        return Ok(None);
+    }
+    if size != std::mem::size_of::<u64>() as u64 {
+        return Err(Errno::EINVAL);
+    }
+    let mut bytes = [0u8; 8];
+    cage::memory::copy_from_cage(cageid, address, &mut bytes)?;
+    Ok(Some(u64::from_ne_bytes(bytes)))
+}
+
+fn with_wait_mask(cageid: u64, mask: Option<u64>, wait: impl FnOnce() -> i64) -> i64 {
+    if let Some(mask) = mask {
+        if let Err(errno) = cage::begin_masked_wait(cageid, mask) {
+            return syscall_error(errno, "wait", "Cannot install signal mask") as i64;
+        }
+    }
+    let result = wait();
+    if mask.is_some() {
+        cage::finish_masked_wait(cageid, result == -(libc::EINTR as i64));
+    }
+    result
+}
+
+fn wait_chunk(timeout: Option<Duration>, start: std::time::Instant) -> libc::timespec {
+    let duration = timeout
+        .map(|timeout| timeout.saturating_sub(start.elapsed()).min(WAIT_CHUNK))
+        .unwrap_or(WAIT_CHUNK);
+    libc::timespec {
+        tv_sec: duration.as_secs() as libc::time_t,
+        tv_nsec: duration.subsec_nanos() as libc::c_long,
+    }
+}
 
 /// `epoll_ctl` handles registering, modifying, and removing the watch set, while `epoll_wait`
 /// simply gathers ready events based on what's already registered and writes them back to the
@@ -31,18 +82,8 @@ lazy_static! {
 ///
 /// Linux `poll()` syscall waits for one of a set of file descriptors to become ready to perform I/O.
 ///
-/// ## Implementation Approach:
-///
-/// 1. **Early Validation**: Check `nfds` limits and null pointers before expensive operations
-/// 2. **FD Classification**: Use `fdtables::convert_virtualfds_for_poll()` to separate kernel-backed FDs from invalid ones
-/// 3. **Batch Processing**:
-///    - Invalid FDs → mark as `POLLNVAL` immediately
-///    - Kernel FDs → collect into array for single `libc::poll()` call
-///    - Virtual FDs → ignored (we only handle FDs with underlying kernel FDs)
-/// 4. **Result Conversion**: Convert kernel poll results back to virtual FDs using fdtables mapping
-/// 5. **Update User Array**: Use O(1) lookups to update original user array with results
-///
-/// This maintains POSIX poll semantics while handling Lind's FD virtualization efficiently.
+/// Translates virtual descriptors to kernel descriptors, marking invalid
+/// descriptors with `POLLNVAL`, and maps results back to the input array.
 ///
 /// ## Arguments:
 ///     - cageid: current cage identifier.
@@ -85,170 +126,111 @@ pub extern "C" fn poll_syscall(
         return (syscall_error(Errno::EINVAL, "poll_syscall", "Too many file descriptors")) as i64;
     }
 
-    if nfds_arg == 0 {
-        return 0; // No FDs to poll
-    }
-
     // Convert arguments after validation
-    let nfds = sc_convert_sysarg_to_usize(nfds_arg, nfds_cageid, cageid);
     let original_timeout = sc_convert_sysarg_to_i32(timeout_arg, timeout_cageid, cageid);
+    let timeout = (original_timeout >= 0)
+        .then(|| Duration::from_millis(original_timeout as u64));
+    poll_impl(cageid, fds_arg, fds_cageid, nfds_arg, nfds_cageid, timeout)
+}
 
-    // Convert pollfd array from user space
-    let fds_ptr = sc_convert_buf(fds_arg, fds_cageid, cageid) as *mut libc::pollfd;
-
-    // Create safe slice for pollfd array
-    let fds_slice = unsafe { std::slice::from_raw_parts_mut(fds_ptr, nfds) };
-
-    // Build index maps for O(1) lookups - avoid O(N²) performance
-    let mut vfd_to_index: HashMap<i32, usize> = HashMap::new();
-    let mut vfd_to_events: HashMap<i32, i16> = HashMap::new();
-
-    // Clear all revents initially and build lookup maps
-    for i in 0..nfds {
-        fds_slice[i].revents = 0;
-
-        // Build index mapping for O(1) result updates later
-        vfd_to_index.insert(fds_slice[i].fd, i);
-        vfd_to_events.insert(fds_slice[i].fd, fds_slice[i].events);
+fn poll_impl(
+    cageid: u64,
+    fds_arg: u64,
+    fds_cageid: u64,
+    nfds_arg: u64,
+    nfds_cageid: u64,
+    timeout: Option<Duration>,
+) -> i64 {
+    if nfds_arg > fdtables::FD_PER_PROCESS_MAX {
+        return syscall_error(Errno::EINVAL, "poll", "Too many file descriptors") as i64;
     }
-
-    // Extract virtual fds from pollfd array - let fdtables handle invalid FDs
-    let mut virtual_fds = HashSet::new();
-
-    for i in 0..nfds {
-        if fds_slice[i].fd >= 0 {
-            virtual_fds.insert(fds_slice[i].fd as u64);
+    let nfds = sc_convert_sysarg_to_usize(nfds_arg, nfds_cageid, cageid);
+    let mut bytes = vec![0u8; nfds * std::mem::size_of::<libc::pollfd>()];
+    if !bytes.is_empty() {
+        if let Err(errno) = cage::memory::copy_from_cage(fds_cageid, fds_arg, &mut bytes) {
+            return syscall_error(errno, "poll", "Cannot read descriptors") as i64;
         }
     }
-
-    // If no FDs to process, return immediately
-    if virtual_fds.is_empty() {
-        return 0;
-    }
-
-    // Convert virtual fds to kernel fds by fdkind using fdtables API
-    let (poll_data_by_fdkind, fdtables_mapping_table) =
-        fdtables::convert_virtualfds_for_poll(cageid, virtual_fds);
-
-    // Process kernel-backed FDs and handle invalid FDs
+    let fd_offset = mem::offset_of!(libc::pollfd, fd);
+    let events_offset = mem::offset_of!(libc::pollfd, events);
+    let revents_offset = mem::offset_of!(libc::pollfd, revents);
+    let entry_size = mem::size_of::<libc::pollfd>();
+    let mut entries: Vec<libc::pollfd> = bytes.chunks_exact(entry_size).map(|entry| libc::pollfd {
+        fd: i32::from_ne_bytes(entry[fd_offset..fd_offset + size_of::<i32>()].try_into().unwrap()),
+        events: i16::from_ne_bytes(entry[events_offset..events_offset + size_of::<i16>()].try_into().unwrap()),
+        revents: 0,
+    }).collect();
     let mut all_kernel_pollfds: Vec<libc::pollfd> = Vec::new();
-    let mut kernel_to_vfd_mapping: HashMap<usize, u64> = HashMap::new();
+    let mut indices = Vec::new();
     let mut total_ready = 0i64;
-
-    for (fdkind, fd_set) in poll_data_by_fdkind {
-        match fdkind {
-            FDKIND_KERNEL => {
-                // Collect all kernel FDs for polling
-                for (vfd, fdentry) in fd_set {
-                    // Use O(1) lookup to find original events for this virtual fd
-                    let events = *vfd_to_events.get(&(vfd as i32)).unwrap_or(&0);
-
-                    let kernel_index = all_kernel_pollfds.len();
-                    kernel_to_vfd_mapping.insert(kernel_index, vfd);
-
-                    all_kernel_pollfds.push(libc::pollfd {
-                        fd: fdentry.underfd as i32,
-                        events,
-                        revents: 0,
-                    });
-                }
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if entry.fd < 0 {
+            continue;
+        }
+        match fdtables::translate_virtual_fd(cageid, entry.fd as u64) {
+            Ok(fdentry) if fdentry.fdkind == FDKIND_KERNEL => {
+                indices.push(index);
+                all_kernel_pollfds.push(libc::pollfd {
+                    fd: fdentry.underfd as i32,
+                    events: entry.events,
+                    revents: 0,
+                });
             }
-            fdtables::FDT_INVALID_FD => {
-                // Handle invalid FDs immediately - fdtables has already identified them
-                for (vfd, _fdentry) in fd_set {
-                    if let Some(&array_index) = vfd_to_index.get(&(vfd as i32)) {
-                        fds_slice[array_index].revents = libc::POLLNVAL as i16;
-                        total_ready += 1;
-                    }
-                }
-            }
-            _ => {
-                // Handle non-kernel FDs
-                return (syscall_error(Errno::EBADFD, "poll_syscall", "Invalid fdkind")) as i64;
+            Ok(_) => return syscall_error(Errno::EBADFD, "poll", "Invalid fdkind") as i64,
+            Err(_) => {
+                entry.revents = libc::POLLNVAL;
+                total_ready += 1;
             }
         }
     }
-
-    // Poll all kernel-backed fds with timeout/signal checking loop
-    if !all_kernel_pollfds.is_empty() {
-        let start_time = starttimer();
-        // Keep track of total duration for our exit check in the poll loop
-        let (duration, chunk_timeout) = timeout_setup_ms(original_timeout);
-
-        let ret;
-        loop {
-            let current_chunk_timeout = if duration == Duration::MAX {
-                chunk_timeout
-            } else {
-                std::cmp::min(
-                    chunk_timeout as u128,
-                    duration.saturating_sub(readtimer(start_time)).as_millis(),
-                ) as i32
-            };
-
-            let poll_ret = unsafe {
-                libc::poll(
-                    all_kernel_pollfds.as_mut_ptr(),
-                    all_kernel_pollfds.len() as libc::nfds_t,
-                    current_chunk_timeout,
-                )
-            };
-
-            if poll_ret < 0 {
-                let errno = get_errno();
-                return (handle_errno(errno, "poll_syscall")) as i64;
-            }
-
-            // Check for ready FDs or time elapsed is greater than the total duration of the timeout
-            if poll_ret > 0 || readtimer(start_time) >= duration {
-                ret = poll_ret;
-                break;
-            }
-
-            // Check for signals that may have interrupted the select operation
-            // This implements POSIX signal semantics where poll() should return EINTR
-            // if interrupted by a signal before any file descriptors become ready or timeout occurs.
-            // The signal checking happens in the retry loop to ensure we don't block indefinitely
-            if signal_check_trigger(cageid) {
-                return (syscall_error(Errno::EINTR, "poll_syscall", "interrupted")) as i64;
-            }
+    let start = starttimer();
+    loop {
+        if signal_check_trigger(cageid) {
+            return syscall_error(Errno::EINTR, "poll", "interrupted") as i64;
         }
-
-        // Convert kernel results back to virtual fds using fdtables helper
-        for (kernel_index, kernel_pollfd) in all_kernel_pollfds.iter().enumerate() {
-            if kernel_pollfd.revents != 0 {
-                if let Some(&_virtual_fd) = kernel_to_vfd_mapping.get(&kernel_index) {
-                    // Use fdtables helper to convert kernel fd back to virtual fd
-                    if let Some(converted_vfd) = fdtables::convert_poll_result_back_to_virtual(
-                        FDKIND_KERNEL,
-                        kernel_pollfd.fd as u64,
-                        &fdtables_mapping_table,
-                    ) {
-                        // Use O(1) lookup to update original user array
-                        if let Some(&array_index) = vfd_to_index.get(&(converted_vfd as i32)) {
-                            fds_slice[array_index].revents = kernel_pollfd.revents;
-                            total_ready += 1;
-                        }
-                    }
-                }
+        let chunk = wait_chunk(if total_ready > 0 { Some(Duration::ZERO) } else { timeout }, start);
+        let ret = unsafe {
+            libc::ppoll(all_kernel_pollfds.as_mut_ptr(), all_kernel_pollfds.len() as libc::nfds_t,
+                        &chunk, std::ptr::null())
+        };
+        if ret < 0 {
+            let errno = get_errno();
+            if errno == libc::EINTR && !signal_check_trigger(cageid) {
+                continue;
             }
+            return handle_errno(errno, "poll") as i64;
+        }
+        if ret > 0 || total_ready > 0 || timeout.is_some_and(|duration| start.elapsed() >= duration) {
+            break;
         }
     }
-
+    for (entry, index) in all_kernel_pollfds.iter().zip(indices) {
+        if entry.revents != 0 {
+            entries[index].revents = entry.revents;
+            total_ready += 1;
+        }
+    }
+    for (entry, dest) in entries.iter().zip(bytes.chunks_exact_mut(entry_size)) {
+        dest[revents_offset..revents_offset + size_of::<i16>()]
+            .copy_from_slice(&entry.revents.to_ne_bytes());
+    }
+    if !bytes.is_empty() {
+        if let Err(errno) = cage::memory::copy_to_cage(fds_cageid, fds_arg, &bytes) {
+            return syscall_error(errno, "poll", "Cannot write descriptors") as i64;
+        }
+    }
     total_ready
 }
 
 /// Reference to Linux: https://man7.org/linux/man-pages/man2/ppoll.2.html
 ///
-/// `ppoll` is like `poll` but atomically sets the signal mask during the wait.
-/// This implementation swaps the cage's signal mask before polling and restores
-/// it afterwards. The timeout is already converted to milliseconds by the glibc
-/// wrapper.
+/// `ppoll` temporarily applies a signal mask during the wait. Wasm glibc
+/// passes milliseconds, while the native Linux ABI passes a timespec pointer.
 ///
 /// ## Arguments:
 ///     - fds_arg: pointer to array of pollfd structs
 ///     - nfds_arg: number of pollfd entries
-///     - timeout_arg: timeout in milliseconds (-1 = block indefinitely)
+///     - timeout_arg: native timespec pointer or Wasm timeout in milliseconds
 ///     - sigmask_arg: pointer to sigset_t to apply during poll, or 0 for NULL
 ///
 /// ## Returns:
@@ -268,63 +250,54 @@ pub extern "C" fn ppoll_syscall(
     arg6: u64,
     arg6_cageid: u64,
 ) -> i64 {
-    if !(sc_unusedarg(arg5, arg5_cageid) && sc_unusedarg(arg6, arg6_cageid)) {
-        panic!(
-            "{}: unused arguments contain unexpected values -- security violation",
-            "ppoll_syscall"
-        );
+    if !sc_unusedarg(arg6, arg6_cageid) {
+        return syscall_error(Errno::EINVAL, "ppoll", "Unexpected sixth argument") as i64;
     }
-
-    let cage = get_cage(cageid).unwrap();
-    let mut saved: Option<(u64, u64)> = None; // (old_mask, ppoll_mask)
-
-    // If sigmask is provided, atomically swap the signal mask
-    if sigmask_arg != 0 {
-        let sigmask_ptr = sc_convert_buf(sigmask_arg, sigmask_cageid, cageid) as *const u64;
-        let ppoll_mask = unsafe { *sigmask_ptr };
-        let old_mask = cage.sigset.load(std::sync::atomic::Ordering::Relaxed);
-        cage.sigset
-            .store(ppoll_mask, std::sync::atomic::Ordering::Relaxed);
-        saved = Some((old_mask, ppoll_mask));
-    }
-
-    // Call poll with the same args (fds, nfds, timeout)
-    let result = poll_syscall(
-        cageid,
-        fds_arg,
-        fds_cageid,
-        nfds_arg,
-        nfds_cageid,
-        timeout_arg,
-        timeout_cageid,
-        UNUSED_ARG,
-        UNUSED_ID,
-        UNUSED_ARG,
-        UNUSED_ID,
-        UNUSED_ARG,
-        UNUSED_ID,
-    );
-
-    // Restore the original signal mask
-    if let Some((old_mask, ppoll_mask)) = saved {
-        cage.sigset
-            .store(old_mask, std::sync::atomic::Ordering::Relaxed);
-
-        // Check if any signals that were blocked during ppoll are now
-        // unblocked after restoring the original mask
-        let newly_unblocked = ppoll_mask & !old_mask;
-        if newly_unblocked != 0 {
-            let has_unblocked_pending = cage
-                .pending_signals
-                .read()
-                .iter()
-                .any(|signo| (newly_unblocked & cage::convert_signal_mask(*signo)) != 0);
-            if has_unblocked_pending {
-                cage::lind_notify_signal(cageid);
+    let Some(runtime) = cage::cage_runtime(cageid) else {
+        return syscall_error(Errno::ENODEV, "ppoll", "Cage runtime not registered") as i64;
+    };
+    let abi = match runtime.get_cage_abi(cageid) {
+        Ok(abi) => abi,
+        Err(error) => {
+            eprintln!("ppoll: cannot determine cage {cageid} ABI: {error:?}");
+            return syscall_error(Errno::EINVAL, "ppoll", "Unknown cage ABI") as i64;
+        }
+    };
+    let (timeout, mask_size) = match abi {
+        cage::AbiDescriptor::LinuxX86_64 => {
+            let timeout = match read_wait_timespec(timeout_cageid, timeout_arg) {
+                Ok(timeout) => timeout,
+                Err(errno) => return syscall_error(errno, "ppoll", "Invalid timeout") as i64,
+            };
+            (timeout, arg5)
+        }
+        cage::AbiDescriptor::Wasm32 => {
+            if !sc_unusedarg(arg5, arg5_cageid) {
+                return syscall_error(Errno::EINVAL, "ppoll", "Unexpected fifth argument") as i64;
+            }
+            let millis = sc_convert_sysarg_to_i32(timeout_arg, timeout_cageid, cageid);
+            ((millis >= 0).then(|| Duration::from_millis(millis as u64)), 8)
+        }
+    };
+    let mask = match read_wait_mask(sigmask_cageid, sigmask_arg, mask_size) {
+        Ok(mask) => mask,
+        Err(errno) => return syscall_error(errno, "ppoll", "Invalid signal mask") as i64,
+    };
+    let start = starttimer();
+    let result = with_wait_mask(cageid, mask, || {
+        poll_impl(cageid, fds_arg, fds_cageid, nfds_arg, nfds_cageid, timeout)
+    });
+    if abi == cage::AbiDescriptor::LinuxX86_64 {
+        if let Some(timeout) = timeout {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&(remaining.as_secs() as i64).to_ne_bytes());
+            bytes[8..].copy_from_slice(&(remaining.subsec_nanos() as i64).to_ne_bytes());
+            if let Err(errno) = cage::memory::copy_to_cage(timeout_cageid, timeout_arg, &bytes) {
+                return syscall_error(errno, "ppoll", "Cannot write remaining timeout") as i64;
             }
         }
     }
-
     result
 }
 
@@ -332,15 +305,8 @@ pub extern "C" fn ppoll_syscall(
 ///
 /// Linux `select()` syscall waits for one of a set of file descriptors to become ready to perform I/O.
 ///
-/// ## Implementation Approach:
-///
-/// The design logic for select is first to categorize the file descriptors (fds) received from the user based on FDKIND.
-/// Specifically, kernel fds are passed to the underlying libc select, while impipe and imsock fds would be processed by the
-/// in-memory system. Afterward, the results are combined and consolidated accordingly.
-///
-/// TODO: Implement in-memory FD support for select syscall
-/// (Note: Currently, only kernel fds are supported. The implementation for in-memory pipes is commented out and will require
-/// further integration and testing once in-memory pipe support is added.)
+/// Virtual descriptors are translated to kernel descriptors before waiting,
+/// then ready bits are mapped back. Only kernel-backed descriptors are supported.
 ///
 /// select() will return:
 ///     - the total number of bits that are set in readfds, writefds, errorfds
@@ -386,229 +352,223 @@ pub extern "C" fn select_syscall(
         return (syscall_error(Errno::EFAULT, "select_syscall", "Invalid Cage ID")) as i64;
     }
 
-    // Convert arguments
+    let timeout = if timeout_arg == 0 {
+        None
+    } else {
+        let mut bytes = [0u8; 16];
+        if let Err(errno) = cage::memory::copy_from_cage(timeout_cageid, timeout_arg, &mut bytes) {
+            return syscall_error(errno, "select", "Invalid timeout") as i64;
+        }
+        let seconds = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        let micros = i64::from_ne_bytes(bytes[8..].try_into().unwrap());
+        if seconds < 0 || !(0..1_000_000).contains(&micros) {
+            return syscall_error(Errno::EINVAL, "select", "Invalid timeout") as i64;
+        }
+        Some(Duration::new(seconds as u64, micros as u32 * 1000))
+    };
+    select_impl(cageid, nfds_arg, nfds_cageid, readfds_arg, readfds_cageid,
+                writefds_arg, writefds_cageid, exceptfds_arg, exceptfds_cageid, timeout)
+}
+
+/// Linux x86-64 pselect6: the sixth argument points to {sigmask, sigsetsize}.
+pub extern "C" fn pselect6_syscall(
+    cageid: u64,
+    nfds: u64,
+    nfds_cageid: u64,
+    readfds: u64,
+    readfds_cageid: u64,
+    writefds: u64,
+    writefds_cageid: u64,
+    exceptfds: u64,
+    exceptfds_cageid: u64,
+    timeout_arg: u64,
+    timeout_cageid: u64,
+    sigdata_arg: u64,
+    sigdata_cageid: u64,
+) -> i64 {
+    let Some(runtime) = cage::cage_runtime(cageid) else {
+        return syscall_error(Errno::ENODEV, "pselect6", "Cage runtime not registered") as i64;
+    };
+    match runtime.get_cage_abi(cageid) {
+        Ok(cage::AbiDescriptor::LinuxX86_64) => {}
+        Ok(cage::AbiDescriptor::Wasm32) => {
+            return syscall_error(Errno::ENOSYS, "pselect6", "Unsupported ABI") as i64;
+        }
+        Err(error) => {
+            eprintln!("pselect6: cannot determine cage {cageid} ABI: {error:?}");
+            return syscall_error(Errno::EINVAL, "pselect6", "Unknown cage ABI") as i64;
+        }
+    }
+    let timeout = match read_wait_timespec(timeout_cageid, timeout_arg) {
+        Ok(timeout) => timeout,
+        Err(errno) => return syscall_error(errno, "pselect6", "Invalid timeout") as i64,
+    };
+    let mask = if sigdata_arg == 0 {
+        None
+    } else {
+        let mut data = [0u8; 16];
+        if let Err(errno) = cage::memory::copy_from_cage(sigdata_cageid, sigdata_arg, &mut data) {
+            return syscall_error(errno, "pselect6", "Invalid signal mask argument") as i64;
+        }
+        let address = u64::from_ne_bytes(data[..8].try_into().unwrap());
+        let size = u64::from_ne_bytes(data[8..].try_into().unwrap());
+        match read_wait_mask(sigdata_cageid, address, size) {
+            Ok(mask) => mask,
+            Err(errno) => return syscall_error(errno, "pselect6", "Invalid signal mask") as i64,
+        }
+    };
+    let start = starttimer();
+    let result = with_wait_mask(cageid, mask, || {
+        select_impl(cageid, nfds, nfds_cageid, readfds, readfds_cageid, writefds,
+                    writefds_cageid, exceptfds, exceptfds_cageid, timeout)
+    });
+    if let Some(timeout) = timeout {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&(remaining.as_secs() as i64).to_ne_bytes());
+        bytes[8..].copy_from_slice(&(remaining.subsec_nanos() as i64).to_ne_bytes());
+        if let Err(errno) = cage::memory::copy_to_cage(timeout_cageid, timeout_arg, &bytes) {
+            return syscall_error(errno, "pselect6", "Cannot write remaining timeout") as i64;
+        }
+    }
+    result
+}
+
+fn select_impl(
+    cageid: u64,
+    nfds_arg: u64,
+    nfds_cageid: u64,
+    readfds_arg: u64,
+    readfds_cageid: u64,
+    writefds_arg: u64,
+    writefds_cageid: u64,
+    exceptfds_arg: u64,
+    exceptfds_cageid: u64,
+    timeout: Option<Duration>,
+) -> i64 {
     let nfds = sc_convert_sysarg_to_i32(nfds_arg, nfds_cageid, cageid);
-
-    // Convert fd_set pointers - they can be null
-    let readfds_ptr = if readfds_arg != 0 {
-        Some(sc_convert_buf(readfds_arg, readfds_cageid, cageid) as *mut libc::fd_set)
-    } else {
-        None
+    if nfds < 0 || nfds as usize > libc::FD_SETSIZE {
+        return syscall_error(Errno::EINVAL, "select", "Invalid descriptor count") as i64;
+    }
+    let set_len = (nfds as usize).div_ceil(64) * 8;
+    let read_set = |addr, owner| -> Result<Option<libc::fd_set>, Errno> {
+        if addr == 0 {
+            return Ok(None);
+        }
+        let mut set: libc::fd_set = unsafe { std::mem::zeroed() };
+        if set_len != 0 {
+            let bytes = unsafe { std::slice::from_raw_parts_mut((&mut set as *mut libc::fd_set).cast(), set_len) };
+            cage::memory::copy_from_cage(owner, addr, bytes)?;
+        }
+        Ok(Some(set))
+    };
+    let readfds = match read_set(readfds_arg, readfds_cageid) {
+        Ok(set) => set,
+        Err(errno) => return syscall_error(errno, "select", "Invalid read set") as i64,
+    };
+    let writefds = match read_set(writefds_arg, writefds_cageid) {
+        Ok(set) => set,
+        Err(errno) => return syscall_error(errno, "select", "Invalid write set") as i64,
+    };
+    let exceptfds = match read_set(exceptfds_arg, exceptfds_cageid) {
+        Ok(set) => set,
+        Err(errno) => return syscall_error(errno, "select", "Invalid exception set") as i64,
     };
 
-    let writefds_ptr = if writefds_arg != 0 {
-        Some(sc_convert_buf(writefds_arg, writefds_cageid, cageid) as *mut libc::fd_set)
-    } else {
-        None
-    };
-
-    let exceptfds_ptr = if exceptfds_arg != 0 {
-        Some(sc_convert_buf(exceptfds_arg, exceptfds_cageid, cageid) as *mut libc::fd_set)
-    } else {
-        None
-    };
-
-    // Convert timeout pointer - can be null
-    let timeout_ptr = if timeout_arg != 0 {
-        Some(sc_convert_buf(timeout_arg, timeout_cageid, cageid) as *mut libc::timeval)
-    } else {
-        None
-    };
-
-    // Create fdkindset for fdtables processing
-    let mut fdkindset = HashSet::new();
-    fdkindset.insert(FDKIND_KERNEL);
-
-    // Prepare bitmasks for select using fdtables
-    let (selectbittables, _unparsedtables, mappingtable) =
-        match fdtables::prepare_bitmasks_for_select(
-            cageid,
-            nfds as u64,
-            readfds_ptr.map(|ptr| unsafe { *ptr }),
-            writefds_ptr.map(|ptr| unsafe { *ptr }),
-            exceptfds_ptr.map(|ptr| unsafe { *ptr }),
-            &fdkindset,
-        ) {
-            Ok(result) => result,
-            Err(_) => {
-                return (syscall_error(
-                    Errno::EINVAL,
-                    "select_syscall",
-                    "Failed to prepare bitmasks",
-                )) as i64
+    let input = [readfds, writefds, exceptfds];
+    let mut host_sets: [libc::fd_set; 3] = std::array::from_fn(|_| fdtables::_init_fd_set());
+    let mut mapped = Vec::new();
+    let mut host_nfds = 0;
+    for vfd in 0..nfds {
+        let requested: [bool; 3] = std::array::from_fn(|index| {
+            input[index].as_ref().is_some_and(|set| unsafe { libc::FD_ISSET(vfd, set) })
+        });
+        if !requested.iter().any(|requested| *requested) {
+            continue;
+        }
+        let entry = match fdtables::translate_virtual_fd(cageid, vfd as u64) {
+            Ok(entry) => entry,
+            Err(_) => return syscall_error(Errno::EBADF, "select", "Invalid descriptor") as i64,
+        };
+        if entry.fdkind != FDKIND_KERNEL || entry.underfd >= libc::FD_SETSIZE as u64 {
+            return syscall_error(Errno::EINVAL, "select", "Unsupported descriptor") as i64;
+        }
+        let hostfd = entry.underfd as i32;
+        host_nfds = host_nfds.max(hostfd + 1);
+        for index in 0..3 {
+            if requested[index] {
+                unsafe { libc::FD_SET(hostfd, &mut host_sets[index]) };
             }
-        };
-
-    // Extract kernel fd_sets from selectbittables
-    // In select, each fd_set is allowed to contain empty values, as it's possible for the user to input a mixture of pure
-    // virtual_fds and those with underlying real file descriptors. This means we need to check each fd_set separately to
-    // handle both types of descriptors properly. The goal here is to ensure that each fd_set (read, write, error) is correctly
-    // initialized. To handle cases where selectbittables does not contain an entry at the expected index or where it doesn't
-    // include a FDKIND_KERNEL entry, the code assigns a default value with an initialized fd_set and an nfd of 0.
-    let (readnfd, mut real_readfds) = selectbittables
-        .get(0)
-        .and_then(|table| table.get(&FDKIND_KERNEL).cloned())
-        .unwrap_or((0, fdtables::_init_fd_set()));
-    let (writenfd, mut real_writefds) = selectbittables
-        .get(1)
-        .and_then(|table| table.get(&FDKIND_KERNEL).cloned())
-        .unwrap_or((0, fdtables::_init_fd_set()));
-    let (errornfd, mut real_errorfds) = selectbittables
-        .get(2)
-        .and_then(|table| table.get(&FDKIND_KERNEL).cloned())
-        .unwrap_or((0, fdtables::_init_fd_set()));
-
-    let realnewnfds = readnfd.max(writenfd).max(errornfd);
-
-    // Convert timeval pointer to milliseconds for consistency with poll/epoll_wait timeout handling
-    // select takes a timeval* (tv_sec + tv_usec), but poll/epoll_wait use integer milliseconds
-    let timeout_ms = if let Some(timeout_ptr) = timeout_ptr {
-        let t = unsafe { *timeout_ptr };
-        (t.tv_sec as i32 * 1000) + (t.tv_usec as i32 / 1000)
-    } else {
-        -1 // No timeout (infinite)
-    };
-
-    // Always use zero timeout for instant return from select - libc select requires timeval struct format
-    let _zero_timeout = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-
+        }
+        mapped.push((vfd, hostfd, requested));
+    }
     let start_time = starttimer();
-    // Keep track of total timeout duration for exit handling later
-    let (duration, chunk_timeout) = timeout_setup_ms(timeout_ms);
-    // Convert chunk_timeout (ms) to timeval for select
-
-    let mut ret;
-    loop {
-        let mut tmp_readfds = real_readfds.clone();
-        let mut tmp_writefds = real_writefds.clone();
-        let mut tmp_errorfds = real_errorfds.clone();
-
-        let current_chunk_ms = if duration == Duration::MAX {
-            chunk_timeout
-        } else {
-            std::cmp::min(
-                chunk_timeout as u128,
-                duration.saturating_sub(readtimer(start_time)).as_millis(),
-            ) as i32
-        };
-
-        let mut current_timeout = libc::timeval {
-            tv_sec: 0,
-            tv_usec: (current_chunk_ms as i64) * 1000,
-        };
-
-        // Call libc select with proper null handling
-        // nfds should be the highest-numbered file descriptor + 1
-        ret = unsafe {
-            libc::select(
-                (realnewnfds + 1) as i32,
-                if readfds_ptr.is_some() {
+    let ready_sets = loop {
+        if signal_check_trigger(cageid) {
+            return syscall_error(Errno::EINTR, "select", "interrupted") as i64;
+        }
+        let mut tmp_readfds = host_sets[0];
+        let mut tmp_writefds = host_sets[1];
+        let mut tmp_errorfds = host_sets[2];
+        let current_timeout = wait_chunk(timeout, start_time);
+        let ret = unsafe {
+            libc::pselect(
+                host_nfds,
+                if readfds_arg != 0 {
                     &mut tmp_readfds as *mut _
                 } else {
                     std::ptr::null_mut()
                 },
-                if writefds_ptr.is_some() {
+                if writefds_arg != 0 {
                     &mut tmp_writefds as *mut _
                 } else {
                     std::ptr::null_mut()
                 },
-                if exceptfds_ptr.is_some() {
+                if exceptfds_arg != 0 {
                     &mut tmp_errorfds as *mut _
                 } else {
                     std::ptr::null_mut()
                 },
-                if timeout_ptr.is_some() {
-                    &mut current_timeout as *mut _ // libc select requires timeval struct format
-                } else {
-                    std::ptr::null_mut()
-                },
+                &current_timeout,
+                std::ptr::null(),
             )
         };
 
         if ret < 0 {
             let errno = get_errno();
+            if errno == libc::EINTR && !signal_check_trigger(cageid) {
+                continue;
+            }
             return (handle_errno(errno, "select_syscall")) as i64;
         }
 
-        // Check for valid return or time elapsed is greater than the total duration of the timeout
-        // Since we have this check here for total time elapsed, we can call libc select with a 0 timeout as we do above
-        if ret > 0 || readtimer(start_time) >= duration {
-            real_readfds = tmp_readfds;
-            real_writefds = tmp_writefds;
-            real_errorfds = tmp_errorfds;
-            break;
+        if ret > 0 || timeout.is_some_and(|duration| start_time.elapsed() >= duration) {
+            break [tmp_readfds, tmp_writefds, tmp_errorfds];
         }
-
-        // Check for signals that may have interrupted the select operation
-        // This implements POSIX signal semantics where select() should return EINTR
-        // if interrupted by a signal before any file descriptors become ready or timeout occurs.
-        // The signal checking happens in the retry loop to ensure we don't block indefinitely
-        if signal_check_trigger(cageid) {
-            return (syscall_error(Errno::EINTR, "select_syscall", "interrupted")) as i64;
+    };
+    let mut output: [libc::fd_set; 3] = std::array::from_fn(|_| fdtables::_init_fd_set());
+    let mut ready = 0;
+    for (vfd, hostfd, requested) in mapped {
+        for index in 0..3 {
+            if requested[index] && unsafe { libc::FD_ISSET(hostfd, &ready_sets[index]) } {
+                unsafe { libc::FD_SET(vfd, &mut output[index]) };
+                ready += 1;
+            }
         }
     }
-
-    let unreal_read = HashSet::new();
-    let unreal_write = HashSet::new();
-
-    // TODO: Implement in-memory FD checking for select syscall
-    // Currently only kernel FDs are supported. In-memory pipes and sockets
-    // will require custom polling logic when in-memory system is integrated.
-
-    // Convert kernel FD results back to virtual FDs and subsequently write to user memory
-    // This step translates the kernel select() results (which contain kernel FDs) back into
-    // virtual FDs that using the mapping table created earlier    let (read_flags, read_result) = fdtables::get_one_virtual_bitmask_from_select_result(
-    let (read_flags, read_result) = fdtables::get_one_virtual_bitmask_from_select_result(
-        FDKIND_KERNEL,
-        realnewnfds as u64,
-        Some(real_readfds),
-        unreal_read,
-        None,
-        &mappingtable,
-    );
-
-    // Write read FD results back to user memory
-    if let Some(readfds_ptr) = readfds_ptr {
-        if let Some(read_result) = read_result {
-            unsafe { *readfds_ptr = read_result };
+    for (index, (address, owner)) in [
+        (readfds_arg, readfds_cageid),
+        (writefds_arg, writefds_cageid),
+        (exceptfds_arg, exceptfds_cageid),
+    ].into_iter().enumerate() {
+        if address != 0 && set_len != 0 {
+            let bytes = unsafe { std::slice::from_raw_parts((&output[index] as *const libc::fd_set).cast(), set_len) };
+            if let Err(errno) = cage::memory::copy_to_cage(owner, address, bytes) {
+                return syscall_error(errno, "select", "Cannot write descriptor set") as i64;
+            }
         }
     }
-
-    let (write_flags, write_result) = fdtables::get_one_virtual_bitmask_from_select_result(
-        FDKIND_KERNEL,
-        realnewnfds as u64,
-        Some(real_writefds),
-        unreal_write,
-        None,
-        &mappingtable,
-    );
-    // Write write FD results back to user memory
-    if let Some(writefds_ptr) = writefds_ptr {
-        if let Some(write_result) = write_result {
-            unsafe { *writefds_ptr = write_result };
-        }
-    }
-
-    let (error_flags, error_result) = fdtables::get_one_virtual_bitmask_from_select_result(
-        FDKIND_KERNEL,
-        realnewnfds as u64,
-        Some(real_errorfds),
-        HashSet::new(), // Assuming there are no unreal errorsets
-        None,
-        &mappingtable,
-    );
-    // Write error FD results back to user memory
-    if let Some(exceptfds_ptr) = exceptfds_ptr {
-        if let Some(error_result) = error_result {
-            unsafe { *exceptfds_ptr = error_result };
-        }
-    }
-
-    // The total number of descriptors ready
-    ((read_flags + write_flags + error_flags) as i64)
+    ready
 }
 
 /// Reference to Linux: https://man7.org/linux/man-pages/man2/epoll_create.2.html

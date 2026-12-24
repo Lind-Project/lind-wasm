@@ -39,9 +39,12 @@ fn build_lfi() {
     }
 
     let probe = "src/lind_lfi/abi_probe.c";
+    let invoke = "src/lind_lfi/invoke.c";
     println!("cargo:rerun-if-changed={probe}");
+    println!("cargo:rerun-if-changed={invoke}");
     cc::Build::new()
         .file(probe)
+        .file(invoke)
         .include(include)
         .include(core_include)
         .define("_FILE_OFFSET_BITS", "64")

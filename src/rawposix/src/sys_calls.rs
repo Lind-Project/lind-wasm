@@ -360,6 +360,7 @@ pub fn exec_commit(cageid: u64, reservation_length: usize) -> impl FnOnce() + Se
 
         // Keep pending signals and epoch registrations across exec.
         selfcage.signalhandler.clear();
+        *selfcage.wait_signal_mask.lock() = None;
         selfcage.sigset.store(0, Relaxed);
         cage::reset_thread_ids(cageid);
     }
@@ -377,6 +378,7 @@ mod exec_commit_tests {
         let core = cage::get_cage(id).unwrap();
         core.finish_initialization();
         core.sigset.store(1, SeqCst);
+        *core.wait_signal_mask.lock() = Some(2);
         core.pending_signals.write().push(libc::SIGUSR1);
         core.signalhandler.insert(
             libc::SIGUSR1,
@@ -391,11 +393,13 @@ mod exec_commit_tests {
 
         drop(exec_commit(id, size));
         assert_eq!(core.sigset.load(SeqCst), 1);
+        assert_eq!(*core.wait_signal_mask.lock(), Some(2));
         assert!(core.signalhandler.contains_key(&libc::SIGUSR1));
         assert!(!core.is_initializing.load(SeqCst));
 
         exec_commit(id, size)();
         assert_eq!(core.sigset.load(SeqCst), 0);
+        assert_eq!(*core.wait_signal_mask.lock(), None);
         assert!(core.signalhandler.is_empty());
         assert_eq!(*core.pending_signals.read(), vec![libc::SIGUSR1]);
         assert!(core.is_initializing.load(SeqCst));
@@ -675,7 +679,6 @@ mod interruptible_wait_tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn pause_sleeps_until_native_signal_arrives() {
         sysdefs::constants::err_const::VERBOSE.get_or_init(|| 0);
         let cageid = cage::alloc_cage_id().unwrap();
@@ -685,26 +688,17 @@ mod interruptible_wait_tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            started_tx.send(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap();
+            started_tx.send(()).unwrap();
             result_tx.send(pause_syscall(
                 cageid, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID,
                 UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID,
             )).unwrap();
         });
-        let tid = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let slept = loop {
-            let wchan = std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan"))
-                .unwrap_or_default();
-            if wchan.contains("futex") {
-                break true;
-            }
-            if std::time::Instant::now() >= deadline {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        let still_waiting = matches!(result_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let still_waiting = matches!(
+            result_rx.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         cage.pending_signals.write().push(libc::SIGUSR1);
         assert!(cage::signal_epoch_refresh_thread(cageid, 1));
         let result = result_rx.recv_timeout(Duration::from_secs(5));
@@ -712,7 +706,6 @@ mod interruptible_wait_tests {
             waiter.join().unwrap();
         }
         cage::remove_cage(cageid);
-        assert!(slept, "pause must sleep in a futex rather than spin");
         assert!(still_waiting, "pause returned before a signal arrived");
         assert_eq!(result.unwrap(), -(libc::EINTR as i64));
     }

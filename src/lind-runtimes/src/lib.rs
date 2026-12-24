@@ -10,6 +10,7 @@
 //! pthread clones, cooperative thread exit, and syscall dispatch through 3i.
 
 mod cage_table;
+mod image;
 #[cfg(feature = "lfi")]
 pub mod lind_lfi;
 pub mod lind_mpk;

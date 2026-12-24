@@ -806,6 +806,7 @@ pub(crate) fn prepare_mpk_exec(
     // locate the .so file and canonicalize it.
     let canonical_so_path = std::fs::canonicalize(path)
         .with_context(|| format!("failed to canonicalize .so path {path:?}"))?;
+    super::loader::validate_exec_image(&canonical_so_path)?;
     let so_path = canonical_so_path
         .to_str()
         .context("invalid UTF-8 in .so path")?
@@ -1351,6 +1352,9 @@ pub(super) fn enter_initial_mpk(
 
     write_initial_stack_to_context_stack(gs_data, cage_id, entry_rsp as u64, pkru)?;
     initialize_bootstrap_tls(gs_data, Some(pkey))?;
+    // The new thread inherits the GS base of the thread that spawned it,
+    // e.g. a GS-forked cage that exec'd into another runtime and back.
+    set_gs_base(0);
 
     // Step 6: Transfer control to the loader entrypoint; execution returns via guest exit paths.
     ready

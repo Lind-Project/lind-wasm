@@ -369,6 +369,15 @@ extern "C" fn shim_exec_handler(
         Ok(path) => path,
         Err(_) => return -(Errno::EFAULT as i64),
     };
+    if let Some(target_type) = exec_target_runtime(execing_cageid, &path) {
+        return cross_runtime_exec(
+            execing_cageid,
+            target_type,
+            path,
+            UserPtr { address: arg2, cage_id: arg2_cageid },
+            UserPtr { address: arg3, cage_id: arg3_cageid },
+        );
+    }
     let init_args = LindInitArgs {
         argv: LindArgVec::Guest(UserPtr {
             address: arg2,
@@ -393,16 +402,8 @@ extern "C" fn shim_exec_handler(
         Err(error) => return lind_errno(error),
     };
 
-    // Lind-IF exec transaction. The image is staged by the execing cage's
-    // runtime: switching runtimes on exec is not supported yet.
-    // Implementation steps for a runtime switch:
-    // 1. Pick the registered runtime whose belongs_to_runtime(path) is true
-    //    and stage the image there.
-    // 2. After apply_staging_cage's point of no return, have the source
-    //    runtime release the old image (terminate_cage restricted to its own
-    //    metadata, open in Lind-IF) and switch the cage's runtime type.
-    // 3. The target runtime takes over the calling OS thread as the new
-    //    image's initial thread.
+    // Lind-IF exec transaction within the execing cage's runtime; a switch
+    // to another runtime is handled by `cross_runtime_exec`.
     let staging_id = staging_cage_id(execing_cageid);
     if let Err(error) = runtime.init_cage(staging_id, &path, &init_args, true) {
         return lind_errno(error);
@@ -434,6 +435,201 @@ extern "C" fn shim_exec_handler(
 /// the 32-bit range, so they never collide with cage IDs.
 fn staging_cage_id(target_cage_id: CageId) -> CageId {
     (1 << 32) | target_cage_id
+}
+
+/// Image options (preloads, host stack size) of the boot command line, used
+/// for images started by a cross-runtime exec.
+static EXEC_IMAGE_OPTIONS: std::sync::OnceLock<(Vec<(String, std::path::PathBuf)>, usize)> =
+    std::sync::OnceLock::new();
+
+/// Sets the image options used for images started by a cross-runtime exec.
+pub fn set_exec_image_options(preloads: Vec<(String, std::path::PathBuf)>, thread_stack_size: usize) {
+    let _ = EXEC_IMAGE_OPTIONS.set((preloads, thread_stack_size));
+}
+
+const RUNTIME_TYPES: &[u64] = &[
+    threei_const::RUNTIME_TYPE_WASMTIME,
+    threei_const::RUNTIME_TYPE_MPK,
+    threei_const::RUNTIME_TYPE_LFI,
+];
+
+/// The runtime that must run `path` when `cage_id` execs it, if it is not the
+/// cage's current runtime. The current runtime is preferred, and keeps
+/// images no runtime claims, so their exec fails with its usual errno.
+fn exec_target_runtime(cage_id: CageId, path: &str) -> Option<u64> {
+    let current = threei::get_cage_runtime(cage_id)?;
+    if lind_runtime(cage_id).belongs_to_runtime(path) == Ok(true) {
+        return None;
+    }
+    RUNTIME_TYPES.iter().copied().find(|&runtime_type| {
+        runtime_type != current
+            && cage::registered_runtime(runtime_type)
+                .is_some_and(|runtime| runtime.belongs_to_runtime(path) == Ok(true))
+    })
+}
+
+/// Copies a NULL-terminated argv/envp syscall argument into host memory.
+/// Like the vector, its entries are 64-bit pointers in the syscall pointer
+/// convention of the calling cage (see `sc_convert_ptr_to_host`).
+fn copy_guest_vector(vector: UserPtr) -> Vec<Vec<u8>> {
+    let mut values = Vec::new();
+    let array = sc_convert_ptr_to_host(vector.address, vector.cage_id) as *const u64;
+    if array.is_null() {
+        return values;
+    }
+    for index in 0.. {
+        // SAFETY: RawPOSIX validated the vector as a pointer argument of the
+        // calling cage, which is blocked in this syscall.
+        let entry = unsafe { *array.add(index) };
+        if entry == 0 {
+            break;
+        }
+        let string = sc_convert_ptr_to_host(entry, vector.cage_id);
+        // SAFETY: as above; the guest passes NUL-terminated strings.
+        let value = unsafe { std::ffi::CStr::from_ptr(string as *const libc::c_char) };
+        values.push(value.to_bytes().to_vec());
+    }
+    values
+}
+
+/// Exec of an image that belongs to another runtime (Lind-IF section 5).
+///
+/// Before the point of no return the arguments are copied out of the old
+/// image. The source runtime then releases the cage's image on the execing
+/// thread (`release_exec_image`) and calls back into Core, which commits the
+/// exec and starts the image in the target runtime as for an initial cage.
+/// The cage, its fds, pending signals, parent and cage-manager accounting are
+/// unchanged. A failure after the point of no return kills the cage.
+fn cross_runtime_exec(
+    cage_id: CageId,
+    target_type: u64,
+    path: String,
+    argv: UserPtr,
+    envp: UserPtr,
+) -> i64 {
+    let source = lind_runtime(cage_id);
+    let Some(target) = cage::registered_runtime(target_type) else {
+        return -(Errno::ENOEXEC as i64);
+    };
+    let Some(cage) = cage::get_cage(cage_id) else {
+        return -(Errno::ESRCH as i64);
+    };
+    // Linux terminates the other threads on exec; a runtime switch only
+    // supports a single-threaded cage, whose thread is the caller.
+    let thread_id = {
+        let mut threads = cage.epoch_handler.iter().map(|entry| *entry.key());
+        match (threads.next(), threads.next()) {
+            (Some(thread_id), None) => thread_id as ThreadId,
+            _ => return lind_errno(lind_runtimes::unsupported::<()>().unwrap_err()),
+        }
+    };
+    let mut argv = copy_guest_vector(argv);
+    let envp = copy_guest_vector(envp);
+    if argv.is_empty() {
+        argv.push(path.as_bytes().to_vec());
+    }
+    // Runtimes take `NAME=value` entries.
+    let envp = envp.into_iter().filter(|entry| entry.contains(&b'=')).collect();
+    let reservation_length = match target.reservation_size() {
+        Ok(length) => match usize::try_from(length) {
+            Ok(length)
+                if length > 0
+                    && length % sysdefs::constants::fs_const::PAGESIZE as usize == 0 =>
+            {
+                length
+            }
+            _ => return -(Errno::EINVAL as i64),
+        },
+        Err(error) => return lind_errno(error),
+    };
+    let (preloads, thread_stack_size) = EXEC_IMAGE_OPTIONS
+        .get()
+        .cloned()
+        .unwrap_or_else(|| (Vec::new(), 64 << 20));
+    let init_args = LindInitArgs {
+        argv: LindArgVec::Host(argv),
+        envp: LindArgVec::Host(envp),
+        options: Some(lind_if::LindImageOptions {
+            executable_bytes: None,
+            preloads,
+            thread_stack_size,
+        }),
+    };
+    let commit = rawposix::sys_calls::exec_commit(cage_id, reservation_length);
+    let handoff: lind_if::ExecHandoff = Box::new(move |thread_id| {
+        commit();
+        match start_exec_image(cage_id, thread_id, target_type, target, &path, &init_args) {
+            Ok(()) => lind_if::ExecHandoffResult::HandedOff,
+            Err(error) => {
+                eprintln!("[lind-boot] exec of {path} in cage {cage_id} failed after its point of no return: {error:?}");
+                cage::cage_record_exit_status(
+                    cage_id,
+                    cage::ExitStatus::Signaled(libc::SIGKILL, false),
+                );
+                // Retires the thread; Core has the target runtime release
+                // whatever it set up (TerminateCage) and finalizes the cage.
+                lind_if::core().thread_exited(cage_id, thread_id);
+                lind_if::ExecHandoffResult::Exited(128 + libc::SIGKILL)
+            }
+        }
+    });
+    match source.release_exec_image(cage_id, thread_id, handoff) {
+        Ok(()) => 0,
+        Err(error) => lind_errno(error),
+    }
+}
+
+/// Starts the image of a cross-runtime exec in `target`, which takes over
+/// `cage_id` from the runtime that released it on thread `thread_id`. Core's
+/// cage state has been committed for the new image.
+fn start_exec_image(
+    cage_id: CageId,
+    thread_id: ThreadId,
+    target_type: u64,
+    target: &'static dyn LindRuntime,
+    path: &str,
+    init_args: &LindInitArgs,
+) -> LindResult<()> {
+    use std::sync::atomic::Ordering;
+
+    let cage = cage::get_cage(cage_id).ok_or(LindError::Other(Errno::ESRCH))?;
+    cage.runtime_type.store(target_type, Ordering::Release);
+    threei::remove_cage_runtime(cage_id);
+    threei::set_cage_runtime(cage_id, target_type);
+    let length = target.reservation_size()?;
+    let base = target.do_mmap(
+        cage_id,
+        &LindMmapArgs {
+            address: 0,
+            length,
+            prot: libc::PROT_NONE,
+            flags: libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            fd: -1,
+            offset: 0,
+        },
+        true,
+    )?;
+    cage::initialize_reserved_vmmap(
+        &cage,
+        base,
+        length,
+        target.guest_address_bits()?,
+        target.syscall_pointer_translation(),
+    )?;
+    target.init_cage(cage_id, path, init_args, false)?;
+    cage::initialize_heap(&cage)?;
+    // The released thread runs no more guest code; the new image registers
+    // its own initial thread. Signals sent in between stay pending.
+    cage::signal::lind_thread_exit(cage_id, thread_id as u64);
+    target.create_thread(
+        cage_id,
+        cage::MAIN_THREAD_ID as ThreadId,
+        &LindCloneArgs {
+            flags: 0,
+            stack: None,
+            tls: None,
+        },
+    )
 }
 
 extern "C" fn shim_exit_handler(
@@ -618,6 +814,85 @@ mod memory_dispatch_tests {
     // RawPOSIX global state (INIT_CAGEID, fd tables) can only be initialized
     // once per process, so the tests share it and run serially.
     static CAGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn run_handler_reports_missing_runtime_context() {
+        let _guard = start_rawposix();
+        let id = cage::alloc_cage_id().unwrap();
+        let call = lind_if::LindHandlerCall::from_3i(1, [(0, id); 6]);
+        assert_eq!(
+            MpkRuntime.run_handler(id, &call),
+            Err(LindError::Other(Errno::ESRCH))
+        );
+        assert_eq!(
+            WASM_RUNTIME.run_handler(id, &call),
+            Err(LindError::Other(Errno::EIO))
+        );
+    }
+
+    #[test]
+    fn foreign_exec_provider_cannot_commit_replacement() {
+        let _guard = start_rawposix();
+        let id = cage::alloc_cage_id().unwrap();
+        for (owner, foreign) in [
+            (threei_const::RUNTIME_TYPE_WASMTIME, &MpkRuntime as &dyn LindRuntime),
+            (threei_const::RUNTIME_TYPE_MPK, &WASM_RUNTIME),
+        ] {
+            threei::set_cage_runtime(id, owner);
+            let result = foreign.apply_staging_cage(
+                staging_cage_id(id),
+                id,
+                Box::new(|| panic!("foreign provider ran the exec commit")),
+            );
+            assert_eq!(threei::remove_cage_runtime(id), Some(owner));
+            assert_eq!(result, Err(LindError::Other(Errno::ENOSYS)));
+        }
+    }
+
+    #[test]
+    fn mpk_exec_rejects_wasm_image_during_staging() {
+        let _guard = start_rawposix();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../wasmtime/tests/all/debug/testsuite/dead_code.wasm"
+        );
+        let args = LindInitArgs {
+            argv: LindArgVec::Guest(UserPtr { address: 0, cage_id: INIT_CAGEID }),
+            envp: LindArgVec::Guest(UserPtr { address: 0, cage_id: INIT_CAGEID }),
+            options: None,
+        };
+        assert_eq!(
+            MpkRuntime.init_cage(staging_cage_id(INIT_CAGEID), path, &args, true),
+            Err(LindError::Other(Errno::ENOEXEC))
+        );
+    }
+
+    #[test]
+    fn exec_switches_runtime_only_for_images_of_another_runtime() {
+        let _guard = start_rawposix();
+        let id = cage::alloc_cage_id().unwrap();
+        let wasm = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../wasmtime/tests/all/debug/testsuite/dead_code.wasm"
+        );
+        let elf = std::fs::canonicalize("/proc/self/exe").unwrap();
+        let elf = elf.to_str().unwrap();
+        for (owner, path, target) in [
+            (threei_const::RUNTIME_TYPE_WASMTIME, wasm, None),
+            (threei_const::RUNTIME_TYPE_WASMTIME, elf, Some(threei_const::RUNTIME_TYPE_MPK)),
+            (threei_const::RUNTIME_TYPE_MPK, elf, None),
+            (threei_const::RUNTIME_TYPE_MPK, wasm, Some(threei_const::RUNTIME_TYPE_WASMTIME)),
+            // Unclaimed images stay with the current runtime, which reports
+            // the exec error.
+            (threei_const::RUNTIME_TYPE_MPK, "/xexec-missing", None),
+            (threei_const::RUNTIME_TYPE_WASMTIME, "/xexec-missing", None),
+        ] {
+            threei::set_cage_runtime(id, owner);
+            let selected = exec_target_runtime(id, path);
+            threei::remove_cage_runtime(id);
+            assert_eq!(selected, target, "exec of {path} from runtime {owner}");
+        }
+    }
 
     fn start_rawposix() -> std::sync::MutexGuard<'static, ()> {
         static START: std::sync::Once = std::sync::Once::new();

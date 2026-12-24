@@ -113,6 +113,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Register the unified clone/exec/exit shims before creating any cage.
     shims::register_syscall_entries();
+    shims::set_exec_image_options(
+        lindboot_cli.preloads.clone(),
+        lindboot_cli.thread_stack_size,
+    );
 
     // Detect the binary format from the file magic and route to the
     // appropriate runtime backend:

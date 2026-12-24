@@ -11,7 +11,7 @@ use super::execute::{
 };
 use super::pkeys;
 use super::RuntimeInfo::{InitialMpkState, MpkCage, insert_mpk_cage, mpk_cage, remove_mpk_cage};
-use super::syscalls::{defer_thread_exit, mpk_clone, release_cage_runtime};
+use super::syscalls::{defer_exec_handoff, defer_thread_exit, mpk_clone, release_cage_runtime};
 use crate::staging::StagingTable;
 use crate::cage_table::CageTable;
 use crate::{memory, signal, unsupported};
@@ -121,8 +121,10 @@ impl LindRuntime for MpkRuntime {
         Ok(())
     }
 
-    fn belongs_to_runtime(&self, _exe_path: &str) -> LindResult<bool> {
-        unsupported()
+    fn belongs_to_runtime(&self, exe_path: &str) -> LindResult<bool> {
+        // Position-independent ELF images; `.lfi` images belong to LFI.
+        Ok(crate::image::classify(exe_path) == crate::image::ImageKind::ElfDyn
+            && !crate::image::has_lfi_extension(exe_path))
     }
 
     fn get_host_address(
@@ -206,7 +208,10 @@ impl LindRuntime for MpkRuntime {
         // Copy everything out of the old image now; a failure leaves it
         // untouched and returns the errno to it.
         let image = prepare_mpk_exec(exe_path, guest_ptr_array(argv), guest_ptr_array(envp))
-            .map_err(|error| exec_error(&error, Errno::EINVAL))?;
+            .map_err(|error| {
+                eprintln!("[lind-mpk] failed to stage exec image: {error:#}");
+                exec_error(&error, Errno::EINVAL)
+            })?;
         STAGED_EXECS.insert(cage_id, image)
     }
 
@@ -216,6 +221,11 @@ impl LindRuntime for MpkRuntime {
         target_cage_id: CageId,
         commit: ::lind_if::ExecCommit,
     ) -> LindResult<()> {
+        match threei::get_cage_runtime(target_cage_id) {
+            Some(threei::threei_const::RUNTIME_TYPE_MPK) => {}
+            Some(_) => return Err(LindError::Other(Errno::ENOSYS)),
+            None => return Err(LindError::Other(Errno::ESRCH)),
+        }
         let staged = STAGED_EXECS
             .take(staging_id)
             .ok_or(LindError::Other(Errno::EINVAL))?;
@@ -241,6 +251,29 @@ impl LindRuntime for MpkRuntime {
                 Err(exec_error(&error, Errno::ENOEXEC))
             }
         }
+    }
+
+    fn release_exec_image(
+        &self,
+        cage_id: CageId,
+        _thread_id: ThreadId,
+        handoff: lind_if::ExecHandoff,
+    ) -> LindResult<()> {
+        // `thread_id` must be the calling thread, identified by its OS thread
+        // as in `terminate_thread`.
+        let entry = super::RuntimeInfo::mpk_running_cage(cage_id)
+            .ok_or(LindError::Other(Errno::ESRCH))?;
+        let (image, _) = entry.running().ok_or(LindError::Other(Errno::ESRCH))?;
+        if image.pid != 0 {
+            // A cage in a forked host process (`mpk-process-fork`) cannot be
+            // taken over by a runtime in this process.
+            return unsupported();
+        }
+        // Completes like an exit once the syscall returned to the
+        // supervisor: the MPK state is released there and the handoff runs
+        // in place of Core's ThreadExited.
+        defer_exec_handoff(cage_id, handoff);
+        Ok(())
     }
 
     fn duplicate_cage(&self, cage_id: CageId, new_cage_id: CageId, copier: Arc<dyn VmmapCopier>) -> LindResult<()> {
@@ -427,8 +460,8 @@ impl LindRuntime for MpkRuntime {
         signal::notify_epoch_thread(cage_id, thread_id)
     }
 
-    fn run_handler(&self, _cage_id: CageId, _call: &LindHandlerCall) -> LindResult<HandlerReturn> {
-        unsupported()
+    fn run_handler(&self, cage_id: CageId, call: &LindHandlerCall) -> LindResult<HandlerReturn> {
+        super::trampoline::run_handler(cage_id, call)
     }
 
     fn do_mmap(

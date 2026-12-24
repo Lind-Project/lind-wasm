@@ -208,6 +208,19 @@ pub struct LindHandlerCall {
     pub args: [LindSyscallArg; 6],
 }
 
+impl LindHandlerCall {
+    /// Convert legacy 3i argument pairs without translating or reassigning them.
+    pub fn from_3i(handler: u64, args: [(u64, CageId); 6]) -> Self {
+        Self {
+            handler,
+            args: args.map(|(value, owner_cage_id)| LindSyscallArg {
+                value,
+                owner_cage_id,
+            }),
+        }
+    }
+}
+
 pub type HandlerReturn = i64;
 pub type SyscallResult = i64;
 
@@ -254,6 +267,23 @@ pub trait VmmapCopier: Send + Sync {
 
 /// Core-owned exec cleanup, consumed once the old image cannot be resumed.
 pub type ExecCommit = Box<dyn FnOnce() + Send + Sync + 'static>;
+
+/// Outcome of a cross-runtime exec handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecHandoffResult {
+    /// Another runtime now owns the cage and runs its new image. The calling
+    /// runtime makes no further Core or cage-manager calls for the cage.
+    HandedOff,
+    /// The replacement failed past the point of no return. Core retired the
+    /// calling thread and finalized the cage; the runtime only reports the
+    /// cage exit with this status to its cage manager.
+    Exited(i32),
+}
+
+/// Core-owned continuation of a cross-runtime exec. Called once, with the
+/// thread ID of the execing thread, after the source runtime released the
+/// cage's image.
+pub type ExecHandoff = Box<dyn FnOnce(ThreadId) -> ExecHandoffResult + Send + 'static>;
 
 /// The Lind-to-runtime boundary. Memory operations are wired through the
 /// temporary 3i shims; the remaining operations are still provisional.
@@ -312,6 +342,28 @@ pub trait LindRuntime: Send + Sync {
         target_cage_id: CageId,
         commit: ExecCommit,
     ) -> LindResult<()>;
+
+    /// Cross-runtime exec: release the image of `cage_id` so that another
+    /// runtime can take over the cage. Called on `thread_id`, the cage's only
+    /// thread, from its exec syscall; this is the point of no return.
+    ///
+    /// The runtime unwinds the calling continuation and, at its scheduling
+    /// point (off guest and handler stacks), releases its state for the cage
+    /// as `terminate_cage` would, keeping Core's cage record, then calls
+    /// `handoff` with the thread's ID instead of `LindCore::thread_exited`.
+    /// The thread runs no more guest code; its host thread ends afterwards.
+    /// For `ExecHandoffResult::Exited`, the runtime reports the cage exit to
+    /// its cage manager. An error means the image was not released and
+    /// `handoff` was dropped without being called.
+    fn release_exec_image(
+        &self,
+        cage_id: CageId,
+        thread_id: ThreadId,
+        handoff: ExecHandoff,
+    ) -> LindResult<()> {
+        let _ = (cage_id, thread_id, handoff);
+        Err(LindError::Other(Errno::ENOSYS))
+    }
 
     /// Request cage-state duplication without creating a thread. Core has
     /// reserved the child's address space; construction may be deferred until

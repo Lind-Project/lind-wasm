@@ -1507,30 +1507,108 @@ fn guest_syscalls_dispatch_to_threei_and_self_exit_after_unwind() {
     assert_eq!(calls[1][1], cage.id);
 }
 
-#[test]
-#[ignore = "requires LFI_CC and the LFI musl cross-compiler"]
-fn musl_signal_handlers_return_through_rt_sigreturn() {
+fn compile_musl_guest(source: &str, defines: &[String]) -> Fixture {
     let compiler = std::env::var_os("LFI_CC").expect("LFI_CC must name the LFI musl compiler");
     let path = std::env::temp_dir().join(format!(
-        "lind-lfi-signal-{}-{}.lfi",
+        "lind-lfi-musl-{}-{}.lfi",
         std::process::id(),
         NEXT_FILE.fetch_add(1, Ordering::Relaxed)
     ));
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/lfi_signal_return.c");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join(source);
     let status = std::process::Command::new(compiler)
         .args(["-static-pie", "-O2"])
+        .args(defines)
         .arg(source)
         .arg("-o")
         .arg(&path)
         .status()
         .expect("failed to run the LFI musl compiler");
     assert!(status.success(), "LFI musl guest compilation failed");
-    let fixture = Fixture(path);
+    Fixture(path)
+}
+
+#[test]
+#[ignore = "requires LFI_CC and the LFI musl cross-compiler"]
+fn musl_signal_handlers_return_through_rt_sigreturn() {
+    let fixture = compile_musl_guest("lfi_signal_return.c", &[]);
     let cage = TestCage::new(1939);
     cage.load(&fixture);
     cage.release();
     RUNTIME.create_thread(cage.id, THREAD, &INITIAL).unwrap();
     cage.wait_for_exit(0);
+}
+
+/// A real 3i call from another cage enters the LFI grate's handler with all
+/// 13 arguments, lets it make nested syscalls as the grate, returns through
+/// the guest's `_lfi_ret`, and supports concurrent invocations.
+#[test]
+#[ignore = "requires LFI_CC and the LFI musl cross-compiler"]
+fn musl_grate_handlers_run_and_return_through_lfi_ret() {
+    const GRATE: u64 = 1941;
+    const TARGET: u64 = 1942;
+    const CALL: u64 = 20000;
+    let fixture = compile_musl_guest(
+        "lfi_grate_handler.c",
+        &[
+            format!("-DGRATE_CAGE={GRATE}"),
+            format!("-DTARGET_CAGE={TARGET}"),
+            format!("-DTARGET_CALL={CALL}"),
+        ],
+    );
+    let grate = TestCage::new(GRATE);
+    let _target = TestCage::new(TARGET);
+    // Only the init cage registers 3i's control calls; children inherit them.
+    assert_eq!(rawposix::init::register_threei_syscall(GRATE), 0);
+    grate.load(&fixture);
+    RUNTIME.create_thread(GRATE, THREAD, &INITIAL).unwrap();
+    let timed_out = {
+        let gate = grate.calls.gate.lock().unwrap();
+        grate
+            .calls
+            .changed
+            .wait_timeout_while(gate, Duration::from_secs(5), |gate| !gate.0)
+            .unwrap()
+            .1
+            .timed_out()
+    };
+    assert!(!timed_out, "grate did not register its handler");
+
+    let invoke = |args: [u64; 12]| {
+        threei::make_syscall(
+            TARGET, CALL, 0, TARGET, args[0], args[1], args[2], args[3], args[4], args[5],
+            args[6], args[7], args[8], args[9], args[10], args[11],
+        )
+    };
+    let expected = |args: [u64; 12]| {
+        // Handlers receive the grate's cage ID first, as on Wasm and MPK.
+        let values = std::iter::once(GRATE).chain(args);
+        let sum = values
+            .enumerate()
+            .fold(GRATE << 48, |sum, (index, value)| {
+                sum.wrapping_add(value.wrapping_mul(index as u64 + 1))
+            });
+        sum as i64
+    };
+    let workers: Vec<_> = (0..2u64)
+        .map(|worker| {
+            std::thread::spawn(move || {
+                for round in 0..50u64 {
+                    let args: [u64; 12] =
+                        std::array::from_fn(|index| worker << 32 | round << 8 | index as u64 + 1);
+                    assert_eq!(invoke(args), expected(args));
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let mut forbidden = [0; 12];
+    forbidden[0] = 0xdead;
+    assert_eq!(invoke(forbidden), -(Errno::ENOSYS as i64));
+
+    grate.release();
+    grate.wait_for_exit(0);
 }
 
 #[test]

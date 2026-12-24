@@ -165,6 +165,9 @@ pub(super) fn run_initial(prepared: PreparedWasm, cage_id: CageId) {
         Ok(_) => cleanup.armed = false,
         Err(error) => eprintln!("[lind-wasm] initial cage execution failed: {error:#}"),
     }
+    if wasmtime_lind_multi_process::exec_handed_off() {
+        cleanup.armed = false;
+    }
 }
 
 // ── Wasmtime initialization and execution ────────────────────────────────────

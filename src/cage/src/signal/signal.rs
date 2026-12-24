@@ -664,6 +664,54 @@ pub fn convert_signal_mask(signo: i32) -> u64 {
     (1 << (signo - 1)) as u64
 }
 
+/// Install a wait mask while serializing with signal enqueueing and delivery.
+/// Signal masks are currently cage-wide, so only one masked wait can be active.
+pub fn begin_masked_wait(cageid: u64, mask: u64) -> Result<(), sysdefs::constants::Errno> {
+    use sysdefs::constants::Errno;
+    let cage = get_cage(cageid).ok_or(Errno::ESRCH)?;
+    let pending = cage.pending_signals.write();
+    let mut saved = cage.wait_signal_mask.lock();
+    if saved.is_some() {
+        return Err(Errno::EBUSY);
+    }
+    let unmaskable = convert_signal_mask(libc::SIGKILL) | convert_signal_mask(libc::SIGSTOP);
+    let mask = mask & !unmaskable;
+    *saved = Some(cage.sigset.swap(mask, Ordering::AcqRel));
+    let deliverable = pending.iter().any(|&signo| mask & convert_signal_mask(signo) == 0);
+    drop(saved);
+    drop(pending);
+    signal_epoch_reset_if_no_pending(cageid);
+    if deliverable {
+        lind_notify_signal(cageid);
+    }
+    Ok(())
+}
+
+/// Restore immediately unless a pending signal must first run under the wait mask.
+pub fn finish_masked_wait(cageid: u64, interrupted: bool) {
+    let Some(cage) = get_cage(cageid) else {
+        return;
+    };
+    let pending = cage.pending_signals.write();
+    let mut saved = cage.wait_signal_mask.lock();
+    let mask = cage.sigset.load(Ordering::Acquire);
+    let deliverable = pending.iter().any(|&signo| mask & convert_signal_mask(signo) == 0);
+    let restore = !(interrupted && deliverable);
+    if restore {
+        if let Some(old_mask) = saved.take() {
+            cage.sigset.store(old_mask, Ordering::Release);
+        }
+    }
+    drop(saved);
+    drop(pending);
+    if restore {
+        signal_epoch_reset_if_no_pending(cageid);
+        if !lind_check_no_pending_signal(cageid) {
+            lind_notify_signal(cageid);
+        }
+    }
+}
+
 // retrieve the first unblocked signal in the pending signal list
 // returns an optional tuple where the first element is the signal number
 // the second element is the signal handler
@@ -686,6 +734,7 @@ pub fn lind_take_signal(cageid: u64) -> Option<(i32, SignalAction, u64)> {
     if let Some(index) = pending_signals.iter().position(
         |&signo| (sigset & convert_signal_mask(signo)) == 0, // check if signal is blocked
     ) {
+        let restore_mask = cage.wait_signal_mask.lock().take().unwrap_or(sigset);
         // retrieve the signal number
         let signo = pending_signals.remove(index);
         // retrieve the corresponding signal handler
@@ -710,12 +759,12 @@ pub fn lind_take_signal(cageid: u64) -> Option<(i32, SignalAction, u64)> {
                 cage.sigset
                     .fetch_or(sigaction.sa_mask | mask_self, Ordering::Relaxed);
 
-                Some((signo, action, sigset))
+                Some((signo, action, restore_mask))
             }
             None => {
                 // retrieve the signal handler
                 // if no signal handler is found, SIG_DFL will be returned
-                Some((signo, SignalAction::default(), sigset))
+                Some((signo, SignalAction::default(), restore_mask))
             }
         }
     } else {
@@ -977,6 +1026,30 @@ mod tests {
         );
         lind_restore_signal_mask(id, saved_mask);
         assert_eq!(cage.sigset.load(Ordering::Acquire), initial_mask);
+        remove_cage(id);
+    }
+
+    #[test]
+    fn masked_wait_restores_the_original_mask_after_delivery_or_timeout() {
+        let (id, cage, _) = new_cage();
+        let original = convert_signal_mask(libc::SIGUSR1);
+        let temporary = convert_signal_mask(libc::SIGUSR2);
+        cage.sigset.store(original, Ordering::Release);
+        cage.pending_signals.write().push(libc::SIGUSR1);
+
+        begin_masked_wait(id, temporary | convert_signal_mask(libc::SIGKILL)).unwrap();
+        assert_eq!(cage.sigset.load(Ordering::Acquire), temporary);
+        assert_eq!(begin_masked_wait(id, 0), Err(sysdefs::constants::Errno::EBUSY));
+        finish_masked_wait(id, true);
+        let (_, _, saved) = lind_take_signal(id).unwrap();
+        assert_eq!(saved, original);
+        lind_restore_signal_mask(id, saved);
+        assert_eq!(cage.sigset.load(Ordering::Acquire), original);
+
+        begin_masked_wait(id, temporary).unwrap();
+        finish_masked_wait(id, false);
+        assert_eq!(cage.sigset.load(Ordering::Acquire), original);
+        assert_eq!(*cage.wait_signal_mask.lock(), None);
         remove_cage(id);
     }
 

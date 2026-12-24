@@ -23,8 +23,8 @@
 //!
 //! Internal structures, direct TLS variables and the C `LFI_INVOKE` macro
 //! are deliberately not bound. `lfi_set_invoke_info` accesses invocation TLS
-//! through C; typed trampoline invocation requires a separate ABI-specific
-//! interface. The library allocation/setjmp helpers require a loaded sandbox
+//! through C; typed trampoline invocation goes through the ABI-specific
+//! `lind_lfi_invoke6` wrapper in `invoke.c`. The library allocation/setjmp helpers require a loaded sandbox
 //! exporting the expected functions, not merely an allocated box.
 
 #![allow(non_camel_case_types)]
@@ -381,4 +381,12 @@ unsafe extern "C" {
     pub fn lfi_set_invoke_info(ctx: *mut *mut LFIContext, targetfn: lfiptr, r#box: *mut LFIBox);
     pub fn lfi_trampoline_struct();
     pub fn lfi_clone(r#box: *mut LFIBox, ctxp: *mut *mut LFIContext);
+    /// Lind's typed six-register `LFI_INVOKE` wrapper (`invoke.c`). It
+    /// restores the caller's invocation TLS before returning.
+    pub fn lind_lfi_invoke6(
+        r#box: *mut LFIBox,
+        ctxp: *mut *mut LFIContext,
+        targetfn: lfiptr,
+        args: *const u64,
+    ) -> i64;
 }

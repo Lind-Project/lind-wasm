@@ -3,7 +3,8 @@
 //! LFI owns its reservation; guest mappings are coordinated through 3i.
 //! Same-cage pthread clones run in independent host workers with copied LFI
 //! contexts. Fork captures the calling thread at a syscall boundary.
-//! Staging/exec and LFI grate invocation remain unsupported.
+//! Staging/exec remain unsupported. Grate handlers run on the calling host
+//! thread in pooled contexts and return through the guest's `_lfi_ret`.
 //! Termination is cooperative at syscall boundaries.
 
 use super::*;
@@ -63,6 +64,7 @@ impl LfiRuntime {
     /// Register the runtime and Core's retirement service before any worker runs.
     pub fn register(&'static self) {
         cage::register_runtime(RUNTIME_TYPE_LFI, self);
+        threei::register_trampoline(RUNTIME_TYPE_LFI, grate_callback_trampoline, 0);
         ::lind_if::register_core(&cage::CORE);
     }
 
@@ -103,6 +105,11 @@ impl LfiRuntime {
         }
         let parent_box = parent.sandbox.as_ptr();
         let child_box = child.sandbox.as_ptr();
+        child.handler_return = parent.handler_return.map(|address| {
+            let address = child.guest_base + (address - parent.guest_base);
+            unsafe { lfi_box_register_ret(child_box, address) };
+            address
+        });
         let clone_address = sandbox_address(parent_box, args.clone_args.address);
         let mut clone_args = CloneArgStruct::default();
         if !unsafe {
@@ -203,7 +210,19 @@ struct LindLfiCage {
     threads: HashMap<ThreadId, Arc<LindLfiThread>>,
     manager: Option<Arc<::lind_if::LindCageManager>>,
     reports_exit_status: bool,
+    /// Guest `_lfi_ret`, registered with LFI as the grate-handler return address.
+    handler_return: Option<usize>,
+    /// Idle contexts for grate-handler invocations, each with its own sandbox stack.
+    handler_contexts: Vec<HandlerContext>,
 }
+
+/// An LFI context reserved for running one grate handler at a time.
+struct HandlerContext {
+    context: NonNull<LFIContext>,
+    stack_top: usize,
+}
+
+const HANDLER_STACK_SIZE: usize = 512 * 1024;
 
 // After insertion, native handles are accessed under the cage mutex. Drop runs
 // only after the table and all worker references release the cage.
@@ -212,6 +231,9 @@ unsafe impl Send for LindLfiCage {}
 impl Drop for LindLfiCage {
     fn drop(&mut self) {
         unsafe {
+            for handler in self.handler_contexts.drain(..) {
+                lfi_ctx_free(handler.context.as_ptr());
+            }
             lfi_box_free(self.sandbox.as_ptr());
         }
     }
@@ -384,6 +406,172 @@ enum SyscallOutcome {
     Exit(i32),
 }
 
+/// Offset of the guest's exported `_lfi_ret` (the upstream library-sandbox
+/// convention). Grate handlers return to it through LFI's `ret` runtime call.
+fn handler_return_symbol(elf: &goblin::elf::Elf) -> Option<usize> {
+    elf.syms
+        .iter()
+        .map(|symbol| (symbol, elf.strtab.get_at(symbol.st_name)))
+        .chain(elf.dynsyms.iter().map(|symbol| (symbol, elf.dynstrtab.get_at(symbol.st_name))))
+        .find(|(symbol, name)| {
+            *name == Some("_lfi_ret") && symbol.is_function() && symbol.st_value != 0
+        })
+        .and_then(|(symbol, _)| usize::try_from(symbol.st_value).ok())
+}
+
+thread_local! {
+    /// Grate-handler invocations active on this host thread, innermost last.
+    static HANDLER_FRAMES: RefCell<Vec<(CageId, *mut LFIContext)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Forward an LFI guest syscall to 3i on behalf of `cage_id`.
+///
+/// Lind's own calls carry 3i argument cage IDs that do not fit the Linux
+/// six-register ABI. LFI guests issue `REGISTER_HANDLER_SYSCALL` with
+/// glibc's `register_handler(targetcage, targetcallnum, handlefunccage,
+/// handler)` argument order.
+fn forward_syscall(cage_id: CageId, number: u64, args: [u64; 6]) -> i64 {
+    let id = cage_id;
+    if number == threei::threei_const::REGISTER_HANDLER_SYSCALL {
+        return threei::make_syscall(
+            id, number, 0, id, args[0], args[1], UNUSED_ARG, args[2], args[3], UNUSED_ID,
+            UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID, UNUSED_ARG, UNUSED_ID,
+        );
+    }
+    threei::make_syscall(
+        id, number, 0, id, args[0], id, args[1], id, args[2], id, args[3], id, args[4], id,
+        args[5], id,
+    )
+}
+
+/// Syscalls made by a grate handler belong to the grate cage. Operations that
+/// would replace or retire the borrowed host thread are rejected.
+fn handler_syscall(cage_id: CageId, ctx: *mut LFIContext) -> i64 {
+    let (number, args) = unsafe {
+        let regs = &*lfi_ctx_regs(ctx);
+        (regs.rax, [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9])
+    };
+    if matches!(
+        number as i64,
+        libc::SYS_rt_sigreturn
+            | libc::SYS_fork
+            | libc::SYS_vfork
+            | libc::SYS_clone
+            | libc::SYS_clone3
+            | libc::SYS_execve
+            | libc::SYS_execveat
+            | libc::SYS_exit
+            | libc::SYS_exit_group
+    ) {
+        return -(libc::ENOSYS as i64);
+    }
+    forward_syscall(cage_id, number, args)
+}
+
+/// Run a grate handler inside the grate's box on the calling host thread.
+fn invoke_handler(
+    state: &Mutex<LindLfiCage>,
+    cage_id: CageId,
+    call: &LindHandlerCall,
+) -> LindResult<HandlerReturn> {
+    let (sandbox, thread_pointer, pooled) = {
+        let mut cage = state.lock().unwrap();
+        if cage.handler_return.is_none() {
+            eprintln!("[lind-lfi] grate {cage_id} does not export _lfi_ret");
+            return Err(LindError::Other(Errno::ENOSYS));
+        }
+        // Handlers share the grate main thread's TLS.
+        let thread_pointer = cage
+            .main_thread
+            .and_then(|thread| cage.threads.get(&thread))
+            .map(|thread| thread.context.load(Ordering::Acquire))
+            .filter(|context| !context.is_null())
+            .map(|context| unsafe { lfi_ctx_get_tp(context) });
+        (cage.sandbox.as_ptr(), thread_pointer, cage.handler_contexts.pop())
+    };
+    let handler = match pooled {
+        Some(handler) => handler,
+        None => {
+            let stack = bootstrap::map(cage_id, 0, HANDLER_STACK_SIZE, false)?;
+            let Some(context) = NonNull::new(unsafe { lfi_ctx_new(sandbox, std::ptr::null_mut()) })
+            else {
+                return Err(library_error("lfi_ctx_new", Errno::ENOMEM));
+            };
+            HandlerContext { context, stack_top: stack + HANDLER_STACK_SIZE }
+        }
+    };
+    let [a, b, c, d, e, f] = call.args;
+    // SysV passes the trailing seven arguments above the return address.
+    let stack_args = [
+        c.owner_cage_id, d.value, d.owner_cage_id, e.value, e.owner_cage_id, f.value,
+        f.owner_cage_id,
+    ];
+    let stack_pointer = (handler.stack_top - 128) & !15;
+    let copied = unsafe {
+        lfi_box_copyto_checked(
+            sandbox,
+            stack_pointer,
+            stack_args.as_ptr().cast(),
+            size_of_val(&stack_args),
+        )
+    };
+    let mut context = handler.context.as_ptr();
+    let result = if copied {
+        unsafe {
+            (*lfi_ctx_regs(context)).rsp = stack_pointer as u64;
+            if let Some(thread_pointer) = thread_pointer {
+                lfi_ctx_set_tp(context, thread_pointer);
+            }
+        }
+        let register_args = [cage_id, a.value, a.owner_cage_id, b.value, b.owner_cage_id, c.value];
+        HANDLER_FRAMES.with(|frames| frames.borrow_mut().push((cage_id, context)));
+        let result = unsafe {
+            lind_lfi_invoke6(sandbox, &mut context, call.handler as usize, register_args.as_ptr())
+        };
+        HANDLER_FRAMES.with(|frames| frames.borrow_mut().pop());
+        Ok(result)
+    } else {
+        Err(LindError::Other(Errno::EFAULT))
+    };
+    state.lock().unwrap().handler_contexts.push(handler);
+    result
+}
+
+/// 3i's grate trampoline for `RUNTIME_TYPE_LFI`.
+extern "C" fn grate_callback_trampoline(
+    handler: u64,
+    cage_id: u64,
+    arg1: u64,
+    arg1_cage: u64,
+    arg2: u64,
+    arg2_cage: u64,
+    arg3: u64,
+    arg3_cage: u64,
+    arg4: u64,
+    arg4_cage: u64,
+    arg5: u64,
+    arg5_cage: u64,
+    arg6: u64,
+    arg6_cage: u64,
+) -> i64 {
+    let call = LindHandlerCall::from_3i(handler, [
+        (arg1, arg1_cage),
+        (arg2, arg2_cage),
+        (arg3, arg3_cage),
+        (arg4, arg4_cage),
+        (arg5, arg5_cage),
+        (arg6, arg6_cage),
+    ]);
+    let Some(runtime) = cage::registered_runtime(RUNTIME_TYPE_LFI) else {
+        return threei::threei_const::GRATE_ERR;
+    };
+    runtime.run_handler(cage_id, &call).unwrap_or_else(|error| {
+        eprintln!("[lind-lfi] grate call in cage {cage_id} failed: {error:?}");
+        threei::threei_const::GRATE_ERR
+    })
+}
+
 extern "C" fn arch_prctl(
     cage_id: u64,
     code: u64, _: u64, address: u64, _: u64,
@@ -544,10 +732,7 @@ fn dispatch(ctx: *mut LFIContext) -> SyscallOutcome {
             args[1] = u64::from(active.thread_id);
         }
         let id = active.cage_id;
-        let result = threei::make_syscall(
-            id, number, 0, id, args[0], id, args[1], id, args[2], id, args[3], id, args[4], id,
-            args[5], id,
-        );
+        let result = forward_syscall(id, number, args);
         if let Some((address, saved)) = active.thread.clone_scratch.lock().unwrap().take() {
             if !unsafe { lfi_box_copyto_checked(lfi_ctx_box(ctx), address, saved.as_ptr().cast(), saved.len()) } {
                 eprintln!("[lind-lfi] could not restore native clone syscall scratch");
@@ -568,6 +753,14 @@ fn dispatch(ctx: *mut LFIContext) -> SyscallOutcome {
 }
 
 unsafe extern "C" fn syscall_handler(ctx: *mut LFIContext) {
+    let handler_cage = HANDLER_FRAMES.with(|frames| {
+        frames.borrow().last().filter(|frame| frame.1 == ctx).map(|frame| frame.0)
+    });
+    if let Some(cage_id) = handler_cage {
+        let result = handler_syscall(cage_id, ctx);
+        unsafe { (*lfi_ctx_regs(ctx)).rax = result as u64 };
+        return;
+    }
     // All Rust locks, borrows and 3i frames are gone before lfi_ctx_exit
     // transfers control back to the worker without unwinding this frame.
     let outcome = dispatch(ctx);
@@ -900,8 +1093,10 @@ impl LindRuntime for LfiRuntime {
         }
     }
 
-    fn belongs_to_runtime(&self, _exe_path: &str) -> LindResult<bool> {
-        unsupported()
+    fn belongs_to_runtime(&self, exe_path: &str) -> LindResult<bool> {
+        // Static-PIE images named `*.lfi`.
+        Ok(crate::image::has_lfi_extension(exe_path)
+            && crate::image::classify(exe_path) == crate::image::ImageKind::ElfDyn)
     }
 
     fn get_host_address(&self, cage_id: CageId, address: GuestAddress) -> LindResult<HostAddress> {
@@ -1014,9 +1209,16 @@ impl LindRuntime for LfiRuntime {
             bootstrap::guard(cage_id, info.max, info.base + info.size - info.max)?;
             match bootstrap::load(cage_id, sandbox, info, &data, &elf, &argv, &envp) {
                 Ok((first_thread_entry, stack_pointer)) => {
+                    let handler_return = handler_return_symbol(&elf).and_then(|offset| {
+                        (first_thread_entry - elf.entry as usize).checked_add(offset)
+                    });
+                    if let Some(address) = handler_return {
+                        lfi_box_register_ret(sandbox, address);
+                    }
                     let mut cage = state.lock().unwrap();
                     cage.first_thread_entry = first_thread_entry;
                     cage.stack_pointer = stack_pointer;
+                    cage.handler_return = handler_return;
                     cage.initialized = true;
                 }
                 Err(error) => return Err(error),
@@ -1380,8 +1582,9 @@ impl LindRuntime for LfiRuntime {
         cage::signal_epoch_refresh_thread(cage_id, u64::from(thread));
         Ok(())
     }
-    fn run_handler(&self, _cage_id: CageId, _call: &LindHandlerCall) -> LindResult<HandlerReturn> {
-        unsupported()
+    fn run_handler(&self, cage_id: CageId, call: &LindHandlerCall) -> LindResult<HandlerReturn> {
+        let state = self.cages.get(cage_id).ok_or(LindError::Other(Errno::ESRCH))?;
+        invoke_handler(&state, cage_id, call)
     }
     fn do_mmap(
         &self,
@@ -1436,6 +1639,8 @@ impl LindRuntime for LfiRuntime {
                         threads: HashMap::new(),
                         manager: self.manager.get().cloned(),
                         reports_exit_status: true,
+                        handler_return: None,
+                        handler_contexts: Vec::new(),
                     }),
                 );
                 return Ok(base as u64);

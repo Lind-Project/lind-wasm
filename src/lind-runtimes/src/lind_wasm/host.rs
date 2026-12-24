@@ -218,16 +218,7 @@ pub fn submit_grate_request(grate_id: u64, req: GrateRequest) -> anyhow::Result<
     );
 
     // Look up the handler for this grate id
-    let handler = match get_grate_handler(grate_id) {
-        Ok(handler) => {
-            #[cfg(feature = "debug-grate-calls")]
-            println!("[lind-boot] got handler");
-            handler
-        }
-        Err(e) => {
-            panic!("[lind-boot] get_grate_handler failed: {:?}", e);
-        }
-    };
+    let handler = get_grate_handler(grate_id)?;
 
     // Submit the request into the handler's worker pool and return the result
     handler.submit(req)

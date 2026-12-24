@@ -165,6 +165,9 @@ pub struct Cage {
     // currently blocked for the cage. Interacts with sigprocmask_syscall() to
     // block / unblock / replace the signal mask for a the cage.
     pub sigset: AtomicU64,
+    /// Original mask to restore after a signal interrupts a masked wait.
+    /// Masks are cage-wide, so a concurrent thread's mask changes also affect the wait.
+    pub wait_signal_mask: Mutex<Option<u64>>,
     // pending_signals are signals that are pending to be handled
     pub pending_signals: RwLock<Vec<i32>>,
     // Each entry retains its runtime's epoch until the thread unregisters.
@@ -292,6 +295,7 @@ impl Cage {
             rev_shm: Mutex::new(Vec::new()),
             signalhandler: DashMap::new(),
             sigset: AtomicU64::new(0),
+            wait_signal_mask: Mutex::new(None),
             pending_signals: RwLock::new(Vec::new()),
             epoch_handler: DashMap::new(),
             os_tid_map: DashMap::new(),
