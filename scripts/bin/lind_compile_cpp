@@ -295,6 +295,7 @@ do_compile() {
     --target=wasm32-unknown-wasi
     -isystem $SYSROOT/include/wasm32-wasi/c++/v1
     -Wl,--import-memory,--export-memory,--max-memory=67108864,--export="__stack_pointer",--export=__stack_low,--export=__tls_base
+    -Wl,-z,stack-size=8388608,--stack-first # keep in sync with do_static_compile in lind_compile
     -fno-exceptions
   )
   local -a default_clang_flags=(

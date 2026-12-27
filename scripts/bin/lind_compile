@@ -366,6 +366,9 @@ do_static_compile() {
   fi
   mandatory_clang_flags+=(
     -Wl,--import-memory,--export-memory,--max-memory=67108864,--export="__stack_pointer",--export=__stack_low,--export=__tls_base,--export=__wasm_init_tls
+    # Match the dynamic build: DEFAULT_STACKSIZE (8 MiB), placed below static data
+    # so that an overflow doesn't silently overwrite it.
+    -Wl,-z,stack-size=8388608,--stack-first
   )
   local -a default_clang_flags=(
     -pthread
