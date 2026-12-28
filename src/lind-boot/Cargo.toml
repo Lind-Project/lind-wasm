@@ -30,6 +30,7 @@ fdtables-muthashmax = ["rawposix/fdtables-muthashmax"]
 fdtables-vanilla = ["rawposix/fdtables-vanilla"]
 
 [dependencies]
+arc-swap = "1"
 wasmtime-lind-common = { path = "../wasmtime/crates/lind-common" }
 wasmtime-lind-dylink = { path = "../wasmtime/crates/lind-dylink" }
 wasmtime-lind-multi-process = { path = "../wasmtime/crates/lind-multi-process" }

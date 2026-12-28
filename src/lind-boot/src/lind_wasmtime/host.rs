@@ -1,4 +1,5 @@
 use crate::cli::CliOptions;
+use arc_swap::{ArcSwapOption, Guard};
 use std::sync::{Arc, Mutex, OnceLock};
 use sysdefs::constants::lind_platform_const;
 use wasmtime::Table;
@@ -70,6 +71,8 @@ impl DylinkMetadata {
     }
 }
 
+type Handler = GrateHandler<HostCtx>;
+
 /// Global grate-handler registry for lind-wasm boot/runtime coordination.
 ///
 /// This section manages the process-wide table of registered `GrateHandler`s.
@@ -100,7 +103,7 @@ impl DylinkMetadata {
 /// handlers with a concrete type at compile time. In practice, that would make
 /// the handler registry ill-typed unless the entire lower layer were also
 /// parameterized around the concrete host context.
-static GRATE_POOL: OnceLock<Vec<Mutex<Option<Arc<GrateHandler<HostCtx>>>>>> = OnceLock::new();
+static GRATE_POOL: OnceLock<Vec<ArcSwapOption<Handler>>> = OnceLock::new();
 
 /// Initialize the global `GrateHandler` registry.
 ///
@@ -113,7 +116,7 @@ static GRATE_POOL: OnceLock<Vec<Mutex<Option<Arc<GrateHandler<HostCtx>>>>>> = On
 pub fn init_grate_pool() {
     GRATE_POOL.get_or_init(|| {
         (0..lind_platform_const::MAX_CAGEID)
-            .map(|_| Mutex::new(None))
+            .map(|_| ArcSwapOption::empty())
             .collect()
     });
 }
@@ -145,13 +148,10 @@ pub fn register_grate_handler_for_cage(
         .get(cageid as usize)
         .ok_or_else(|| anyhow::anyhow!("invalid cageid {}", cageid))?;
 
-    let mut guard = slot.lock().unwrap();
-
-    if guard.is_some() {
+    let previous = slot.compare_and_swap(&None::<Arc<Handler>>, Some(Arc::new(handler)));
+    if previous.is_some() {
         anyhow::bail!("GrateHandler for cageid {} already exists", cageid);
     }
-
-    *guard = Some(Arc::new(handler));
 
     // Record that this cage uses grates, so `fork` knows to rebuild a pool
     // for its children instead of doing so for every forked cage.
@@ -162,14 +162,9 @@ pub fn register_grate_handler_for_cage(
 
 /// Look up the registered grate handler for a given grate id.
 ///
-/// This is the internal retrieval path used by grate-call dispatch. The
-/// function resolves the target slot in the global registry, verifies that a
-/// handler is present, and returns a cloned `Arc` to the caller.
-///
-/// Returning an `Arc` allows the submission path to hold a stable reference to
-/// the handler even if another thread later begins cleanup or unregisters the
-/// slot from the global table.
-fn get_grate_handler(grate_id: u64) -> anyhow::Result<Arc<GrateHandler<HostCtx>>> {
+/// Pin the current handler for this call, even if cleanup detaches it.
+/// The guard holds no registry lock across Wasm execution.
+fn get_grate_handler(grate_id: u64) -> anyhow::Result<Guard<Option<Arc<Handler>>>> {
     #[cfg(feature = "debug-grate-calls")]
     println!(
         "[lind-boot] Retrieving grate handler for grate_id {}",
@@ -183,7 +178,7 @@ fn get_grate_handler(grate_id: u64) -> anyhow::Result<Arc<GrateHandler<HostCtx>>
         .get(grate_id as usize)
         .ok_or_else(|| anyhow::anyhow!("invalid grate_id {}", grate_id))?;
 
-    let guard = slot.lock().unwrap();
+    let guard = slot.load();
 
     #[cfg(feature = "debug-grate-calls")]
     println!(
@@ -192,10 +187,10 @@ fn get_grate_handler(grate_id: u64) -> anyhow::Result<Arc<GrateHandler<HostCtx>>
         if guard.is_some() { "present" } else { "absent" }
     );
 
-    guard
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("grate handler {} not found", grate_id))
+    if guard.is_none() {
+        anyhow::bail!("grate handler {} not found", grate_id);
+    }
+    Ok(guard)
 }
 
 /// Submit one grate request to the handler registered for `grate_id` and
@@ -210,6 +205,7 @@ fn get_grate_handler(grate_id: u64) -> anyhow::Result<Arc<GrateHandler<HostCtx>>
 /// the per-handler execution layer.
 ///
 /// This function is used on the trampoline path for all grate calls
+#[inline]
 pub fn submit_grate_request(grate_id: u64, req: GrateRequest) -> anyhow::Result<i64> {
     #[cfg(feature = "debug-grate-calls")]
     println!(
@@ -230,14 +226,14 @@ pub fn submit_grate_request(grate_id: u64, req: GrateRequest) -> anyhow::Result<
     };
 
     // Submit the request into the handler's worker pool and return the result
-    handler.submit(req)
+    handler.as_ref().unwrap().submit(req)
 }
 
 /// Remove the registered grate handler for `grate_id` from the global table.
 ///
 /// This function detaches the handler from the global registry and returns the
 /// owned `Arc` to the caller. After unregistration, new lookups for the same
-/// grate id will fail, but any thread already holding a cloned `Arc` may still
+/// grate id will fail, but any thread already holding a guard may still
 /// continue interacting with that handler until shutdown logic completes.
 ///
 /// todo: not integrated with actual grate teardown yet
@@ -250,10 +246,7 @@ pub fn unregister_grate_handler(grate_id: u64) -> anyhow::Result<Arc<GrateHandle
         .get(grate_id as usize)
         .ok_or_else(|| anyhow::anyhow!("invalid grate_id {}", grate_id))?;
 
-    let mut guard = slot.lock().unwrap();
-
-    guard
-        .take()
+    slot.swap(None)
         .ok_or_else(|| anyhow::anyhow!("grate handler {} not found", grate_id))
 }
 

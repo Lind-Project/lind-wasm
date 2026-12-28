@@ -101,38 +101,105 @@ fn non_exit_syscall_falls_through_to_rawposix_path_when_not_interposed() {
     assert_eq!(rc, threei_const::ELINDAPIABORTED as i64);
 }
 
-/// If there is an interposition entry for (self_cageid, syscall_num),
-/// make_syscall should call into the grate (via _call_grate_func) and return
-/// that function's status code. This requires that the test setup installs
-/// a test grate closure so _call_grate_func(Some(...)) returns a known value.
+extern "C" fn echo_handler<const OFFSET: i64>(
+    addr: u64,
+    grate: u64,
+    a: u64,
+    ca: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    f: u64,
+    cf: u64,
+) -> i64 {
+    if (grate, a, ca, f, cf) != (GRATE_G, 1, CAGE_A, 6, CAGE_A) {
+        return -1;
+    }
+    addr as i64 + OFFSET
+}
+
 #[test]
-#[ignore = "Requires a test grate closure so _call_grate_func returns Some(RETVAL)"]
-fn interposed_syscall_invokes_grate_and_returns_its_value() {
+#[serial]
+fn interposed_syscall_observes_route_updates_and_grate_exit() {
+    use std::sync::atomic::Ordering;
+    use threei::{
+        register_trampoline, remove_cage_runtime, set_cage_runtime, unregister_trampoline,
+    };
     clear_globals();
+    cage::add_cage(GRATE_G, cage::Cage::new(GRATE_G, GRATE_G, "/".into()));
+    set_cage_runtime(GRATE_G, 42);
+    register_trampoline(42, echo_handler::<0>, 0);
+    register_trampoline(43, echo_handler::<2>, 0);
+    assert_eq!(register_simple(CAGE_A, SYSCALL_FOO, GRATE_G, 7, OP_ADD), 0);
 
-    // Arrange: register (CAGE_A, SYSCALL_FOO) -> (handlefunc=7, grate=GRATE_G)
-    let rc = register_simple(CAGE_A, SYSCALL_FOO, 7, GRATE_G, OP_ADD);
-    assert_eq!(rc, 0);
+    let call = || {
+        make_syscall(
+            CAGE_A,
+            SYSCALL_FOO,
+            0,
+            CAGE_A,
+            1,
+            CAGE_A,
+            2,
+            CAGE_A,
+            3,
+            CAGE_A,
+            4,
+            CAGE_A,
+            5,
+            CAGE_A,
+            6,
+            CAGE_A,
+        )
+    };
+    assert_eq!(call(), 7);
+    assert_eq!(call(), 7);
+    std::thread::spawn(|| register_trampoline(42, echo_handler::<1>, 0))
+        .join()
+        .unwrap();
+    assert_eq!(call(), 8);
+    assert_eq!(remove_cage_runtime(GRATE_G), Some(42));
+    set_cage_runtime(GRATE_G, 43);
+    assert_eq!(call(), 9);
+    assert_eq!(register_simple(CAGE_A, SYSCALL_FOO, GRATE_G, 20, OP_ADD), 0);
+    assert_eq!(call(), 22);
 
-    // Act: call the interposed syscall from CAGE_A.
-    let ret = make_syscall(
-        CAGE_A,      // self_cageid
-        SYSCALL_FOO, // syscall_num (interposed)
-        0,           // syscall name
-        CAGE_A,      // target cage (unused by interposed path)
-        1,
-        CAGE_A,
-        2,
-        CAGE_A,
-        3,
-        CAGE_A,
-        4,
-        CAGE_A,
-        5,
-        CAGE_A,
-        6,
-        CAGE_A,
-    );
+    let grate = cage::get_cage(GRATE_G).unwrap();
+    grate.is_dead.store(true, Ordering::Release);
+    assert_eq!(call(), -(libc::ESRCH as i64));
+    assert_eq!(grate.grate_inflight.load(Ordering::Acquire), 0);
+    cage::remove_cage(GRATE_G);
+    assert_eq!(call(), -(libc::ESRCH as i64));
+    remove_cage_runtime(GRATE_G);
+    unregister_trampoline(42);
+    unregister_trampoline(43);
+}
 
-    assert_eq!(ret, 1234, "Should return the grate function's return value");
+#[test]
+#[serial]
+fn exit_markers_cover_dense_and_sparse_ids() {
+    use threei::EXITING_TABLE;
+    clear_globals();
+    let ids = [
+        0,
+        sysdefs::constants::lind_platform_const::MAX_CAGEID as u64 - 1,
+        u64::MAX,
+    ];
+    for id in ids {
+        assert!(EXITING_TABLE.insert(id));
+        assert!(!EXITING_TABLE.insert(id));
+        assert!(EXITING_TABLE.contains(&id));
+    }
+    let mut marked: Vec<_> = EXITING_TABLE.iter().collect();
+    marked.sort_unstable();
+    assert_eq!(marked, ids);
+    assert_eq!(EXITING_TABLE.remove(&0), Some(0));
+    assert_eq!(EXITING_TABLE.remove(&u64::MAX), Some(u64::MAX));
+    EXITING_TABLE.clear();
+    assert_eq!(EXITING_TABLE.iter().count(), 0);
 }

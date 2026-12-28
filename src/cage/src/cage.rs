@@ -102,10 +102,7 @@ pub fn encode_wait_status(st: ExitStatus) -> i32 {
 /// or signal termination initiated).  Returns false if the cage is alive
 /// or does not exist.
 pub fn is_cage_dead(cageid: u64) -> bool {
-    match get_cage(cageid) {
-        Some(c) => c.is_dead.load(Ordering::Acquire),
-        None => false,
-    }
+    with_cage(cageid, |c| c.is_dead.load(Ordering::Acquire)).unwrap_or(false)
 }
 
 ///
@@ -346,6 +343,7 @@ pub fn get_cage(cageid: u64) -> Option<Arc<Cage>> {
 ///
 /// SAFETY: Assumes that the cage cannot be removed while `f` is running (e.g. by ensuring
 /// `grate_inflight > 0`).
+#[inline]
 pub fn with_cage<F, R>(cageid: u64, f: F) -> Option<R>
 where
     F: FnOnce(&Cage) -> R,
