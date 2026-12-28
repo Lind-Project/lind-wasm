@@ -36,10 +36,15 @@ GSL_CWASM ?= $(LINDFS_DIR)/lib/libgsl.so
 # Preload set (host paths — the .so isn't chrooted): libc, libm, then GSL.
 PRELOAD ?= env=$(LINDFS_DIR)/lib/libc.cwasm,env=$(LINDFS_DIR)/lib/libm.cwasm,env=$(GSL_CWASM)
 
-# Engine fpcast OFF: GSL's fpcast is baked in at compile time (same as OpenBLAS), so the
-# engine must not double-apply it. The shim is built --fpcast-emu to match the guest.
+# Everything runs RAW (no fpcast). libc, libm, and GSL are all non-fpcast (verified:
+# `strings <mod>.cwasm | grep -c fpcast_emu` == 0), so the shim must be raw too and the
+# engine flag stays off. A fpcast-built shim is the ONE odd module out: its exported
+# callback trampoline resolves to a $fpcast_emu$ thunk whose canonicalized type GSL's RAW
+# call_indirect rejects ("indirect call type mismatch"). Raw shim + engine off = consistent;
+# verified callbacks 3/3 green (integration/root/min). If the sysroot AND GSL are ever rebuilt
+# --with-fpcast, flip BOTH together: SHIM_FLAGS=--fpcast-emu and FPCAST=1.
 FPCAST      ?= 0
-SHIM_FLAGS  ?= --fpcast-emu
+SHIM_FLAGS  ?=
 
 .DEFAULT_GOAL := build
 .PHONY: build shim host demo run clean FORCE
