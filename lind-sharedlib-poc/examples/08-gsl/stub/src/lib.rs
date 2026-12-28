@@ -44,51 +44,15 @@ fn module_path() -> String {
     std::env::var("LIND_MODULE").unwrap_or_else(|_| "gsl_lind_shim.cwasm".to_string())
 }
 
-// Stage E callback state: the ODE right-hand-side (func addr, params addr) currently being
-// integrated. Stage B's ACTIVE_FN + gsl_function_upcall + slot-777 registration now live in
-// the generated integration_generated.rs (shared with the 1-D solvers); ODE stays here.
-thread_local! {
-    static ACTIVE_ODE: core::cell::RefCell<Vec<(usize, usize)>> = const { core::cell::RefCell::new(Vec::new()) };
-}
-
-/// slot 778: the ODE right-hand side. The guest trampoline packs `[t | y[0..dim)]` at a[0] and
-/// passes dim in a[1]; we read t and y, run the app's RHS NATIVELY to fill a dydt vector, and
-/// write it back into the scratch's second half. Returns the RHS status to the guest.
-fn ode_func_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
-    let addr = a[0];
-    let dim = a[1] as usize;
-    let total = ((1 + 2 * dim) * 8) as i32;
-    let bytes = match ctx.read_bytes(addr, total) {
-        Some(b) if b.len() == total as usize => b,
-        _ => return -1,
-    };
-    let t = f64::from_le_bytes(bytes[0..8].try_into().unwrap());
-    let mut y = vec![0f64; dim];
-    for i in 0..dim {
-        y[i] = f64::from_le_bytes(bytes[8 + 8 * i..16 + 8 * i].try_into().unwrap());
-    }
-    let (fp, pp) = ACTIVE_ODE.with(|s| s.borrow().last().copied().unwrap_or((0, 0)));
-    if fp == 0 {
-        return -1;
-    }
-    let mut dydt = vec![0f64; dim];
-    // SAFETY: fp is the app's RHS; C ABI int(double, const double*, double*, void*).
-    let f: extern "C" fn(f64, *const f64, *mut f64, *mut c_void) -> c_int = unsafe { core::mem::transmute(fp) };
-    let status = f(t, y.as_ptr(), dydt.as_mut_ptr(), pp as *mut c_void);
-    let mut out = Vec::with_capacity(dim * 8);
-    for v in &dydt {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    ctx.write_bytes(addr + ((1 + dim) * 8) as i32, &out); // write dydt into the scratch's 2nd half
-    status as i32
-}
+// Callback host-side state (ACTIVE_FN/gsl_function_upcall slot 777 + ACTIVE_ODE/ode_func_upcall
+// slot 778 + the stored/vector binding stores) is now ALL generated in callbacks_generated.rs;
+// register_callback_upcalls() wires every carrier's slot. Nothing ODE-specific stays here.
 
 fn lib() -> &'static Mutex<SandboxedLib> {
     LIB.get_or_init(|| {
         // Register the guest->host callbacks BEFORE init — the runtime consults the global
         // upcall registry whenever the guest calls __lind_upcall(slot, ...).
-        register_callback_upcalls();                     // Stage B: gsl_function slot 777 (generated)
-        register_upcall(778, Box::new(ode_func_upcall)); // Stage E: ODE RHS
+        register_callback_upcalls();                     // all carriers: gsl_function 777 + ODE 778 (generated)
         let cli = CliOptions::for_sandboxed_lib(module_path());
         let sandboxed_lib = init_sandboxed_lib(cli)
             .unwrap_or_else(|e| panic!("lind sandboxed-lib init failed: {e:?}"));
@@ -401,7 +365,11 @@ include!("qawo_generated.rs");              // Phase 3e: GENERATED oscillatory (
 include!("fft.rs");                         // Stage C: FFT (in-place InOut transforms + mixed-radix handles)
 include!("fft_real.rs");                    // Stage C2: real/halfcomplex mixed-radix FFT (uses span_doubles from fft.rs)
 include!("blas_generated.rs");             // Stage D: BLAS over the Tier-2 vector/matrix handles
-include!("ode.rs");                         // Stage E: ODE (gsl_odeiv2) via vector-valued callbacks
+include!("ode_generated.rs");               // Phase 4: GENERATED ODE (gsl_odeiv2) — VECTOR-valued callback (replaces hand ode.rs)
+include!("monte_plain_generated.rs");       // Phase 5: GENERATED Monte Carlo (plain) — VECTOR-valued oneshot callback (gsl_monte_function)
+include!("monte_miser_generated.rs");       // Phase 5: GENERATED Monte Carlo (miser)
+include!("monte_vegas_generated.rs");       // Phase 5: GENERATED Monte Carlo (vegas)
+include!("root_fdfsolver_generated.rs");    // Phase 6: GENERATED 1-D root finding WITH derivatives — FDF 3-callback carrier (stored)
 include!("blas_float_generated.rs");       // Stage D2: single-precision BLAS over the float handles
 include!("wavelet.rs");                     // Stage F: wavelet transforms (type ptr + workspace + InOut)
 include!("rstat.rs");                       // Stage G: running statistics (single workspace handle)

@@ -14,3 +14,63 @@ double lind_gsl_integrand(double x, void *params) {
     __lind_upcall(777, (int)(intptr_t)&io, 0, 0);
     return io;                                       // host wrote f(x) back into io
 }
+
+// --- @generated fdf callback infra for gsl_function_fdf ---
+struct gsl_function_fdf_struct {
+    double (*f)(double x, void *params);
+    double (*df)(double x, void *params);
+    void (*fdf)(double x, void *params, double *f, double *df);
+    void *params;
+};
+typedef struct gsl_function_fdf_struct gsl_function_fdf;
+__attribute__((export_name("lind_fdf_f")))
+double lind_fdf_f(double x, void *params) {
+    (void)params; double io = x;
+    __lind_upcall(780, (int)(intptr_t)&io, 0, 0);
+    return io;
+}
+__attribute__((export_name("lind_fdf_df")))
+double lind_fdf_df(double x, void *params) {
+    (void)params; double io = x;
+    __lind_upcall(781, (int)(intptr_t)&io, 0, 0);
+    return io;
+}
+__attribute__((export_name("lind_fdf_fdf")))
+void lind_fdf_fdf(double x, void *params, double *f, double *df) {
+    (void)params; double io[3]; io[0] = x; io[1] = 0; io[2] = 0;
+    __lind_upcall(782, (int)(intptr_t)io, 0, 0);
+    *f = io[1]; *df = io[2];
+}
+
+// --- @generated vector callback infra for gsl_monte_function (shape: monte) ---
+#include <stddef.h>
+struct gsl_monte_function_struct { double (*f)(double *x, size_t dim, void *params); size_t dim; void *params; };
+typedef struct gsl_monte_function_struct gsl_monte_function;
+__attribute__((export_name("lind_monte_f")))
+double lind_monte_f(double *x, size_t dim, void *params) {
+    (void)params;                                       // dim comes from GSL via the arg
+    double io[dim + 1];                                 // [ x[0..dim) | value ]
+    for (size_t i = 0; i < dim; i++) io[i] = x[i];
+    __lind_upcall(779, (int)(intptr_t)io, (int)dim, 0);
+    return io[dim];                                     // host wrote f(x) into io[dim]
+}
+
+// --- @generated vector callback infra for gsl_odeiv2_system (shape: ode) ---
+#include <stddef.h>
+struct gsl_odeiv2_system_s {
+    int (*function)(double t, const double y[], double dydt[], void *params);
+    int (*jacobian)(double t, const double y[], double *dfdy, double dfdt[], void *params);
+    size_t dimension;
+    void *params;
+};
+typedef struct gsl_odeiv2_system_s gsl_odeiv2_system;
+__attribute__((export_name("lind_ode_rhs")))
+int lind_ode_rhs(double t, const double y[], double dydt[], void *params) {
+    size_t dim = (size_t)(intptr_t)params;              // stashed at driver creation
+    double io[1 + 2 * dim];                             // [ t | y[0..dim) | dydt[0..dim) ]
+    io[0] = t;
+    for (size_t i = 0; i < dim; i++) io[1 + i] = y[i];
+    int st = __lind_upcall(778, (int)(intptr_t)io, (int)dim, 0);
+    for (size_t i = 0; i < dim; i++) dydt[i] = io[1 + dim + i];
+    return st;
+}

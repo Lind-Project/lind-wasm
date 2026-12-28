@@ -225,69 +225,16 @@ __attribute__((export_name("lind_gsl_fft_halfcomplex_unpack")))
 int lind_gsl_fft_halfcomplex_unpack(const double *hc, double *cc, size_t stride, size_t n) { return gsl_fft_halfcomplex_unpack(hc, cc, stride, n); }
 
 // ---------------------------------------------------------------------------
-// Stage E: ODE (gsl_odeiv2) via a VECTOR-valued guest->host callback. The RHS
-// f(t, y[], dydt[]) reads a dim-vector and writes one, so the trampoline packs t + y into a
-// guest scratch array, upcalls (slot 778), and the host writes dydt back into that scratch.
-// The gsl_odeiv2_system is built INSIDE the guest (dimension in params so the trampoline knows
-// dim); the host side remembers each driver's real integrand. Non-stiff steppers only
-// (jacobian = NULL). No engine change. (sys is malloc'd per driver — a small PoC leak, reclaimed
-// at cage teardown.)
+// Stage E: ODE (gsl_odeiv2) via a VECTOR-valued guest->host callback — NOW GENERATED (Phase 4).
+// The carrier (gsl_odeiv2_system + lind_ode_rhs trampoline, slot 778) lives in the shared
+// callbacks_shim.inc.c (#included above); the driver alloc/apply/reset/free wrappers are emitted
+// into ode_shim.inc.c. Hand oracle retained for diffing: stub/src/ode.rs (no longer include!-d).
 // ---------------------------------------------------------------------------
-struct gsl_odeiv2_system_s {
-    int (*function)(double t, const double y[], double dydt[], void *params);
-    int (*jacobian)(double t, const double y[], double *dfdy, double dfdt[], void *params);
-    size_t dimension;
-    void *params;
-};
-typedef struct gsl_odeiv2_step_type_s gsl_odeiv2_step_type;
-typedef struct gsl_odeiv2_driver_s    gsl_odeiv2_driver;
-#define ODE_FN_SLOT 778
-
-// Exported (not static) for the same fpcast reason as lind_gsl_integrand above — the ODE
-// stepper invokes this through the gsl_odeiv2_system function pointer.
-__attribute__((export_name("lind_ode_rhs")))
-int lind_ode_rhs(double t, const double y[], double dydt[], void *params) {
-    size_t dim = (size_t)(intptr_t)params;              // stashed at driver creation
-    double io[1 + 2 * dim];                             // [ t | y[0..dim) | dydt[0..dim) ]
-    io[0] = t;
-    for (size_t i = 0; i < dim; i++) io[1 + i] = y[i];
-    int st = __lind_upcall(ODE_FN_SLOT, (int)(intptr_t)io, (int)dim, 0);
-    for (size_t i = 0; i < dim; i++) dydt[i] = io[1 + dim + i];
-    return st;
-}
-
-extern const gsl_odeiv2_step_type *gsl_odeiv2_step_rk2;
-extern const gsl_odeiv2_step_type *gsl_odeiv2_step_rk4;
-extern const gsl_odeiv2_step_type *gsl_odeiv2_step_rkf45;
-extern const gsl_odeiv2_step_type *gsl_odeiv2_step_rkck;
-extern const gsl_odeiv2_step_type *gsl_odeiv2_step_rk8pd;
-extern gsl_odeiv2_driver *gsl_odeiv2_driver_alloc_y_new(const struct gsl_odeiv2_system_s *sys, const gsl_odeiv2_step_type *T, double hstart, double epsabs, double epsrel);
-extern int  gsl_odeiv2_driver_apply(gsl_odeiv2_driver *d, double *t, double t1, double y[]);
-extern int  gsl_odeiv2_driver_apply_fixed_step(gsl_odeiv2_driver *d, double *t, double h, unsigned long n, double y[]);
-extern int  gsl_odeiv2_driver_reset(gsl_odeiv2_driver *d);
-extern void gsl_odeiv2_driver_free(gsl_odeiv2_driver *d);
-
-__attribute__((export_name("lind_gsl_odeiv2_driver_alloc_y_new")))
-gsl_odeiv2_driver *lind_gsl_odeiv2_driver_alloc_y_new(int type_idx, size_t dim, double hstart, double epsabs, double epsrel) {
-    const gsl_odeiv2_step_type *tbl[] = { 0, gsl_odeiv2_step_rk2, gsl_odeiv2_step_rk4,
-                                          gsl_odeiv2_step_rkf45, gsl_odeiv2_step_rkck, gsl_odeiv2_step_rk8pd };
-    if (type_idx < 1 || type_idx > 5) return 0;
-    struct gsl_odeiv2_system_s *sys = malloc(sizeof *sys);   // must outlive the driver
-    if (!sys) return 0;
-    sys->function = lind_ode_rhs;
-    sys->jacobian = 0;                                       // non-stiff steppers only
-    sys->dimension = dim;
-    sys->params = (void *)(intptr_t)dim;                    // trampoline reads dim from here
-    return gsl_odeiv2_driver_alloc_y_new(sys, tbl[type_idx], hstart, epsabs, epsrel);
-}
-__attribute__((export_name("lind_gsl_odeiv2_driver_apply")))
-int lind_gsl_odeiv2_driver_apply(gsl_odeiv2_driver *d, double *t, double t1, double y[]) { return gsl_odeiv2_driver_apply(d, t, t1, y); }
-__attribute__((export_name("lind_gsl_odeiv2_driver_apply_fixed_step")))
-int lind_gsl_odeiv2_driver_apply_fixed_step(gsl_odeiv2_driver *d, double *t, double h, unsigned long n, double y[]) { return gsl_odeiv2_driver_apply_fixed_step(d, t, h, n, y); }
-__attribute__((export_name("lind_gsl_odeiv2_driver_reset")))
-int lind_gsl_odeiv2_driver_reset(gsl_odeiv2_driver *d) { return gsl_odeiv2_driver_reset(d); }
-__attribute__((export_name("lind_gsl_odeiv2_driver_free")))
-void lind_gsl_odeiv2_driver_free(gsl_odeiv2_driver *d) { gsl_odeiv2_driver_free(d); }
+#include "generated/ode_shim.inc.c"           // Phase 4: GENERATED ODE driver family (vector callback)
+#include "generated/monte_plain_shim.inc.c"   // Phase 5: GENERATED Monte Carlo (plain) — vector oneshot callback
+#include "generated/monte_miser_shim.inc.c"   // Phase 5: GENERATED Monte Carlo (miser)
+#include "generated/monte_vegas_shim.inc.c"   // Phase 5: GENERATED Monte Carlo (vegas)
+#include "generated/root_fdfsolver_shim.inc.c" // Phase 6: GENERATED root_fdfsolver (fdf 3-callback carrier)
 
 // ---------------------------------------------------------------------------
 // Stage F: wavelet transforms (no callbacks). A type-pointer constructor

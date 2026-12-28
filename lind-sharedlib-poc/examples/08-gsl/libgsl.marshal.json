@@ -14730,11 +14730,29 @@
     },
     {
       "name":"gsl_monte_miser_integrate",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"callback","carrier":"gsl_monte_function"},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"in","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"in","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"scalar","type":"unsigned long","size":4},
+        {"kind":"scalar","type":"unsigned long","size":4},
+        {"kind":"handle","handle_class":"gsl_rng"},
+        {"kind":"handle","handle_class":"gsl_monte_miser_state"},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"out","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"out","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]}
+      ],
       "warnings":[
-        "arg0 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_monte_function' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg0: callback carrier 'gsl_monte_function' — callback arg (trampoline emitted from config)"
       ]
     },
     {
@@ -17323,11 +17341,29 @@
     },
     {
       "name":"gsl_monte_plain_integrate",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"callback","carrier":"gsl_monte_function"},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"in","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"in","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"scalar","type":"unsigned long","size":4},
+        {"kind":"scalar","type":"unsigned long","size":4},
+        {"kind":"handle","handle_class":"gsl_rng"},
+        {"kind":"handle","handle_class":"gsl_monte_plain_state"},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"out","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"out","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]}
+      ],
       "warnings":[
-        "arg0 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_monte_function' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg0: callback carrier 'gsl_monte_function' — callback arg (trampoline emitted from config)"
       ]
     },
     {
@@ -30513,14 +30549,15 @@
     },
     {
       "name":"gsl_root_fdfsolver_set",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_root_fdfsolver"},
+        {"kind":"callback","carrier":"gsl_function_fdf"},
+        {"kind":"scalar","type":"double","size":8}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_function_fdf' not fully resolvable — force_local",
-        "arg1: pointer direction undetermined",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
@@ -51532,11 +51569,29 @@
     },
     {
       "name":"gsl_monte_vegas_integrate",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"callback","carrier":"gsl_monte_function"},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"in","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"in","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"scalar","type":"unsigned long","size":4},
+        {"kind":"scalar","type":"unsigned long","size":4},
+        {"kind":"handle","handle_class":"gsl_rng"},
+        {"kind":"handle","handle_class":"gsl_monte_vegas_state"},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"out","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"out","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]}
+      ],
       "warnings":[
-        "arg0 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_monte_function' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg0: callback carrier 'gsl_monte_function' — callback arg (trampoline emitted from config)"
       ]
     },
     {
@@ -60591,15 +60646,31 @@
     },
     {
       "name":"gsl_odeiv2_step_apply",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_odeiv2_step"},
+        {"kind":"scalar","type":"double","size":8},
+        {"kind":"scalar","type":"double","size":8},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"inout","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"inout","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"in","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"inout","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"callback","carrier":"gsl_odeiv2_system"}
+      ],
       "warnings":[
         "arg3: direction unobserved (escapes to callee?) — defaulted to INOUT",
         "arg4: direction unobserved (escapes to callee?) — defaulted to INOUT",
         "arg6: direction unobserved (escapes to callee?) — defaulted to INOUT",
-        "arg7 field 'function': pointer to fn/unresolved — not marshalable",
-        "arg7 field 'jacobian': pointer to fn/unresolved — not marshalable",
-        "arg7: struct 'gsl_odeiv2_system' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg7: callback carrier 'gsl_odeiv2_system' — callback arg (trampoline emitted from config)"
       ]
     },
     {
@@ -65803,9 +65874,7 @@
       "name":"gsl_odeiv2_driver_alloc_y_new",
       "decision":"force_local",
       "warnings":[
-        "arg0 field 'function': pointer to fn/unresolved — not marshalable",
-        "arg0 field 'jacobian': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_odeiv2_system' not fully resolvable — force_local",
+        "arg0: callback carrier 'gsl_odeiv2_system' — callback arg (trampoline emitted from config)",
         "arg1 field 'alloc': pointer to fn/unresolved — not marshalable",
         "arg1 field 'apply': pointer to fn/unresolved — not marshalable",
         "arg1 field 'set_driver': pointer to fn/unresolved — not marshalable",
@@ -65829,9 +65898,7 @@
       "name":"gsl_odeiv2_driver_alloc_yp_new",
       "decision":"force_local",
       "warnings":[
-        "arg0 field 'function': pointer to fn/unresolved — not marshalable",
-        "arg0 field 'jacobian': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_odeiv2_system' not fully resolvable — force_local",
+        "arg0: callback carrier 'gsl_odeiv2_system' — callback arg (trampoline emitted from config)",
         "arg1 field 'alloc': pointer to fn/unresolved — not marshalable",
         "arg1 field 'apply': pointer to fn/unresolved — not marshalable",
         "arg1 field 'set_driver': pointer to fn/unresolved — not marshalable",
@@ -65846,9 +65913,7 @@
       "name":"gsl_odeiv2_driver_alloc_standard_new",
       "decision":"force_local",
       "warnings":[
-        "arg0 field 'function': pointer to fn/unresolved — not marshalable",
-        "arg0 field 'jacobian': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_odeiv2_system' not fully resolvable — force_local",
+        "arg0: callback carrier 'gsl_odeiv2_system' — callback arg (trampoline emitted from config)",
         "arg1 field 'alloc': pointer to fn/unresolved — not marshalable",
         "arg1 field 'apply': pointer to fn/unresolved — not marshalable",
         "arg1 field 'set_driver': pointer to fn/unresolved — not marshalable",
@@ -65863,9 +65928,7 @@
       "name":"gsl_odeiv2_driver_alloc_scaled_new",
       "decision":"force_local",
       "warnings":[
-        "arg0 field 'function': pointer to fn/unresolved — not marshalable",
-        "arg0 field 'jacobian': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_odeiv2_system' not fully resolvable — force_local",
+        "arg0: callback carrier 'gsl_odeiv2_system' — callback arg (trampoline emitted from config)",
         "arg1 field 'alloc': pointer to fn/unresolved — not marshalable",
         "arg1 field 'apply': pointer to fn/unresolved — not marshalable",
         "arg1 field 'set_driver': pointer to fn/unresolved — not marshalable",
@@ -68282,22 +68345,47 @@
     },
     {
       "name":"gsl_odeiv2_evolve_apply",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_odeiv2_evolve"},
+        {"kind":"handle","handle_class":"gsl_odeiv2_control"},
+        {"kind":"handle","handle_class":"gsl_odeiv2_step"},
+        {"kind":"callback","carrier":"gsl_odeiv2_system"},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"inout","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"scalar","type":"double","size":8},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"inout","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"inout","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]}
+      ],
       "warnings":[
-        "arg3 field 'function': pointer to fn/unresolved — not marshalable",
-        "arg3 field 'jacobian': pointer to fn/unresolved — not marshalable",
-        "arg3: struct 'gsl_odeiv2_system' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg3: callback carrier 'gsl_odeiv2_system' — callback arg (trampoline emitted from config)"
       ]
     },
     {
       "name":"gsl_odeiv2_evolve_apply_fixed_step",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_odeiv2_evolve"},
+        {"kind":"handle","handle_class":"gsl_odeiv2_control"},
+        {"kind":"handle","handle_class":"gsl_odeiv2_step"},
+        {"kind":"callback","carrier":"gsl_odeiv2_system"},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"inout","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]},
+        {"kind":"scalar","type":"double","size":8},
+        {"kind":"ptr","type":"<ptr>","size":4,"dir":"inout","size_kind":"const","const_size":8,"pointee":[
+          {"kind":"scalar","type":"double","size":8}
+        ]}
+      ],
       "warnings":[
-        "arg3 field 'function': pointer to fn/unresolved — not marshalable",
-        "arg3 field 'jacobian': pointer to fn/unresolved — not marshalable",
-        "arg3: struct 'gsl_odeiv2_system' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg3: callback carrier 'gsl_odeiv2_system' — callback arg (trampoline emitted from config)"
       ]
     },
     {

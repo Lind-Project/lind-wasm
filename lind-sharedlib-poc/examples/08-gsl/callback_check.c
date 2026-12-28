@@ -82,7 +82,32 @@ double gsl_min_fminimizer_x_upper(void *s);
 void   gsl_min_fminimizer_free(void *s);
 int    gsl_min_test_interval(double lo, double hi, double epsabs, double epsrel);
 
+/* Phase 6: gsl_function_fdf — root finding with derivatives (3 scalar callbacks f/df/fdf, slots 780/781/782) */
+typedef struct { double (*f)(double x, void *p); double (*df)(double x, void *p);
+                 void (*fdf)(double x, void *p, double *f, double *df); void *params; } gsl_function_fdf;
+extern void *gsl_root_fdfsolver_newton;   /* library-owned type descriptor (opaque) */
+void  *gsl_root_fdfsolver_alloc(void *T);
+int    gsl_root_fdfsolver_set(void *s, const gsl_function_fdf *fdf, double root);
+int    gsl_root_fdfsolver_iterate(void *s);
+double gsl_root_fdfsolver_root(void *s);
+void   gsl_root_fdfsolver_free(void *s);
+
+/* Phase 5: Monte Carlo — gsl_monte_function is a VECTOR carrier (vec-in/scalar-out), slot 779 */
+typedef struct { double (*f)(double *x, size_t dim, void *params); size_t dim; void *params; } gsl_monte_function;
+extern void *gsl_rng_mt19937;        /* library-owned rng type descriptor (opaque) */
+void  *gsl_rng_alloc(const void *T);
+void   gsl_rng_free(void *r);
+void  *gsl_monte_plain_alloc(size_t dim);
+int    gsl_monte_plain_init(void *s);
+int    gsl_monte_plain_integrate(const gsl_monte_function *f, const double xl[], const double xu[],
+                                 size_t dim, size_t calls, void *r, void *s, double *result, double *abserr);
+void   gsl_monte_plain_free(void *s);
+
 /* native integrands — never seen by the sandbox; the host runs them via the upcall */
+static double mc_one(double *x, size_t dim, void *p) { (void)x; (void)dim; (void)p; return 1.0; } /* ∫ over unit box = 1, variance 0 */
+static double fdf_f(double x, void *p)  { (void)p; return x * x - 2.0; }                           /* root = sqrt(2) */
+static double fdf_df(double x, void *p) { (void)p; return 2.0 * x; }
+static void   fdf_fdf(double x, void *p, double *f, double *df) { (void)p; *f = x * x - 2.0; *df = 2.0 * x; }
 static double sq(double x, void *p)        { (void)p; return x * x; }               /* ∫ on [0,1] = 1/3 */
 static double quad_root(double x, void *p) { (void)p; return x * x - 2.0; }          /* root = sqrt(2)   */
 static double parab(double x, void *p)     { (void)p; return (x - 2.0) * (x - 2.0) + 1.0; } /* min at x=2 */
@@ -231,6 +256,39 @@ int main(void) {
     total++; pass += mc;
     printf("min_fminimizer brent: min of (x-2)^2+1 at x=%.9f (iters=%d, expect 2.0) -> %s\n",
            xm, mit, mc ? "PASS" : "FAIL");
+
+    /* root finding WITH derivatives (FDF carrier, 3 callbacks): Newton on x^2-2, guess 1.5 -> sqrt(2).
+     * Each iterate upcalls f/df (or fdf) via slots 780/781/782; the solver STORES the 3-callback carrier. */
+    {
+        gsl_function_fdf FDF = { fdf_f, fdf_df, fdf_fdf, 0 };
+        void *fs = gsl_root_fdfsolver_alloc(gsl_root_fdfsolver_newton);
+        gsl_root_fdfsolver_set(fs, &FDF, 1.5);
+        double xr = 1.5;
+        for (int i = 0; i < 30; i++) { gsl_root_fdfsolver_iterate(fs); xr = gsl_root_fdfsolver_root(fs); }
+        gsl_root_fdfsolver_free(fs);
+        int fc = near(xr, 1.4142135623730951, 1e-9);
+        total++; pass += fc;
+        printf("root_fdfsolver newton: x^2-2 root=%.9f (expect 1.414213562) -> %s\n", xr, fc ? "PASS" : "FAIL");
+    }
+
+    /* Monte Carlo (VECTOR callback, slot 779): integral of f(x)=1 over [0,1]^2 = 1 exactly.
+     * A constant integrand has zero variance, so the result is sampling-independent (abserr 0) —
+     * a deterministic gate for the vector-in/scalar-out upcall. */
+    {
+        void *rng = gsl_rng_alloc(gsl_rng_mt19937);
+        void *ps  = gsl_monte_plain_alloc(2);
+        gsl_monte_plain_init(ps);
+        gsl_monte_function MC = { mc_one, 2, 0 };
+        double xl[2] = { 0.0, 0.0 }, xu[2] = { 1.0, 1.0 };
+        double mres = 0, merr = 0;
+        gsl_monte_plain_integrate(&MC, xl, xu, 2, 1000, rng, ps, &mres, &merr);
+        gsl_monte_plain_free(ps);
+        gsl_rng_free(rng);
+        int mcc = near(mres, 1.0, 1e-9);
+        total++; pass += mcc;
+        printf("monte_plain: integral of 1 over [0,1]^2 = %.9f (expect 1.0) -> %s\n",
+               mres, mcc ? "PASS" : "FAIL");
+    }
 
     printf("-----------------------------------------------------\n");
     printf("callback baseline: %d/%d PASS\n", pass, total);

@@ -92,9 +92,56 @@ void   gsl_eigen_symm_free(void *w);
 /* Tier-2 linalg QR (generated, free fns) */
 int    gsl_linalg_QR_decomp(void *A, void *tau);
 int    gsl_linalg_QR_solve(const void *QR, const void *tau, const void *b, void *x);
+/* Stage B: numerical integration via guest->host callbacks. The app fills a gsl_function with
+ * its own integrand (runs NATIVELY on the host); the QAG algorithm runs SANDBOXED and calls
+ * back out once per sample point. */
+typedef struct { double (*function)(double x, void *params); void *params; } gsl_function;
+int   gsl_integration_qng(const gsl_function *f, double a, double b, double epsabs, double epsrel,
+                          double *result, double *abserr, size_t *neval);
+void *gsl_integration_workspace_alloc(size_t n);
+void  gsl_integration_workspace_free(void *w);
+int   gsl_integration_qags(const gsl_function *f, double a, double b, double epsabs, double epsrel,
+                           size_t limit, void *w, double *result, double *abserr);
 
+/* the app's integrand: x^2 (never seen by the sandbox — it runs here on the host) */
+static double demo_sq(double x, void *params) { (void)params; return x * x; }
+
+/* Stage B2: 1D root-finding + minimization. Solver objects store the gsl_function and the app
+ * drives an iterate loop; the integrand runs natively on the host via the same slot-777 upcall. */
+#define GSL_CONTINUE (-2)
+extern void *gsl_root_fsolver_brent;    /* library-owned TYPE descriptor (opaque) */
+void  *gsl_root_fsolver_alloc(void *T);
+int    gsl_root_fsolver_set(void *s, const gsl_function *f, double lo, double hi);
+int    gsl_root_fsolver_iterate(void *s);
+double gsl_root_fsolver_root(void *s);
+double gsl_root_fsolver_x_lower(void *s);
+double gsl_root_fsolver_x_upper(void *s);
+void   gsl_root_fsolver_free(void *s);
+int    gsl_root_test_interval(double lo, double hi, double epsabs, double epsrel);
+extern void *gsl_min_fminimizer_brent;
+void  *gsl_min_fminimizer_alloc(void *T);
+int    gsl_min_fminimizer_set(void *s, const gsl_function *f, double xmin, double lo, double hi);
+int    gsl_min_fminimizer_iterate(void *s);
+double gsl_min_fminimizer_x_minimum(void *s);
+double gsl_min_fminimizer_x_lower(void *s);
+double gsl_min_fminimizer_x_upper(void *s);
+void   gsl_min_fminimizer_free(void *s);
+int    gsl_min_test_interval(double lo, double hi, double epsabs, double epsrel);
+
+static double demo_quad_root(double x, void *p) { (void)p; return x * x - 2.0; }        /* root at sqrt(2) */
+static double demo_parab(double x, void *p) { (void)p; return (x - 2.0) * (x - 2.0) + 1.0; } /* min at x=2 */
 static double dabs(double v) { return v < 0 ? -v : v; }
 
+/* Stage E: ODE right-hand sides (run natively on the host; the stepper runs sandboxed). */
+typedef struct { int (*function)(double t, const double y[], double dydt[], void *params);
+                 int (*jacobian)(double t, const double y[], double *dfdy, double dfdt[], void *params);
+                 size_t dimension; void *params; } gsl_odeiv2_system;
+extern void *gsl_odeiv2_step_rk4;
+void *gsl_odeiv2_driver_alloc_y_new(const gsl_odeiv2_system *sys, void *T, double hstart, double epsabs, double epsrel);
+int   gsl_odeiv2_driver_apply(void *d, double *t, double t1, double y[]);
+void  gsl_odeiv2_driver_free(void *d);
+static int ode_decay(double t, const double y[], double dydt[], void *p) { (void)t; (void)p; dydt[0] = -y[0]; return 0; }      /* y' = -y  -> e^-t   */
+static int ode_osc(double t, const double y[], double dydt[], void *p)   { (void)t; (void)p; dydt[0] = y[1]; dydt[1] = -y[0]; return 0; } /* harmonic */
 
 /* Stage F: wavelet transforms (no callbacks). Type pointer + workspace handle + in-place array. */
 extern void *gsl_wavelet_daubechies;
@@ -324,9 +371,50 @@ int main(void) {
            sv, sd, si, se, ok ? "OK" : "FAIL");
     gsl_spline_free(spl); gsl_interp_accel_free(acc);
 
-    
-    
-    
+    /* Stage B callback: integrate x^2 on [0,1] (= 1/3). The integrand demo_sq runs natively on
+     * the host; the sandboxed QAG algorithm calls back out to it once per sample point via an
+     * upcall. Validates the guest->host callback round trip end to end. */
+    gsl_function F; F.function = demo_sq; F.params = NULL;
+    double ri = 0, ei = 0; size_t neval = 0;
+    gsl_integration_qng(&F, 0.0, 1.0, 1e-9, 1e-9, &ri, &ei, &neval);
+    void *iw = gsl_integration_workspace_alloc(100);
+    double rq = 0, eq = 0;
+    gsl_integration_qags(&F, 0.0, 1.0, 1e-9, 1e-9, 100, iw, &rq, &eq);
+    gsl_integration_workspace_free(iw);
+    int iok = (ri > 1.0/3.0 - 1e-6 && ri < 1.0/3.0 + 1e-6) &&
+              (rq > 1.0/3.0 - 1e-6 && rq < 1.0/3.0 + 1e-6);
+    printf("gsl_integration x^2 on [0,1]: qng=%g (neval=%zu) qags=%g -> %s   (expect 0.333333)\n",
+           ri, neval, rq, iok ? "OK" : "FAIL");
+
+    /* Stage B2 root-finding: solve x^2 - 2 = 0 on [0,2] (root = sqrt 2). The solver stores the
+     * integrand at set(); the app drives the iterate loop; each iterate calls back to the host. */
+    gsl_function RF; RF.function = demo_quad_root; RF.params = NULL;
+    void *rs = gsl_root_fsolver_alloc(gsl_root_fsolver_brent);
+    gsl_root_fsolver_set(rs, &RF, 0.0, 2.0);
+    double root = 0; int rit = 0, rst;
+    do {
+        gsl_root_fsolver_iterate(rs);
+        root = gsl_root_fsolver_root(rs);
+        rst = gsl_root_test_interval(gsl_root_fsolver_x_lower(rs), gsl_root_fsolver_x_upper(rs), 0.0, 1e-9);
+    } while (rst == GSL_CONTINUE && ++rit < 100);
+    gsl_root_fsolver_free(rs);
+    printf("gsl_root_fsolver brent: x^2-2 root=%.9f (iters=%d) -> %s   (expect 1.414213562)\n",
+           root, rit, dabs(root - 1.4142135623730951) < 1e-6 ? "OK" : "FAIL");
+
+    /* Stage B2 minimization: minimize (x-2)^2 + 1 on [0,5], guess 1 (min at x=2). */
+    gsl_function MF; MF.function = demo_parab; MF.params = NULL;
+    void *ms = gsl_min_fminimizer_alloc(gsl_min_fminimizer_brent);
+    gsl_min_fminimizer_set(ms, &MF, 1.0, 0.0, 5.0);
+    double xm = 0; int mit = 0, mst;
+    do {
+        gsl_min_fminimizer_iterate(ms);
+        xm = gsl_min_fminimizer_x_minimum(ms);
+        mst = gsl_min_test_interval(gsl_min_fminimizer_x_lower(ms), gsl_min_fminimizer_x_upper(ms), 1e-9, 0.0);
+    } while (mst == GSL_CONTINUE && ++mit < 100);
+    gsl_min_fminimizer_free(ms);
+    printf("gsl_min_fminimizer brent: min of (x-2)^2+1 at x=%.9f (iters=%d) -> %s   (expect 2.0)\n",
+           xm, mit, dabs(xm - 2.0) < 1e-5 ? "OK" : "FAIL");
+
     /* Stage C FFT (a) complex radix-2, n=8: a constant signal transforms to a single DC spike
      * (bin 0 = n, rest 0); and forward+inverse round-trips to the original (GSL inverse is
      * normalized). The transform runs IN PLACE on the caller's array via Arg::InOut. */
@@ -431,7 +519,23 @@ int main(void) {
     gsl_vector_float_free(fx); gsl_vector_float_free(fy); gsl_vector_float_free(fvx); gsl_vector_float_free(fvy);
     gsl_matrix_float_free(fA);
 
-    
+    /* Stage E ODE: integrate two systems whose RHS runs natively on the host while the rk4
+     * stepper runs sandboxed; each step upcalls the RHS (a vector-valued callback). (a) y' = -y,
+     * y(0)=1 -> y(1) = e^-1 = 0.367879. (b) harmonic y0'=y1, y1'=-y0, y(0)=[1,0] -> y(pi)=[-1,0]. */
+    gsl_odeiv2_system sysd = { ode_decay, NULL, 1, NULL };
+    void *drv = gsl_odeiv2_driver_alloc_y_new(&sysd, gsl_odeiv2_step_rk4, 1e-6, 1e-9, 1e-9);
+    double ot = 0.0, yv[1] = {1.0};
+    gsl_odeiv2_driver_apply(drv, &ot, 1.0, yv);
+    gsl_odeiv2_driver_free(drv);
+    gsl_odeiv2_system syso = { ode_osc, NULL, 2, NULL };
+    void *drv2 = gsl_odeiv2_driver_alloc_y_new(&syso, gsl_odeiv2_step_rk4, 1e-6, 1e-9, 1e-9);
+    double ot2 = 0.0, yo[2] = {1.0, 0.0};
+    gsl_odeiv2_driver_apply(drv2, &ot2, 3.14159265358979324, yo);
+    gsl_odeiv2_driver_free(drv2);
+    int odeok = dabs(yv[0] - 0.36787944117144233) < 1e-6 && dabs(yo[0] + 1.0) < 1e-5 && dabs(yo[1]) < 1e-5;
+    printf("gsl_odeiv2 rk4: decay y(1)=%.6f (0.367879) osc y(pi)=[%.5f,%.5f] ([-1,0]) -> %s\n",
+           yv[0], yo[0], yo[1], odeok ? "OK" : "FAIL");
+
     /* Stage F wavelet: a Daubechies-4 forward then inverse transform round-trips to the original
      * (n=8, a power of two). Type descriptor is opaque; the wavelet and workspace are handles;
      * the transform runs in place via Arg::InOut. */

@@ -48,17 +48,46 @@ CARRIERS_USED = set()   # carriers actually referenced by emitted callback wrapp
 # lifetime; iterate/free have no callback arg of their own but must push/drop the stored
 # integrand, so they're named explicitly here. Flatten into per-function role lookups.
 CB_STORED = ANN.get("callback_stored", {})
-STORED_SET  = {}   # set func    -> (family spec, key_arg)
+STORED_SET  = {}   # set func    -> (family spec, key_arg)   [scalar gsl_function carriers]
 STORED_ITER = {}   # iterate func-> (family spec, key_arg)
 STORED_FREE = {}   # free func   -> (family spec, key_arg)
+# fdf families (carrier kind == "fdf", 3 callbacks) route through the dedicated fdf path, not the
+# scalar stored path — the binding is a 4-tuple (f,df,fdf,params) and the static carrier has 3 fns.
+_CALLBACKS_ANN = ANN.get("callbacks", {})
+FDF_SET, FDF_ITER, FDF_FREE = {}, {}, {}
 for _fam, _spec in CB_STORED.items():
     _ka = _spec.get("key_arg", 0)
-    STORED_SET[_spec["set"]] = (_spec, _ka)
+    _is_fdf = _CALLBACKS_ANN.get(_spec["carrier"], {}).get("kind") == "fdf"
+    _S, _I, _F = (FDF_SET, FDF_ITER, FDF_FREE) if _is_fdf else (STORED_SET, STORED_ITER, STORED_FREE)
+    _S[_spec["set"]] = (_spec, _ka)
     for _it in _spec.get("iterate", []):
-        STORED_ITER[_it] = (_spec, _ka)
+        _I[_it] = (_spec, _ka)
     if _spec.get("free"):
-        STORED_FREE[_spec["free"]] = (_spec, _ka)
+        _F[_spec["free"]] = (_spec, _ka)
 STORED_STATICS = {}   # carrier -> C static carrier var name (one per module, for stored `set`)
+
+# Vector-valued callback families (Phase 4): the carrier passes ARRAYS across the boundary
+# (ODE: f(t, y[], dydt[])), and the consumer (driver) keeps it across many apply() calls. The
+# app's system struct is read at `alloc` (binding fn+params+dimension to the driver token in a
+# host-side map), the carrier is rebuilt ENTIRELY inside the guest around a vector trampoline,
+# and the binding is pushed active (via the carrier's vector stack) around each apply/reset.
+# Unlike stored (scalar) families there is no `set`/`_iterate` — the binding happens at alloc.
+CB_VECTOR = ANN.get("callback_vector", {})
+VECTOR_ALLOC = {}   # alloc func   -> (family spec, carrier)
+VECTOR_APPLY = {}   # apply func   -> (family spec, carrier)
+VECTOR_FREE  = {}   # free func    -> (family spec, carrier)
+for _fam, _spec in CB_VECTOR.items():
+    _car = _spec["carrier"]
+    VECTOR_ALLOC[_spec["alloc"]["name"]] = (_spec, _car)
+    for _ap in _spec.get("apply", {}):
+        VECTOR_APPLY[_ap] = (_spec, _car)
+    if _spec.get("free"):
+        VECTOR_FREE[_spec["free"]] = (_spec, _car)
+
+# Vector carriers used ONESHOT (e.g. Monte Carlo integrand): the carrier is passed to a single
+# call and sampled within it, like the scalar gsl_function integrators but vector-in. No binding
+# map — the stub reads (fn,params) from the passed carrier and pushes it active for that call.
+CB_VECTOR_ONESHOT = ANN.get("callback_vector_oneshot", {})   # consumer func -> {carrier, dim_arg}
 
 def class_const(hc):
     return "CLASS_" + hc.replace("gsl_", "").upper()
@@ -235,6 +264,10 @@ def callback_infra_rust(carrier, spec):
     """Shared Rust infra for one carrier, emitted ONCE: the repr(C) carrier mirror, the
     active-integrand stack, the RAII guard, the slot handler, and the registration hook
     lib() calls. Mirrors the hand lib.rs gsl_function_upcall + integration.rs ActiveGuard."""
+    if spec.get("kind") == "vector":
+        return callback_vector_infra_rust_one(carrier, spec)
+    if spec.get("kind") == "fdf":
+        return callback_fdf_infra_rust(carrier, spec)
     s, g = carrier_rust_struct(carrier), carrier_rust_struct(carrier) + "Guard"
     stack, slot, handler = spec["active_stack"], spec["slot"], spec["handler"]
     return f'''// --- @generated callback infra for {carrier}: double(double, void*) ---
@@ -283,11 +316,16 @@ fn {handler}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
 def callback_register_rust(carriers):
     """ONE registration hook for all carriers, called from lib()'s init before sandbox start.
     (Replaces the per-carrier hook so emitting several carriers doesn't collide.)"""
-    lines = "\n".join(
-        f"    register_upcall({CALLBACKS[c]['slot']}, Box::new({CALLBACKS[c]['handler']}));"
-        for c in carriers)
+    out = []
+    for c in carriers:
+        sp = CALLBACKS[c]
+        if sp.get("kind") == "fdf":
+            for role in ("f", "df", "fdf"):
+                out.append(f"    register_upcall({sp['slots'][role]}, Box::new({sp['handlers'][role]}));")
+        else:
+            out.append(f"    register_upcall({sp['slot']}, Box::new({sp['handler']}));")
     return ("// Called from lib()'s init, BEFORE the sandbox is created.\n"
-            "pub fn register_callback_upcalls() {\n" + lines + "\n}\n")
+            "pub fn register_callback_upcalls() {\n" + "\n".join(out) + "\n}\n")
 
 def callback_stored_infra_rust():
     """Shared store for STORED-lifetime callbacks, emitted ONCE when any stored family exists:
@@ -300,10 +338,224 @@ def callback_stored_infra_rust():
             '    CALLBACK_STORED_FNS.get_or_init(|| Mutex::new(HashMap::new()))\n'
             '}\n')
 
+def callback_fdf_infra_rust(carrier, spec):
+    """Rust infra for an FDF carrier (3 scalar callbacks f/df/fdf), emitted ONCE: the active stack
+    (4-tuple (f,df,fdf,params)), the RAII guard, and the three slot handlers. f/df are the scalar
+    double->double shape (like gsl_function_upcall); fdf writes two outputs. The carrier is built
+    in-guest around three trampolines; the (f,df,fdf,params) binding is held in the fdf store."""
+    g = carrier_rust_struct(carrier) + "Guard"
+    stack = spec["active_stack"]; sl = spec["slots"]; hd = spec["handlers"]
+    return f'''// --- @generated fdf callback infra for {carrier}: f/df: double(double,void*), fdf writes both ---
+thread_local! {{
+    static {stack}: core::cell::RefCell<Vec<(usize, usize, usize, usize)>> =
+        const {{ core::cell::RefCell::new(Vec::new()) }};
+}}
+
+// RAII: push the active (f, df, fdf, params) for one guest call (set/iterate), pop on drop.
+struct {g};
+impl {g} {{
+    fn from_parts(ff: usize, df: usize, fdf: usize, pp: usize) -> Self {{
+        {stack}.with(|st| st.borrow_mut().push((ff, df, fdf, pp)));
+        {g}
+    }}
+}}
+impl Drop for {g} {{
+    fn drop(&mut self) {{ {stack}.with(|st| {{ st.borrow_mut().pop(); }}); }}
+}}
+
+// slot {sl['f']}: f(x) — scratch `double` = x; run native f, write f(x) back.
+fn {hd['f']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let addr = a[0];
+    let xb = match ctx.read_bytes(addr, 8) {{ Some(b) if b.len() == 8 => b, _ => return 0 }};
+    let x = f64::from_le_bytes(xb.try_into().unwrap());
+    let (ff, _df, _fdf, pp) = {stack}.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0, 0)));
+    let y = if ff != 0 {{
+        let f: extern "C" fn(f64, *mut c_void) -> f64 = unsafe {{ core::mem::transmute(ff) }};
+        f(x, pp as *mut c_void)
+    }} else {{ 0.0 }};
+    ctx.write_bytes(addr, &y.to_le_bytes());
+    0
+}}
+
+// slot {sl['df']}: df(x) — scratch `double` = x; run native df, write df(x) back.
+fn {hd['df']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let addr = a[0];
+    let xb = match ctx.read_bytes(addr, 8) {{ Some(b) if b.len() == 8 => b, _ => return 0 }};
+    let x = f64::from_le_bytes(xb.try_into().unwrap());
+    let (_ff, df, _fdf, pp) = {stack}.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0, 0)));
+    let y = if df != 0 {{
+        let f: extern "C" fn(f64, *mut c_void) -> f64 = unsafe {{ core::mem::transmute(df) }};
+        f(x, pp as *mut c_void)
+    }} else {{ 0.0 }};
+    ctx.write_bytes(addr, &y.to_le_bytes());
+    0
+}}
+
+// slot {sl['fdf']}: fdf(x) -> (f, df) — scratch `[ x | f | df ]`; run native fdf, write f@8, df@16.
+fn {hd['fdf']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let addr = a[0];
+    let xb = match ctx.read_bytes(addr, 8) {{ Some(b) if b.len() == 8 => b, _ => return 0 }};
+    let x = f64::from_le_bytes(xb.try_into().unwrap());
+    let (_ff, _df, fdf, pp) = {stack}.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0, 0)));
+    let (mut fv, mut dv) = (0f64, 0f64);
+    if fdf != 0 {{
+        let f: extern "C" fn(f64, *mut c_void, *mut f64, *mut f64) =
+            unsafe {{ core::mem::transmute(fdf) }};
+        f(x, pp as *mut c_void, &mut fv, &mut dv);
+    }}
+    ctx.write_bytes(addr + 8, &fv.to_le_bytes());
+    ctx.write_bytes(addr + 16, &dv.to_le_bytes());
+    0
+}}
+'''
+
+def callback_fdf_store_rust():
+    """Shared store for FDF stored families, emitted ONCE: solver token -> (f, df, fdf, params)."""
+    return ('// --- @generated fdf-callback binding store (shared by root_fdfsolver) ---\n'
+            'static CALLBACK_FDF_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize, usize)>>> = OnceLock::new();\n'
+            'fn callback_fdf_fns() -> &\'static Mutex<HashMap<u64, (usize, usize, usize, usize)>> {\n'
+            '    CALLBACK_FDF_FNS.get_or_init(|| Mutex::new(HashMap::new()))\n'
+            '}\n')
+
+def callback_fdf_infra_c(carrier, spec):
+    """C infra for an FDF carrier: the carrier struct (f, df, fdf, params) + three exported
+    trampolines. Exported (not static) for the same fpcast reason as the scalar trampoline."""
+    tag = spec["struct_tag"]; sl = spec["slots"]; tr = spec["trampolines"]
+    return f'''// --- @generated fdf callback infra for {carrier} ---
+struct {tag} {{
+    double (*f)(double x, void *params);
+    double (*df)(double x, void *params);
+    void (*fdf)(double x, void *params, double *f, double *df);
+    void *params;
+}};
+typedef struct {tag} {carrier};
+__attribute__((export_name("{tr['f']}")))
+double {tr['f']}(double x, void *params) {{
+    (void)params; double io = x;
+    __lind_upcall({sl['f']}, (int)(intptr_t)&io, 0, 0);
+    return io;
+}}
+__attribute__((export_name("{tr['df']}")))
+double {tr['df']}(double x, void *params) {{
+    (void)params; double io = x;
+    __lind_upcall({sl['df']}, (int)(intptr_t)&io, 0, 0);
+    return io;
+}}
+__attribute__((export_name("{tr['fdf']}")))
+void {tr['fdf']}(double x, void *params, double *f, double *df) {{
+    (void)params; double io[3]; io[0] = x; io[1] = 0; io[2] = 0;
+    __lind_upcall({sl['fdf']}, (int)(intptr_t)io, 0, 0);
+    *f = io[1]; *df = io[2];
+}}
+'''
+
+def _vector_guard_rust(carrier, stack):
+    """The RAII active-binding guard (from_parts(fp,pp) push/pop) — shared by all vector shapes."""
+    g = carrier_rust_struct(carrier) + "Guard"
+    return f'''thread_local! {{
+    static {stack}: core::cell::RefCell<Vec<(usize, usize)>> =
+        const {{ core::cell::RefCell::new(Vec::new()) }};
+}}
+
+// RAII: push the active (fn addr, params addr) for one guest call, pop on drop.
+struct {g};
+impl {g} {{
+    fn from_parts(fp: usize, pp: usize) -> Self {{
+        {stack}.with(|st| st.borrow_mut().push((fp, pp)));
+        {g}
+    }}
+}}
+impl Drop for {g} {{
+    fn drop(&mut self) {{ {stack}.with(|st| {{ st.borrow_mut().pop(); }}); }}
+}}
+'''
+
+def callback_vector_infra_rust_one(carrier, spec):
+    """Shared Rust infra for a VECTOR carrier, emitted ONCE: the active-binding stack, the RAII
+    guard, and the slot handler that marshals the vector across. `handler_shape` picks the ABI:
+      ode   : int f(double t, const double y[], double dydt[], void*)  — vec in, vec out
+      monte : double f(double *x, size_t dim, void*)                    — vec in, scalar out
+    The carrier struct is built inside the guest (not mirrored here)."""
+    stack, slot, handler = spec["active_stack"], spec["slot"], spec["handler"]
+    shape = spec.get("handler_shape", "ode")
+    guard = _vector_guard_rust(carrier, stack)
+    if shape == "ode":
+        body = f'''// slot {slot}: the trampoline packs `[ t | y[0..dim) ]` at a[0] and passes dim in a[1]. Read t
+// and y, run the app's RHS natively to fill dydt, and write it back into the scratch's 2nd half.
+fn {handler}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let addr = a[0];
+    let dim = a[1] as usize;
+    let total = ((1 + 2 * dim) * 8) as i32;
+    let bytes = match ctx.read_bytes(addr, total) {{
+        Some(b) if b.len() == total as usize => b,
+        _ => return -1,
+    }};
+    let t = f64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let mut y = vec![0f64; dim];
+    for i in 0..dim {{
+        y[i] = f64::from_le_bytes(bytes[8 + 8 * i..16 + 8 * i].try_into().unwrap());
+    }}
+    let (fp, pp) = {stack}.with(|st| st.borrow().last().copied().unwrap_or((0, 0)));
+    if fp == 0 {{ return -1; }}
+    let mut dydt = vec![0f64; dim];
+    // SAFETY: fp is the app's RHS; C ABI int(double, const double*, double*, void*).
+    let f: extern "C" fn(f64, *const f64, *mut f64, *mut c_void) -> c_int =
+        unsafe {{ core::mem::transmute(fp) }};
+    let status = f(t, y.as_ptr(), dydt.as_mut_ptr(), pp as *mut c_void);
+    let mut out = Vec::with_capacity(dim * 8);
+    for v in &dydt {{ out.extend_from_slice(&v.to_le_bytes()); }}
+    ctx.write_bytes(addr + ((1 + dim) * 8) as i32, &out); // dydt into the scratch's 2nd half
+    status as i32
+}}
+'''
+    elif shape == "monte":
+        body = f'''// slot {slot}: the trampoline packs `[ x[0..dim) ]` at a[0] and passes dim in a[1]. Read x,
+// run the app's integrand natively (scalar out), and write the value back into scratch[dim].
+fn {handler}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let addr = a[0];
+    let dim = a[1] as usize;
+    let bytes = match ctx.read_bytes(addr, (dim * 8) as i32) {{
+        Some(b) if b.len() == dim * 8 => b,
+        _ => return -1,
+    }};
+    let mut x = vec![0f64; dim];
+    for i in 0..dim {{
+        x[i] = f64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap());
+    }}
+    let (fp, pp) = {stack}.with(|st| st.borrow().last().copied().unwrap_or((0, 0)));
+    let val = if fp != 0 {{
+        // SAFETY: fp is the app's integrand; C ABI double(double*, size_t, void*).
+        let f: extern "C" fn(*const f64, usize, *mut c_void) -> f64 =
+            unsafe {{ core::mem::transmute(fp) }};
+        f(x.as_ptr(), dim, pp as *mut c_void)
+    }} else {{ 0.0 }};
+    ctx.write_bytes(addr + (dim * 8) as i32, &val.to_le_bytes()); // value into scratch[dim]
+    0
+}}
+'''
+    else:
+        sys.exit(f"ERROR: unknown vector handler_shape {shape!r} for {carrier}")
+    return (f"// --- @generated vector callback infra for {carrier} (shape: {shape}) ---\n"
+            + guard + "\n" + body)
+
+def callback_vector_infra_rust():
+    """Shared store for VECTOR-callback families, emitted ONCE when any vector family exists:
+    driver token -> (RHS fn addr, params addr, dimension). Bound at `alloc`, replayed around each
+    `apply`/`reset` (via <Carrier>Guard::from_parts), dropped at `free`. Mirrors ode.rs ODE_FNS."""
+    return ('// --- @generated vector-callback binding store (shared by ODE driver family) ---\n'
+            'static CALLBACK_VECTOR_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize)>>> = OnceLock::new();\n'
+            'fn callback_vector_fns() -> &\'static Mutex<HashMap<u64, (usize, usize, usize)>> {\n'
+            '    CALLBACK_VECTOR_FNS.get_or_init(|| Mutex::new(HashMap::new()))\n'
+            '}\n')
+
 def callback_infra_c(carrier, spec):
     """Shared C infra for one carrier, emitted ONCE: the carrier typedef and the exported
     trampoline. Exported (not static) so fpcast/apply_GOT_relocs gives it a $fpcast_emu$
     thunk — the raw funcref's type would otherwise be rejected by the guest's call_indirect."""
+    if spec.get("kind") == "vector":
+        return callback_vector_infra_c(carrier, spec)
+    if spec.get("kind") == "fdf":
+        return callback_fdf_infra_c(carrier, spec)
     tag, slot, tramp = spec["struct_tag"], spec["slot"], spec["trampoline"]
     return f'''// --- @generated callback infra for {carrier} ---
 #include <stdint.h>
@@ -318,6 +570,50 @@ double {tramp}(double x, void *params) {{
     return io;                                       // host wrote f(x) back into io
 }}
 '''
+
+def callback_vector_infra_c(carrier, spec):
+    """Shared C infra for a VECTOR carrier: the carrier struct + the exported vector trampoline.
+    `handler_shape` picks the ABI (ode: vec-in/vec-out with a jacobian slot; monte: vec-in/scalar-out).
+    Exported (not static) for the same fpcast reason as the scalar trampoline above."""
+    tag, slot, tramp = spec["struct_tag"], spec["slot"], spec["trampoline"]
+    shape = spec.get("handler_shape", "ode")
+    if shape == "ode":
+        return f'''// --- @generated vector callback infra for {carrier} (shape: ode) ---
+#include <stddef.h>
+struct {tag} {{
+    int (*function)(double t, const double y[], double dydt[], void *params);
+    int (*jacobian)(double t, const double y[], double *dfdy, double dfdt[], void *params);
+    size_t dimension;
+    void *params;
+}};
+typedef struct {tag} {carrier};
+__attribute__((export_name("{tramp}")))
+int {tramp}(double t, const double y[], double dydt[], void *params) {{
+    size_t dim = (size_t)(intptr_t)params;              // stashed at driver creation
+    double io[1 + 2 * dim];                             // [ t | y[0..dim) | dydt[0..dim) ]
+    io[0] = t;
+    for (size_t i = 0; i < dim; i++) io[1 + i] = y[i];
+    int st = __lind_upcall({slot}, (int)(intptr_t)io, (int)dim, 0);
+    for (size_t i = 0; i < dim; i++) dydt[i] = io[1 + dim + i];
+    return st;
+}}
+'''
+    elif shape == "monte":
+        return f'''// --- @generated vector callback infra for {carrier} (shape: monte) ---
+#include <stddef.h>
+struct {tag} {{ double (*f)(double *x, size_t dim, void *params); size_t dim; void *params; }};
+typedef struct {tag} {carrier};
+__attribute__((export_name("{tramp}")))
+double {tramp}(double *x, size_t dim, void *params) {{
+    (void)params;                                       // dim comes from GSL via the arg
+    double io[dim + 1];                                 // [ x[0..dim) | value ]
+    for (size_t i = 0; i < dim; i++) io[i] = x[i];
+    __lind_upcall({slot}, (int)(intptr_t)io, (int)dim, 0);
+    return io[dim];                                     // host wrote f(x) into io[dim]
+}}
+'''
+    else:
+        sys.exit(f"ERROR: unknown vector handler_shape {shape!r} for {carrier}")
 
 def emit_callback_fn(name, rec, cb_list, blen=None):
     """Per-function callback wrapper: Rust stub (reads the carrier, pushes it active via the
@@ -419,13 +715,268 @@ def emit_stored_iterate(name, rec):
     CARRIERS_USED.add(carrier)
     return rust_fn, shim_fn
 
+def _passthru_shim(name, c_params):
+    """A plain guest forwarder: declare the real gsl prototype and call it 1:1. Used by the
+    vector-family apply/free wrappers, whose C side holds no callback logic (the carrier was
+    installed in-guest at alloc; the binding is replayed host-side)."""
+    cparms = ", ".join(c_params) or "void"
+    call_args = ", ".join(cp.rsplit(None, 1)[-1].lstrip("*").rstrip("[]") for cp in c_params)
+    return (f"extern int {name}({cparms});\n"
+            f'__attribute__((export_name("lind_{name}")))\n'
+            f"int lind_{name}({cparms}) {{ return {name}({call_args}); }}")
+
+def emit_fdf_set(name, rec):
+    """FDF stored `set`: read (f,df,fdf,params) from the passed 3-callback carrier, bind them to the
+    solver token in the fdf store, push active via the fdf guard, and hand GSL a STATIC carrier whose
+    three fields are the shared trampolines (GSL keeps &carrier and re-reads it across iterate())."""
+    fam, key_arg = FDF_SET[name]
+    carrier = fam["carrier"]; spec = CALLBACKS[carrier]
+    g = carrier_rust_struct(carrier) + "Guard"
+    fld = spec["fields"]
+    fi, dfi, fdfi, pi = fld["f"] // 8, fld["df"] // 8, fld["fdf"] // 8, fld["params"] // 8
+    static_name = f"g_{MOD}_{carrier}"
+    args = rec.get("args", []) or []
+    ci = next(i for i, a in enumerate(args) if a.get("kind") == "callback")
+    rust_params, c_real_params, exprs, preludes, postludes, call_real = [], [], [], [], [], []
+    for i, a in enumerate(args):
+        pn = f"a{i}"
+        if i == ci:
+            rust_params.append(f"{pn}: *const c_void")
+            preludes += [
+                f"let base = {pn} as *const usize;",
+                f"let (ff, df, fdf, pp) = unsafe {{ (*base.add({fi}), *base.add({dfi}), *base.add({fdfi}), *base.add({pi})) }};",
+                f"callback_fdf_fns().lock().unwrap().insert(a{key_arg} as u64, (ff, df, fdf, pp));",
+                f"let _g = {g}::from_parts(ff, df, fdf, pp);",
+            ]
+            c_real_params.append(f"const {carrier} * {pn}")
+            call_real.append(f"&{static_name}")
+            continue
+        e = encode_arg(a, pn, False)
+        rust_params.append(e.rust_param); c_real_params.append(e.c_param)
+        preludes += e.prelude; postludes += e.postlude; exprs.append(e.expr)
+        call_real.append(pn)
+    STORED_STATICS[carrier] = static_name
+    lind = "lind_" + name
+    ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
+    rust_fn = assemble_rust(name, ret_arrow, rust_params, preludes, call_stmt, postludes, final_expr)
+    cret = c_ret_spelling(rec)
+    proto = ", ".join(c_real_params) or "void"
+    fwd_params = ", ".join(cp for j, cp in enumerate(c_real_params) if j != ci) or "void"
+    ret_kw = "" if cret == "void" else "return "
+    shim_fn = (f"extern {cret} {name}({proto});\n"
+               f'__attribute__((export_name("{lind}")))\n'
+               f"{cret} {lind}({fwd_params}) {{\n    {ret_kw}{name}({', '.join(call_real)});\n}}")
+    CARRIERS_USED.add(carrier)
+    return rust_fn, shim_fn
+
+def emit_fdf_iterate(name, rec):
+    """An FDF stored `_iterate`: look up (f,df,fdf,params) bound at set() (keyed by the solver token),
+    push active via the fdf guard for this one call, then forward normally (plain C pass-through)."""
+    fam, ka = FDF_ITER[name]
+    carrier = fam["carrier"]; g = carrier_rust_struct(carrier) + "Guard"
+    rust_params, c_params, preludes, exprs, postludes = [], [], [], [], []
+    for i, a in enumerate(rec.get("args", []) or []):
+        e = encode_arg(a, f"a{i}", False)
+        rust_params.append(e.rust_param); c_params.append(e.c_param)
+        preludes += e.prelude; postludes += e.postlude; exprs.append(e.expr)
+    preludes = [
+        f"let (ff, df, fdf, pp) = callback_fdf_fns().lock().unwrap().get(&(a{ka} as u64)).copied().unwrap_or((0, 0, 0, 0));",
+        f"let _g = {g}::from_parts(ff, df, fdf, pp);",
+    ] + preludes
+    lind = "lind_" + name
+    ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
+    rust_fn = assemble_rust(name, ret_arrow, rust_params, preludes, call_stmt, postludes, final_expr)
+    cret = c_ret_spelling(rec)
+    cparms = ", ".join(c_params) or "void"
+    call_args = ", ".join(f"a{i}" for i in range(len(c_params)))
+    ret_kw = "" if cret == "void" else "return "
+    shim_fn = (f"extern {cret} {name}({cparms});\n"
+               f'__attribute__((export_name("{lind}")))\n'
+               f"{cret} {lind}({cparms}) {{ {ret_kw}{name}({call_args}); }}")
+    CARRIERS_USED.add(carrier)
+    return rust_fn, shim_fn
+
+def emit_vector_family(name, rec, spec, carrier):
+    """Vector-callback family wrapper (Phase 4): the app's system struct carries a native RHS
+    bound to the driver token at `alloc`; `apply` replays it (guard + dim-sized in/out vector).
+    Mirrors the hand ode.rs. `reset` is a plain handle call (normal emit_fn path)."""
+    g = carrier_rust_struct(carrier) + "Guard"
+    hc = spec["handle_class"]; cls = class_const(hc); key = spec.get("key_arg", 0)
+    CARRIERS_USED.add(carrier)
+
+    # --- alloc: read the system (fn/params/dim) host-side, bind to the driver token, and ask the
+    # guest to build the carrier (dim stashed in params so the trampoline knows the vector width).
+    if name == spec["alloc"]["name"]:
+        a = spec["alloc"]; sysr = spec["system_rust"]
+        descs = a["descriptors"]; n = len(descs)
+        trail = a.get("trailing", [])
+        statics = "\n".join(f"#[unsafe(no_mangle)] pub static {d}: usize = {i};"
+                            for i, d in enumerate(descs, 1))
+        rs_params = [f"sys: *const {sysr}", "step_type: *const c_void"] + \
+                    [f"{t['name']}: {t['rust']}" for t in trail]
+        wire = ", ".join(["Arg::I32(idx as i32)", "Arg::USize(dim)"] +
+                         [WIRE[t["wire"]](t["name"]) for t in trail])
+        rust_fn = (
+            f"#[repr(C)]\n"
+            f"struct {sysr} {{ function: usize, jacobian: usize, dimension: usize, params: usize }}\n\n"
+            f"// library-owned stepper descriptors — value is the index resolved in the shim.\n"
+            f"{statics}\n\n"
+            f"#[unsafe(no_mangle)]\n"
+            f'pub extern "C" fn {name}({", ".join(rs_params)}) -> *mut c_void {{\n'
+            f"    let (fp, pp, dim) = unsafe {{ ((*sys).function, (*sys).params, (*sys).dimension) }};\n"
+            f"    let idx = step_type as usize as i64;\n"
+            f'    let driver = call_handle("lind_{name}", &mut [{wire}], {cls});\n'
+            f"    callback_vector_fns().lock().unwrap().insert(driver, (fp, pp, dim));\n"
+            f"    driver as *mut c_void\n"
+            f"}}")
+        enum_td = a["enum_typedef"]; enum_tag = a["enum_tag"]
+        drv_td = spec["handle_typedef"]; drv_tag = spec["handle_struct_tag"]
+        tramp = CALLBACKS[carrier]["trampoline"]
+        trail_cp = "".join(f", {t['c']} {t['name']}" for t in trail)
+        trail_nm = "".join(f", {t['name']}" for t in trail)
+        externs = "\n".join(f"extern const {enum_td} *{d};" for d in descs)
+        tbl = ", ".join(["0"] + descs)
+        shim_fn = (
+            f"#include <stdlib.h>\n"
+            f"typedef struct {enum_tag} {enum_td};\n"
+            f"typedef struct {drv_tag} {drv_td};\n"
+            f"{externs}\n"
+            f"extern {drv_td} *{name}(const {carrier} *sys, const {enum_td} *T{trail_cp});\n"
+            f'__attribute__((export_name("lind_{name}")))\n'
+            f"{drv_td} *lind_{name}(int type_idx, size_t dim{trail_cp}) {{\n"
+            f"    const {enum_td} *tbl[] = {{ {tbl} }};\n"
+            f"    if (type_idx < 1 || type_idx > {n}) return 0;\n"
+            f"    {carrier} *sys = malloc(sizeof *sys);\n"
+            f"    if (!sys) return 0;\n"
+            f"    sys->function = {tramp};\n"
+            f"    sys->jacobian = 0;\n"
+            f"    sys->dimension = dim;\n"
+            f"    sys->params = (void *)(intptr_t)dim;\n"
+            f"    return {name}(sys, tbl[type_idx]{trail_nm});\n"
+            f"}}")
+        return rust_fn, shim_fn
+
+    # --- apply: look up the binding, push it active, forward with a dim-sized in/out vector.
+    if name in spec.get("apply", {}):
+        layout = spec["apply"][name]["layout"]
+        rs_params, c_params, args, pre, post = [], [], [], [], []
+        pre.append(f"let (fp, pp, dim) = callback_vector_fns().lock().unwrap()"
+                   f".get(&(d as u64)).copied().unwrap_or((0, 0, 0));")
+        pre.append(f"let _g = {g}::from_parts(fp, pp);")
+        for ent in layout:
+            role, nm = ent["role"], ent.get("name", "d")
+            if role == "handle":
+                rs_params.append("d: *mut c_void"); c_params.append(f"{spec['handle_typedef']} *d")
+                args.append(f"Arg::Handle {{ class: {cls}, token: d as u64, release: false }}")
+            elif role == "inout_scalar":
+                rs_params.append(f"{nm}: {ent['rust']}"); c_params.append(f"{ent['c']} {nm}")
+                pre.append(f"let mut {nm}_o = unsafe {{ (*{nm}).to_le_bytes() }};")
+                args.append(f"Arg::InOut {{ dst: &mut {nm}_o, len: OutLen::Cap }}")
+                post.append(f"unsafe {{ *{nm} = f64::from_le_bytes({nm}_o); }}")
+            elif role == "scalar":
+                rs_params.append(f"{nm}: {ent['rust']}"); c_params.append(f"{ent['c']} {nm}")
+                args.append(WIRE[ent["wire"]](nm))
+            elif role == "count":
+                rs_params.append(f"{nm}: {ent['rust']}"); c_params.append(f"{ent['c']} {nm}")
+                args.append(f"Arg::I32({nm} as u32 as i32)")
+            elif role == "vector":
+                rs_params.append(f"{nm}: {ent['rust']}"); c_params.append(f"{ent['c']} {nm}[]")
+                pre.append(f"let {nm}_b = unsafe {{ core::slice::from_raw_parts_mut({nm} as *mut u8, dim * 8) }};")
+                args.append(f"Arg::InOut {{ dst: {nm}_b, len: OutLen::Cap }}")
+            else:
+                raise Skip(f"vector apply role {role!r} unsupported")
+        body = "\n".join("    " + p for p in pre)
+        body += f'\n    let r = call("lind_{name}", &mut [{", ".join(args)}]);\n'
+        body += "".join("    " + p + "\n" for p in post)
+        body += "    r as c_int"
+        rust_fn = ("#[unsafe(no_mangle)]\n"
+                   f'pub extern "C" fn {name}({", ".join(rs_params)}) -> c_int {{\n{body}\n}}')
+        return rust_fn, _passthru_shim(name, c_params)
+
+    # --- free: drop the binding, then release the handle.
+    if name == spec.get("free"):
+        rust_fn = ("#[unsafe(no_mangle)]\n"
+                   f'pub extern "C" fn {name}(d: *mut c_void) {{\n'
+                   f"    callback_vector_fns().lock().unwrap().remove(&(d as u64));\n"
+                   f'    let _ = call("lind_{name}", &mut [Arg::Handle {{ class: {cls}, token: d as u64, release: true }}]);\n'
+                   f"}}")
+        shim_fn = (f"extern void {name}({spec['handle_typedef']} *d);\n"
+                   f'__attribute__((export_name("lind_{name}")))\n'
+                   f"void lind_{name}({spec['handle_typedef']} *d) {{ {name}(d); }}")
+        return rust_fn, shim_fn
+
+    raise Skip(f"vector family role for {name!r} not recognized")
+
+def emit_vector_oneshot_fn(name, rec, blen=None):
+    """A consumer that takes a VECTOR carrier ONESHOT (Monte integrate): read (fn,params) from the
+    passed carrier, push active via the vector guard for this one call, encode the remaining args
+    normally, and have the C forwarder build the guest carrier around the trampoline (with dim).
+    The carrier arg is the inferred `callback` arg; dim_arg names the dimension (guest carrier .dim
+    + x-buffer length). No binding map — the carrier lives only for this call."""
+    blen = blen or {}
+    meta = CB_VECTOR_ONESHOT[name]
+    carrier = meta["carrier"]; dim_arg = meta["dim_arg"]
+    spec = CALLBACKS[carrier]
+    g = carrier_rust_struct(carrier) + "Guard"
+    fld = spec["fields"]; fn_idx = fld["function"] // 8; pp_idx = fld["params"] // 8
+    args = rec.get("args", []) or []
+    ci = next(i for i, a in enumerate(args) if a.get("kind") == "callback")
+    rust_params, c_real_params, exprs, preludes, postludes, call_real = [], [], [], [], [], []
+    for i, a in enumerate(args):
+        pn = f"a{i}"
+        if i == ci:
+            rust_params.append(f"{pn}: *const c_void")
+            preludes += [
+                f"let (fp, pp) = unsafe {{ (*({pn} as *const usize).add({fn_idx}), *({pn} as *const usize).add({pp_idx})) }};",
+                f"let _g = {g}::from_parts(fp, pp);",
+            ]
+            c_real_params.append(f"const {carrier} * {pn}")
+            call_real.append("&F")
+            continue
+        # default the x-buffer length to dim_arg when the inference couldn't size it
+        lo = blen.get(str(i))
+        if lo is None and a.get("kind") in ("ptr", "struct") and a.get("dir") in (None, "in") and i in (ci + 1, ci + 2):
+            lo = dim_arg
+        e = encode_arg(a, pn, False, len_override=lo)
+        rust_params.append(e.rust_param); c_real_params.append(e.c_param)
+        preludes += e.prelude; postludes += e.postlude; exprs.append(e.expr)
+        call_real.append(pn)
+    lind = "lind_" + name
+    ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
+    rust_fn = assemble_rust(name, ret_arrow, rust_params, preludes, call_stmt, postludes, final_expr)
+    cret = c_ret_spelling(rec)
+    proto = ", ".join(c_real_params) or "void"
+    fwd_params = ", ".join(cp for j, cp in enumerate(c_real_params) if j != ci) or "void"
+    ret_kw = "" if cret == "void" else "return "
+    mk_carrier = f"    {carrier} F = {{ {spec['trampoline']}, a{dim_arg}, 0 }};\n"
+    shim_fn = (f"extern {cret} {name}({proto});\n"
+               f'__attribute__((export_name("{lind}")))\n'
+               f"{cret} {lind}({fwd_params}) {{\n"
+               f"{mk_carrier}"
+               f"    {ret_kw}{name}({', '.join(call_real)});\n"
+               "}")
+    CARRIERS_USED.add(carrier)
+    return rust_fn, shim_fn
+
 def emit_fn(name, rec, blen=None):
     blen = blen if blen is not None else {}   # {arg_index(str): count_arg_index(int)}
+    if name in CB_VECTOR_ONESHOT:
+        return emit_vector_oneshot_fn(name, rec, blen)
+    if name in FDF_SET:
+        return emit_fdf_set(name, rec)
     cb = [(i, a) for i, a in enumerate(rec.get("args", []) or []) if a.get("kind") == "callback"]
     if cb:
         return emit_callback_fn(name, rec, cb, blen)
     if name in STORED_ITER:
         return emit_stored_iterate(name, rec)
+    if name in FDF_ITER:
+        return emit_fdf_iterate(name, rec)
+    if name in VECTOR_ALLOC:
+        return emit_vector_family(name, rec, *VECTOR_ALLOC[name])
+    if name in VECTOR_APPLY:
+        return emit_vector_family(name, rec, *VECTOR_APPLY[name])
+    if name in VECTOR_FREE:
+        return emit_vector_family(name, rec, *VECTOR_FREE[name])
     is_free = name.endswith("_free")
     rust_params, c_params, preludes, exprs, postludes = [], [], [], [], []
     for i, a in enumerate(rec.get("args", []) or []):
@@ -437,6 +988,10 @@ def emit_fn(name, rec, blen=None):
         _, ka = STORED_FREE[name]
         preludes = [f"callback_stored_fns().lock().unwrap().remove(&(a{ka} as u64));"] + preludes
         CARRIERS_USED.add(STORED_FREE[name][0]["carrier"])
+    if name in FDF_FREE:
+        _, ka = FDF_FREE[name]
+        preludes = [f"callback_fdf_fns().lock().unwrap().remove(&(a{ka} as u64));"] + preludes
+        CARRIERS_USED.add(FDF_FREE[name][0]["carrier"])
     args_literal = "&mut [" + ", ".join(exprs) + "]"
     lind = "lind_" + name
     ret_arrow, call_stmt, final_expr = ret_pieces(rec, args_literal, lind)
@@ -531,7 +1086,7 @@ def emit_all():
 
     def shape_category(rec):
         args = rec.get("args", []) or []
-        if rec["ret"].get("kind") == "handle" or any(a.get("kind") == "handle" for a in args):
+        if rec.get("ret", {}).get("kind") == "handle" or any(a.get("kind") == "handle" for a in args):
             return "handle"
         ptrs = [a for a in args if a.get("kind") in ("ptr", "struct")]
         if any(a.get("dir") in ("out", "inout") for a in ptrs):
@@ -571,7 +1126,7 @@ def emit_all():
             manifest["skipped"].append({"name": name, "module": mod_of(name), "reason": str(e)}); continue
         for a in rec.get("args", []) or []:
             if a.get("kind") == "handle": classes_used.add(a["handle_class"])
-        if rec["ret"].get("kind") == "handle": classes_used.add(rec["ret"]["handle_class"])
+        if rec.get("ret", {}).get("kind") == "handle": classes_used.add(rec["ret"]["handle_class"])
         rs_funcs.append(rf); shim_funcs.append(sf)
         manifest["emitted"].append({"name": name, "module": mod_of(name),
                                     "category": shape_category(rec), "nargs": len(rec.get("args", []) or [])})
@@ -623,6 +1178,10 @@ def emit_callbacks_infra():
     rs += [callback_infra_rust(c, CALLBACKS[c]) for c in carriers]
     if CB_STORED:
         rs.append(callback_stored_infra_rust())   # shared token->(fp,pp) store for stored families
+    if CB_VECTOR:
+        rs.append(callback_vector_infra_rust())   # shared token->(fp,pp,dim) store for vector families
+    if FDF_SET:
+        rs.append(callback_fdf_store_rust())       # shared token->(f,df,fdf,pp) store for fdf families
     rs.append(callback_register_rust(carriers))
     shim = ["// @generated by emit_stub_shim.py callbacks — do not edit. #included by gsl_lind_shim.c",
             "// BEFORE the per-module *_shim.inc.c and the hand solvers — they reuse the carrier",
@@ -669,9 +1228,13 @@ else:
 
 rs_funcs, shim_funcs, skipped = [], [], []
 classes_used = {HCLASS} if HCLASS else set()
+# Vector-family functions (alloc/apply/free) are emitted from config (gsl.annotations.json
+# callback_vector), not from their records — the alloc is force_local (its system struct holds
+# fn pointers) just like a type-pointer ctor, so exempt the whole family from the skip below.
+VECTOR_FAM_NAMES = set(VECTOR_ALLOC) | set(VECTOR_APPLY) | set(VECTOR_FREE) | set(CB_VECTOR_ONESHOT)
 for name in selected:
     rec = records[name]
-    if rec.get("decision") == "force_local":
+    if rec.get("decision") == "force_local" and name not in VECTOR_FAM_NAMES:
         skipped.append((name, "force_local")); continue
     if rec.get("variadic"):
         skipped.append((name, "variadic")); continue
@@ -681,7 +1244,7 @@ for name in selected:
         skipped.append((name, str(e))); continue
     for a in rec.get("args", []) or []:
         if a.get("kind") == "handle": classes_used.add(a["handle_class"])
-    if rec["ret"].get("kind") == "handle": classes_used.add(rec["ret"]["handle_class"])
+    if rec.get("ret", {}).get("kind") == "handle": classes_used.add(rec["ret"]["handle_class"])
     rs_funcs.append(rf); shim_funcs.append(sf)
 
 for hc in sorted(classes_used):
@@ -732,8 +1295,14 @@ if STORED_STATICS:
     # Stored-callback `set` hands GSL a carrier it keeps and re-reads across iterate(): a static,
     # not a stack local. One per carrier per module; its .function is the shared trampoline (the
     # host picks the right integrand per call via the active-integrand stack).
-    shim += ["// stored-callback carriers (kept by GSL across iterate(); trampoline in callbacks_shim.inc.c):",
-             "\n".join(f"static {c} {nm} = {{ {CALLBACKS[c]['trampoline']}, 0 }};"
+    def _static_init(c):
+        sp = CALLBACKS[c]
+        if sp.get("kind") == "fdf":
+            tr = sp["trampolines"]
+            return f"{{ {tr['f']}, {tr['df']}, {tr['fdf']}, 0 }}"
+        return f"{{ {sp['trampoline']}, 0 }}"
+    shim += ["// stored-callback carriers (kept by GSL across iterate(); trampolines in callbacks_shim.inc.c):",
+             "\n".join(f"static {c} {nm} = {_static_init(c)};"
                        for c, nm in sorted(STORED_STATICS.items())),
              ""]
 if tp:

@@ -19,9 +19,14 @@
     "gsl_integration_qaws_table": 41,
     "gsl_integration_cquad_workspace": 42,
     "gsl_integration_romberg_workspace": 43,
-    "gsl_cheb_series": 44
+    "gsl_cheb_series": 44,
+    "gsl_odeiv2_driver": 28,
+    "gsl_monte_plain_state": 45,
+    "gsl_monte_miser_state": 46,
+    "gsl_monte_vegas_state": 47,
+    "gsl_root_fdfsolver": 48
   },
-  "next_class_id": 45,
+  "next_class_id": 49,
   "modules": {
     "rng": {
       "rs_out": "stub/src/rng_generated.rs",
@@ -32,15 +37,30 @@
         "ctor": "gsl_rng_alloc",
         "enum_type": "gsl_rng_type",
         "descriptors": [
-          "gsl_rng_mt19937", "gsl_rng_taus", "gsl_rng_taus2", "gsl_rng_gfsr4",
-          "gsl_rng_ranlxs0", "gsl_rng_ranlxd1", "gsl_rng_ranlux", "gsl_rng_ranlux389",
-          "gsl_rng_mrg", "gsl_rng_cmrg", "gsl_rng_minstd", "gsl_rng_rand"
+          "gsl_rng_mt19937",
+          "gsl_rng_taus",
+          "gsl_rng_taus2",
+          "gsl_rng_gfsr4",
+          "gsl_rng_ranlxs0",
+          "gsl_rng_ranlxd1",
+          "gsl_rng_ranlux",
+          "gsl_rng_ranlux389",
+          "gsl_rng_mrg",
+          "gsl_rng_cmrg",
+          "gsl_rng_minstd",
+          "gsl_rng_rand"
         ]
       },
       "exclude": [
-        "gsl_rng_types_setup", "gsl_rng_env_setup", "gsl_rng_print_state",
-        "gsl_rng_fread", "gsl_rng_fwrite", "gsl_rng_name", "gsl_rng_state",
-        "gsl_rng_clone", "gsl_rng_cpy"
+        "gsl_rng_types_setup",
+        "gsl_rng_env_setup",
+        "gsl_rng_print_state",
+        "gsl_rng_fread",
+        "gsl_rng_fwrite",
+        "gsl_rng_name",
+        "gsl_rng_state",
+        "gsl_rng_clone",
+        "gsl_rng_cpy"
       ]
     },
     "interp_accel": {
@@ -50,7 +70,9 @@
       "handle_class": "gsl_interp_accel",
       "_buf_len_doc": "buffer args whose element-count the inference could not recover (size_kind fell back to const); value = the arg index holding the count. {func: {buf_arg_index: count_arg_index}}",
       "buf_len": {
-        "gsl_interp_accel_find": { "1": 2 }
+        "gsl_interp_accel_find": {
+          "1": 2
+        }
       }
     },
     "spline": {
@@ -62,16 +84,28 @@
         "ctor": "gsl_spline_alloc",
         "enum_type": "gsl_interp_type",
         "descriptors": [
-          "gsl_interp_linear", "gsl_interp_polynomial", "gsl_interp_cspline",
-          "gsl_interp_cspline_periodic", "gsl_interp_akima", "gsl_interp_akima_periodic",
+          "gsl_interp_linear",
+          "gsl_interp_polynomial",
+          "gsl_interp_cspline",
+          "gsl_interp_cspline_periodic",
+          "gsl_interp_akima",
+          "gsl_interp_akima_periodic",
           "gsl_interp_steffen"
         ],
         "trailing_args": [
-          { "name": "n", "c": "size_t", "rust": "usize", "wire": "USize" }
+          {
+            "name": "n",
+            "c": "size_t",
+            "rust": "usize",
+            "wire": "USize"
+          }
         ]
       },
       "buf_len": {
-        "gsl_spline_init": { "1": 3, "2": 3 }
+        "gsl_spline_init": {
+          "1": 3,
+          "2": 3
+        }
       }
     },
     "integration": {
@@ -81,7 +115,9 @@
       "include_prefix": "gsl_integration_",
       "handle_class": "gsl_integration_workspace",
       "buf_len": {
-        "gsl_integration_qagp": { "1": 2 }
+        "gsl_integration_qagp": {
+          "1": 2
+        }
       },
       "only": [
         "gsl_integration_workspace_alloc",
@@ -117,7 +153,9 @@
         "ctor": "gsl_root_fsolver_alloc",
         "enum_type": "gsl_root_fsolver_type",
         "descriptors": [
-          "gsl_root_fsolver_bisection", "gsl_root_fsolver_brent", "gsl_root_fsolver_falsepos"
+          "gsl_root_fsolver_bisection",
+          "gsl_root_fsolver_brent",
+          "gsl_root_fsolver_falsepos"
         ]
       },
       "only": [
@@ -204,7 +242,9 @@
         "ctor": "gsl_min_fminimizer_alloc",
         "enum_type": "gsl_min_fminimizer_type",
         "descriptors": [
-          "gsl_min_fminimizer_goldensection", "gsl_min_fminimizer_brent", "gsl_min_fminimizer_quad_golden"
+          "gsl_min_fminimizer_goldensection",
+          "gsl_min_fminimizer_brent",
+          "gsl_min_fminimizer_quad_golden"
         ]
       },
       "only": [
@@ -216,6 +256,99 @@
         "gsl_min_fminimizer_f_minimum",
         "gsl_min_fminimizer_free",
         "gsl_min_test_interval"
+      ]
+    },
+    "ode": {
+      "_comment": "Phase 4: first VECTOR-valued callback carrier (gsl_odeiv2_system: int f(t,y[],dydt[],void*)). The ODE driver keeps the carrier across apply()s, so the app's RHS is bound to the driver token at alloc (CALLBACK_VECTOR_FNS) and replayed around each apply (vector guard + dim-sized in/out y). alloc is a type-pointer ctor over the explicit non-stiff steppers; apply/apply_fixed_step/free are driven by gsl.annotations.json callback_vector; reset is a plain handle call. Generalizes the hand ode.rs/gsl_lind_shim.c Stage E 1:1. handle class gsl_odeiv2_driver=28.",
+      "rs_out": "stub/src/ode_generated.rs",
+      "shim_out": "generated/ode_shim.inc.c",
+      "include_prefix": "gsl_odeiv2_driver_",
+      "handle_class": "gsl_odeiv2_driver",
+      "only": [
+        "gsl_odeiv2_driver_alloc_y_new",
+        "gsl_odeiv2_driver_apply",
+        "gsl_odeiv2_driver_apply_fixed_step",
+        "gsl_odeiv2_driver_reset",
+        "gsl_odeiv2_driver_free"
+      ]
+    },
+    "monte_plain": {
+      "_comment": "Phase 5: Monte Carlo plain integration. gsl_monte_function is a VECTOR carrier used ONESHOT (vec-in/scalar-out): the integrand f(x[],dim,params) is sampled many times within one gsl_monte_plain_integrate call. alloc(dim)->state handle, init, free are plain handle fns; integrate carries the callback (gsl.annotations.json callback_vector_oneshot) + a gsl_rng handle (foreign) + xl/xu buffers sized by dim + result/abserr out.",
+      "rs_out": "stub/src/monte_plain_generated.rs",
+      "shim_out": "generated/monte_plain_shim.inc.c",
+      "include_prefix": "gsl_monte_plain_",
+      "handle_class": "gsl_monte_plain_state",
+      "buf_len": {
+        "gsl_monte_plain_integrate": {
+          "1": 3,
+          "2": 3
+        }
+      },
+      "only": [
+        "gsl_monte_plain_alloc",
+        "gsl_monte_plain_init",
+        "gsl_monte_plain_integrate",
+        "gsl_monte_plain_free"
+      ]
+    },
+    "monte_miser": {
+      "_comment": "Phase 5: Monte Carlo miser integration. gsl_monte_function is a VECTOR carrier used ONESHOT (vec-in/scalar-out): the integrand f(x[],dim,params) is sampled many times within one gsl_monte_miser_integrate call. alloc(dim)->state handle, init, free are plain handle fns; integrate carries the callback (gsl.annotations.json callback_vector_oneshot) + a gsl_rng handle (foreign) + xl/xu buffers sized by dim + result/abserr out.",
+      "rs_out": "stub/src/monte_miser_generated.rs",
+      "shim_out": "generated/monte_miser_shim.inc.c",
+      "include_prefix": "gsl_monte_miser_",
+      "handle_class": "gsl_monte_miser_state",
+      "buf_len": {
+        "gsl_monte_miser_integrate": {
+          "1": 3,
+          "2": 3
+        }
+      },
+      "only": [
+        "gsl_monte_miser_alloc",
+        "gsl_monte_miser_init",
+        "gsl_monte_miser_integrate",
+        "gsl_monte_miser_free"
+      ]
+    },
+    "monte_vegas": {
+      "_comment": "Phase 5: Monte Carlo vegas integration. gsl_monte_function is a VECTOR carrier used ONESHOT (vec-in/scalar-out): the integrand f(x[],dim,params) is sampled many times within one gsl_monte_vegas_integrate call. alloc(dim)->state handle, init, free are plain handle fns; integrate carries the callback (gsl.annotations.json callback_vector_oneshot) + a gsl_rng handle (foreign) + xl/xu buffers sized by dim + result/abserr out.",
+      "rs_out": "stub/src/monte_vegas_generated.rs",
+      "shim_out": "generated/monte_vegas_shim.inc.c",
+      "include_prefix": "gsl_monte_vegas_",
+      "handle_class": "gsl_monte_vegas_state",
+      "buf_len": {
+        "gsl_monte_vegas_integrate": {
+          "1": 3,
+          "2": 3
+        }
+      },
+      "only": [
+        "gsl_monte_vegas_alloc",
+        "gsl_monte_vegas_init",
+        "gsl_monte_vegas_integrate",
+        "gsl_monte_vegas_free"
+      ]
+    },
+    "root_fdfsolver": {
+      "_comment": "Phase 6: 1-D root finding WITH derivatives. gsl_function_fdf is an FDF carrier (3 scalar callbacks f/df/fdf) kept by the solver across iterate()s (STORED, like root_fsolver but the binding is a 4-tuple and the static carrier has 3 trampolines: slots 780/781/782). type-pointer alloc picks newton/secant/steffenson. The root_test_* convergence fns are already emitted by the root_fsolver module.",
+      "rs_out": "stub/src/root_fdfsolver_generated.rs",
+      "shim_out": "generated/root_fdfsolver_shim.inc.c",
+      "include_prefix": "gsl_root_fdfsolver_",
+      "handle_class": "gsl_root_fdfsolver",
+      "type_pointer": {
+        "ctor": "gsl_root_fdfsolver_alloc",
+        "enum_type": "gsl_root_fdfsolver_type",
+        "descriptors": [
+          "gsl_root_fdfsolver_newton",
+          "gsl_root_fdfsolver_secant",
+          "gsl_root_fdfsolver_steffenson"
+        ]
+      },
+      "only": [
+        "gsl_root_fdfsolver_set",
+        "gsl_root_fdfsolver_iterate",
+        "gsl_root_fdfsolver_root",
+        "gsl_root_fdfsolver_free"
       ]
     }
   }

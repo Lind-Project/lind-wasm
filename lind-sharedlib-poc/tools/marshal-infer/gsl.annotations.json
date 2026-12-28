@@ -157,8 +157,83 @@
       "trampoline": "lind_gsl_integrand",
       "handler": "gsl_function_upcall",
       "active_stack": "ACTIVE_FN",
-      "signature": { "ret": "double", "params": ["double", "void*"] },
-      "fields": { "function": 0, "params": 8 }
+      "signature": {
+        "ret": "double",
+        "params": [
+          "double",
+          "void*"
+        ]
+      },
+      "fields": {
+        "function": 0,
+        "params": 8
+      }
+    },
+    "gsl_odeiv2_system": {
+      "kind": "vector",
+      "struct_tag": "gsl_odeiv2_system_s",
+      "slot": 778,
+      "trampoline": "lind_ode_rhs",
+      "handler": "ode_func_upcall",
+      "active_stack": "ACTIVE_ODE",
+      "signature": {
+        "ret": "int",
+        "params": [
+          "double",
+          "const double*",
+          "double*",
+          "void*"
+        ]
+      },
+      "handler_shape": "ode"
+    },
+    "gsl_monte_function": {
+      "kind": "vector",
+      "handler_shape": "monte",
+      "struct_tag": "gsl_monte_function_struct",
+      "slot": 779,
+      "trampoline": "lind_monte_f",
+      "handler": "monte_func_upcall",
+      "active_stack": "ACTIVE_MONTE",
+      "fields": {
+        "function": 0,
+        "dim": 8,
+        "params": 16
+      },
+      "signature": {
+        "ret": "double",
+        "params": [
+          "double*",
+          "size_t",
+          "void*"
+        ]
+      }
+    },
+    "gsl_function_fdf": {
+      "kind": "fdf",
+      "struct_tag": "gsl_function_fdf_struct",
+      "trampolines": {
+        "f": "lind_fdf_f",
+        "df": "lind_fdf_df",
+        "fdf": "lind_fdf_fdf"
+      },
+      "slots": {
+        "f": 780,
+        "df": 781,
+        "fdf": 782
+      },
+      "handlers": {
+        "f": "fdf_f_upcall",
+        "df": "fdf_df_upcall",
+        "fdf": "fdf_fdf_upcall"
+      },
+      "active_stack": "ACTIVE_FDF",
+      "fields": {
+        "f": 0,
+        "df": 8,
+        "fdf": 16,
+        "params": 24
+      }
     }
   },
   "_callback_lifetime_comment": "Per consuming-function lifetime, the one fact not in DWARF. oneshot = the integrand is used only during this call (RAII push/pop around the single guest call). stored = the consumer keeps the gsl_function and re-evaluates it; the host pushes the active integrand around set + each iterate (later phase).",
@@ -181,23 +256,156 @@
     "gsl_deriv_forward": "oneshot",
     "gsl_deriv_backward": "oneshot",
     "gsl_root_fsolver_set": "stored",
-    "gsl_min_fminimizer_set": "stored"
+    "gsl_min_fminimizer_set": "stored",
+    "gsl_root_fdfsolver_set": "stored"
   },
-  "_callback_stored_comment": "Stored-lifetime callback families (1-D root/min solvers). The consumer keeps the gsl_function across many iterate() calls, so the integrand is bound to the solver handle at `set` (recorded in the shared SOLVER_FNS map keyed by the handle token) and pushed active again around every `iterate`; `free` drops the binding. `key_arg` is the arg index holding the solver handle (the map key). The `set` function also carries the `callback` arg + \"stored\" lifetime above; iterate/free are listed here because they have NO callback arg of their own yet must (iterate) push / (free) drop the stored integrand. The C `set` forwarder must pass a STATIC carrier (GSL stores &F and re-reads it), not a stack local — the emitter emits one per module. This is the one fact DWARF cannot give; everything else (handle/scalar shapes, the callback arg on `set`) is inferred.",
+  "_callback_stored_comment": "Stored-lifetime callback families (1-D root/min solvers). The consumer keeps the gsl_function across many iterate() calls, so the integrand is bound to the solver handle at `set` (recorded in the shared SOLVER_FNS map keyed by the handle token) and pushed active again around every `iterate`; `free` drops the binding. `key_arg` is the arg index holding the solver handle (the map key). The `set` function also carries the `callback` arg + \"stored\" lifetime above; iterate/free are listed here because they have NO callback arg of their own yet must (iterate) push / (free) drop the stored integrand. The C `set` forwarder must pass a STATIC carrier (GSL stores &F and re-reads it), not a stack local \u2014 the emitter emits one per module. This is the one fact DWARF cannot give; everything else (handle/scalar shapes, the callback arg on `set`) is inferred.",
   "callback_stored": {
     "gsl_root_fsolver": {
       "carrier": "gsl_function",
       "set": "gsl_root_fsolver_set",
-      "iterate": ["gsl_root_fsolver_iterate"],
+      "iterate": [
+        "gsl_root_fsolver_iterate"
+      ],
       "free": "gsl_root_fsolver_free",
       "key_arg": 0
     },
     "gsl_min_fminimizer": {
       "carrier": "gsl_function",
       "set": "gsl_min_fminimizer_set",
-      "iterate": ["gsl_min_fminimizer_iterate"],
+      "iterate": [
+        "gsl_min_fminimizer_iterate"
+      ],
       "free": "gsl_min_fminimizer_free",
       "key_arg": 0
+    },
+    "gsl_root_fdfsolver": {
+      "carrier": "gsl_function_fdf",
+      "set": "gsl_root_fdfsolver_set",
+      "iterate": [
+        "gsl_root_fdfsolver_iterate"
+      ],
+      "free": "gsl_root_fdfsolver_free",
+      "key_arg": 0
+    }
+  },
+  "_callback_vector_comment": "Vector-valued callback families (Phase 4). The carrier passes ARRAYS across the boundary (ODE RHS: int f(double t, const double y[], double dydt[], void*)) and the driver keeps it across many apply() calls. The app's system struct is read at `alloc` (binding fn+params+dimension to the driver token in the shared CALLBACK_VECTOR_FNS map), the carrier is rebuilt ENTIRELY inside the guest around the vector trampoline (dim stashed in params so it knows the vector width), and the binding is pushed active around each apply via the carrier guard. Unlike the scalar stored families there is NO set/iterate \u2014 binding happens at alloc, replay at apply, drop at free. `alloc` is a type-pointer ctor (stepper descriptor -> int idx). layout roles drive apply: handle / inout_scalar (t) / scalar (t1,h) / count (n) / vector (y, sized by the stored dim).",
+  "callback_vector": {
+    "gsl_odeiv2_driver": {
+      "carrier": "gsl_odeiv2_system",
+      "handle_class": "gsl_odeiv2_driver",
+      "handle_typedef": "gsl_odeiv2_driver",
+      "handle_struct_tag": "gsl_odeiv2_driver_s",
+      "system_rust": "OdeSystem",
+      "key_arg": 0,
+      "alloc": {
+        "name": "gsl_odeiv2_driver_alloc_y_new",
+        "enum_typedef": "gsl_odeiv2_step_type",
+        "enum_tag": "gsl_odeiv2_step_type_s",
+        "descriptors": [
+          "gsl_odeiv2_step_rk2",
+          "gsl_odeiv2_step_rk4",
+          "gsl_odeiv2_step_rkf45",
+          "gsl_odeiv2_step_rkck",
+          "gsl_odeiv2_step_rk8pd"
+        ],
+        "trailing": [
+          {
+            "name": "hstart",
+            "rust": "f64",
+            "c": "double",
+            "wire": "F64"
+          },
+          {
+            "name": "epsabs",
+            "rust": "f64",
+            "c": "double",
+            "wire": "F64"
+          },
+          {
+            "name": "epsrel",
+            "rust": "f64",
+            "c": "double",
+            "wire": "F64"
+          }
+        ]
+      },
+      "apply": {
+        "gsl_odeiv2_driver_apply": {
+          "layout": [
+            {
+              "role": "handle"
+            },
+            {
+              "role": "inout_scalar",
+              "name": "t",
+              "rust": "*mut f64",
+              "c": "double *"
+            },
+            {
+              "role": "scalar",
+              "name": "t1",
+              "rust": "f64",
+              "c": "double",
+              "wire": "F64"
+            },
+            {
+              "role": "vector",
+              "name": "y",
+              "rust": "*mut f64",
+              "c": "double"
+            }
+          ]
+        },
+        "gsl_odeiv2_driver_apply_fixed_step": {
+          "layout": [
+            {
+              "role": "handle"
+            },
+            {
+              "role": "inout_scalar",
+              "name": "t",
+              "rust": "*mut f64",
+              "c": "double *"
+            },
+            {
+              "role": "scalar",
+              "name": "h",
+              "rust": "f64",
+              "c": "double",
+              "wire": "F64"
+            },
+            {
+              "role": "count",
+              "name": "n",
+              "rust": "c_ulong",
+              "c": "unsigned long"
+            },
+            {
+              "role": "vector",
+              "name": "y",
+              "rust": "*mut f64",
+              "c": "double"
+            }
+          ]
+        }
+      },
+      "free": "gsl_odeiv2_driver_free"
+    }
+  },
+  "_callback_vector_oneshot_comment": "Vector carriers used ONESHOT (carrier passed to one call, sampled many times within it, like the scalar gsl_function integrators but vector-in). No binding map: the stub reads (fn,params) from the passed carrier, pushes active via the vector guard for the call, and the C forwarder builds the guest carrier around the trampoline. `dim_arg` = the arg index holding the dimension (written into the guest carrier's dim field and used to size the x buffer).",
+  "callback_vector_oneshot": {
+    "gsl_monte_plain_integrate": {
+      "carrier": "gsl_monte_function",
+      "dim_arg": 3
+    },
+    "gsl_monte_miser_integrate": {
+      "carrier": "gsl_monte_function",
+      "dim_arg": 3
+    },
+    "gsl_monte_vegas_integrate": {
+      "carrier": "gsl_monte_function",
+      "dim_arg": 3
     }
   }
 }

@@ -45,13 +45,181 @@ fn gsl_function_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
     0
 }
 
+// --- @generated fdf callback infra for gsl_function_fdf: f/df: double(double,void*), fdf writes both ---
+thread_local! {
+    static ACTIVE_FDF: core::cell::RefCell<Vec<(usize, usize, usize, usize)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+// RAII: push the active (f, df, fdf, params) for one guest call (set/iterate), pop on drop.
+struct GslFunctionFdfGuard;
+impl GslFunctionFdfGuard {
+    fn from_parts(ff: usize, df: usize, fdf: usize, pp: usize) -> Self {
+        ACTIVE_FDF.with(|st| st.borrow_mut().push((ff, df, fdf, pp)));
+        GslFunctionFdfGuard
+    }
+}
+impl Drop for GslFunctionFdfGuard {
+    fn drop(&mut self) { ACTIVE_FDF.with(|st| { st.borrow_mut().pop(); }); }
+}
+
+// slot 780: f(x) — scratch `double` = x; run native f, write f(x) back.
+fn fdf_f_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let addr = a[0];
+    let xb = match ctx.read_bytes(addr, 8) { Some(b) if b.len() == 8 => b, _ => return 0 };
+    let x = f64::from_le_bytes(xb.try_into().unwrap());
+    let (ff, _df, _fdf, pp) = ACTIVE_FDF.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0, 0)));
+    let y = if ff != 0 {
+        let f: extern "C" fn(f64, *mut c_void) -> f64 = unsafe { core::mem::transmute(ff) };
+        f(x, pp as *mut c_void)
+    } else { 0.0 };
+    ctx.write_bytes(addr, &y.to_le_bytes());
+    0
+}
+
+// slot 781: df(x) — scratch `double` = x; run native df, write df(x) back.
+fn fdf_df_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let addr = a[0];
+    let xb = match ctx.read_bytes(addr, 8) { Some(b) if b.len() == 8 => b, _ => return 0 };
+    let x = f64::from_le_bytes(xb.try_into().unwrap());
+    let (_ff, df, _fdf, pp) = ACTIVE_FDF.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0, 0)));
+    let y = if df != 0 {
+        let f: extern "C" fn(f64, *mut c_void) -> f64 = unsafe { core::mem::transmute(df) };
+        f(x, pp as *mut c_void)
+    } else { 0.0 };
+    ctx.write_bytes(addr, &y.to_le_bytes());
+    0
+}
+
+// slot 782: fdf(x) -> (f, df) — scratch `[ x | f | df ]`; run native fdf, write f@8, df@16.
+fn fdf_fdf_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let addr = a[0];
+    let xb = match ctx.read_bytes(addr, 8) { Some(b) if b.len() == 8 => b, _ => return 0 };
+    let x = f64::from_le_bytes(xb.try_into().unwrap());
+    let (_ff, _df, fdf, pp) = ACTIVE_FDF.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0, 0)));
+    let (mut fv, mut dv) = (0f64, 0f64);
+    if fdf != 0 {
+        let f: extern "C" fn(f64, *mut c_void, *mut f64, *mut f64) =
+            unsafe { core::mem::transmute(fdf) };
+        f(x, pp as *mut c_void, &mut fv, &mut dv);
+    }
+    ctx.write_bytes(addr + 8, &fv.to_le_bytes());
+    ctx.write_bytes(addr + 16, &dv.to_le_bytes());
+    0
+}
+
+// --- @generated vector callback infra for gsl_monte_function (shape: monte) ---
+thread_local! {
+    static ACTIVE_MONTE: core::cell::RefCell<Vec<(usize, usize)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+// RAII: push the active (fn addr, params addr) for one guest call, pop on drop.
+struct GslMonteFunctionGuard;
+impl GslMonteFunctionGuard {
+    fn from_parts(fp: usize, pp: usize) -> Self {
+        ACTIVE_MONTE.with(|st| st.borrow_mut().push((fp, pp)));
+        GslMonteFunctionGuard
+    }
+}
+impl Drop for GslMonteFunctionGuard {
+    fn drop(&mut self) { ACTIVE_MONTE.with(|st| { st.borrow_mut().pop(); }); }
+}
+
+// slot 779: the trampoline packs `[ x[0..dim) ]` at a[0] and passes dim in a[1]. Read x,
+// run the app's integrand natively (scalar out), and write the value back into scratch[dim].
+fn monte_func_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let addr = a[0];
+    let dim = a[1] as usize;
+    let bytes = match ctx.read_bytes(addr, (dim * 8) as i32) {
+        Some(b) if b.len() == dim * 8 => b,
+        _ => return -1,
+    };
+    let mut x = vec![0f64; dim];
+    for i in 0..dim {
+        x[i] = f64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    let (fp, pp) = ACTIVE_MONTE.with(|st| st.borrow().last().copied().unwrap_or((0, 0)));
+    let val = if fp != 0 {
+        // SAFETY: fp is the app's integrand; C ABI double(double*, size_t, void*).
+        let f: extern "C" fn(*const f64, usize, *mut c_void) -> f64 =
+            unsafe { core::mem::transmute(fp) };
+        f(x.as_ptr(), dim, pp as *mut c_void)
+    } else { 0.0 };
+    ctx.write_bytes(addr + (dim * 8) as i32, &val.to_le_bytes()); // value into scratch[dim]
+    0
+}
+
+// --- @generated vector callback infra for gsl_odeiv2_system (shape: ode) ---
+thread_local! {
+    static ACTIVE_ODE: core::cell::RefCell<Vec<(usize, usize)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+// RAII: push the active (fn addr, params addr) for one guest call, pop on drop.
+struct GslOdeiv2SystemGuard;
+impl GslOdeiv2SystemGuard {
+    fn from_parts(fp: usize, pp: usize) -> Self {
+        ACTIVE_ODE.with(|st| st.borrow_mut().push((fp, pp)));
+        GslOdeiv2SystemGuard
+    }
+}
+impl Drop for GslOdeiv2SystemGuard {
+    fn drop(&mut self) { ACTIVE_ODE.with(|st| { st.borrow_mut().pop(); }); }
+}
+
+// slot 778: the trampoline packs `[ t | y[0..dim) ]` at a[0] and passes dim in a[1]. Read t
+// and y, run the app's RHS natively to fill dydt, and write it back into the scratch's 2nd half.
+fn ode_func_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let addr = a[0];
+    let dim = a[1] as usize;
+    let total = ((1 + 2 * dim) * 8) as i32;
+    let bytes = match ctx.read_bytes(addr, total) {
+        Some(b) if b.len() == total as usize => b,
+        _ => return -1,
+    };
+    let t = f64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let mut y = vec![0f64; dim];
+    for i in 0..dim {
+        y[i] = f64::from_le_bytes(bytes[8 + 8 * i..16 + 8 * i].try_into().unwrap());
+    }
+    let (fp, pp) = ACTIVE_ODE.with(|st| st.borrow().last().copied().unwrap_or((0, 0)));
+    if fp == 0 { return -1; }
+    let mut dydt = vec![0f64; dim];
+    // SAFETY: fp is the app's RHS; C ABI int(double, const double*, double*, void*).
+    let f: extern "C" fn(f64, *const f64, *mut f64, *mut c_void) -> c_int =
+        unsafe { core::mem::transmute(fp) };
+    let status = f(t, y.as_ptr(), dydt.as_mut_ptr(), pp as *mut c_void);
+    let mut out = Vec::with_capacity(dim * 8);
+    for v in &dydt { out.extend_from_slice(&v.to_le_bytes()); }
+    ctx.write_bytes(addr + ((1 + dim) * 8) as i32, &out); // dydt into the scratch's 2nd half
+    status as i32
+}
+
 // --- @generated stored-callback binding store (shared by root/min solvers) ---
 static CALLBACK_STORED_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize)>>> = OnceLock::new();
 fn callback_stored_fns() -> &'static Mutex<HashMap<u64, (usize, usize)>> {
     CALLBACK_STORED_FNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// --- @generated vector-callback binding store (shared by ODE driver family) ---
+static CALLBACK_VECTOR_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize)>>> = OnceLock::new();
+fn callback_vector_fns() -> &'static Mutex<HashMap<u64, (usize, usize, usize)>> {
+    CALLBACK_VECTOR_FNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// --- @generated fdf-callback binding store (shared by root_fdfsolver) ---
+static CALLBACK_FDF_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize, usize)>>> = OnceLock::new();
+fn callback_fdf_fns() -> &'static Mutex<HashMap<u64, (usize, usize, usize, usize)>> {
+    CALLBACK_FDF_FNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 // Called from lib()'s init, BEFORE the sandbox is created.
 pub fn register_callback_upcalls() {
     register_upcall(777, Box::new(gsl_function_upcall));
+    register_upcall(780, Box::new(fdf_f_upcall));
+    register_upcall(781, Box::new(fdf_df_upcall));
+    register_upcall(782, Box::new(fdf_fdf_upcall));
+    register_upcall(779, Box::new(monte_func_upcall));
+    register_upcall(778, Box::new(ode_func_upcall));
 }
