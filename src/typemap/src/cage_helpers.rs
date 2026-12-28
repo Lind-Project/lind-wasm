@@ -17,11 +17,8 @@ use sysdefs::constants::lind_platform_const::MAX_CAGEID;
 /// true: both of them are valid
 /// false: one of them or neither of them are valid
 pub fn validate_cageid(cageid_1: u64, cageid_2: u64) -> bool {
-    if cageid_1 > MAX_CAGEID as u64 || cageid_2 > MAX_CAGEID as u64 || cageid_1 < 0 || cageid_2 < 0
-    {
-        return false;
-    }
-    true
+    // Valid cage IDs are 0..MAX_CAGEID (MAX_CAGEID itself is excluded).
+    cageid_1 < MAX_CAGEID as u64 && cageid_2 < MAX_CAGEID as u64
 }
 
 /// Translate a received virtual file descriptor (`virtual_fd`) to real kernel file descriptor.
@@ -55,4 +52,25 @@ pub fn convert_fd_to_host(virtual_fd: u64, arg_cageid: u64, cageid: u64) -> i32 
     let vfd = wrappedvfd.unwrap();
     // Actual kernel fd mapped with provided virtual fd
     vfd.underfd as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_cageid_accepts_ids_below_max() {
+        assert!(validate_cageid(0, 0));
+        assert!(validate_cageid(1, 2));
+        let last_valid = MAX_CAGEID as u64 - 1;
+        assert!(validate_cageid(last_valid, last_valid));
+    }
+
+    #[test]
+    fn validate_cageid_rejects_max_and_above() {
+        let max = MAX_CAGEID as u64;
+        assert!(!validate_cageid(max, 0));
+        assert!(!validate_cageid(0, max));
+        assert!(!validate_cageid(max + 1, 0));
+    }
 }
