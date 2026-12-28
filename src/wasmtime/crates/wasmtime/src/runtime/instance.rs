@@ -567,7 +567,13 @@ impl Instance {
 
                 let required_memory_page = (start_addr + required_memory_size) >> PAGESHIFT;
 
-                init_vmmap(cageid, memory_base, Some(required_memory_page));
+                init_vmmap(
+                    cageid,
+                    memory_base,
+                    0,
+                    Some(required_memory_page as usize),
+                    cage::VmmapBitWidth::Vmmap32Bit,
+                );
                 // Allocated memory should include stack AND constant data region
 
                 // Only mark the module's own footprint RW; the grate stack arena

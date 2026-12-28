@@ -4,7 +4,7 @@
 //! initializing vmmap, helper functions for handling vmmap during a fork syscall, and
 //! address translation and validation related to vmmap
 use crate::cage::{get_cage, with_cage, Cage};
-use crate::memory::VmmapOps;
+use crate::memory::{VmmapBitWidth, VmmapOps};
 use sysdefs::constants::err_const::{get_errno, Errno};
 use sysdefs::constants::fs_const::{
     MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE, PAGESHIFT, PAGESIZE, PROT_NONE, PROT_READ, PROT_WRITE,
@@ -97,13 +97,11 @@ pub fn fork_vmmap(parent_cageid: u64, child_cageid: u64) {
             continue;
         }
 
-        // translate page number to user address
-        let addr_st = (entry.page_num << PAGESHIFT) as u32;
         let addr_len = (entry.npages << PAGESHIFT) as usize;
 
-        // translate user address to system address
-        let parent_st = parent_vmmap.user_to_sys(addr_st);
-        let child_st = child_vmmap.user_to_sys(addr_st);
+        // Each cage maps the same relative page at its own host base.
+        let parent_st = parent_vmmap.page_num_to_sys(entry.page_num);
+        let child_st = child_vmmap.page_num_to_sys(entry.page_num);
         if entry.flags & (MAP_SHARED as i32) > 0 {
             // for shared memory, we are using mremap to fork shared memory
             // See "man 2 mremap" for description of what MREMAP_MAYMOVE does with old_size=0
@@ -164,14 +162,21 @@ pub fn fork_vmmap(parent_cageid: u64, child_cageid: u64) {
     child_vmmap.set_heap_start(parent_vmmap.heap_start);
 }
 
-// set the wasm linear memory base address to vmmap
-pub fn init_vmmap(cageid: u64, base_address: usize, heap_start: Option<u32>) {
+/// Initialize the host and guest addresses of page zero and the guest address width.
+pub fn init_vmmap(
+    cageid: u64,
+    host_base: usize,
+    guest_base: usize,
+    heap_start: Option<usize>,
+    user_addr_bit_width: VmmapBitWidth,
+) {
     let cage = get_cage(cageid).unwrap();
     let mut vmmap = cage.vmmap.write();
-    vmmap.set_base_address(base_address);
+    vmmap.set_bases(host_base, guest_base);
     if heap_start.is_some() {
         vmmap.set_heap_start(heap_start.unwrap());
     }
+    vmmap.user_addr_bit_width = user_addr_bit_width;
 }
 
 /// Validates and converts a virtual memory address to a physical address with protection checks
@@ -209,24 +214,23 @@ pub fn check_and_convert_addr_ext(
     let mut vmmap = cage.vmmap.write();
 
     // Calculate page numbers for start and end of region
-    let page_num = (arg >> PAGESHIFT) as u32; // Starting page number
-    let end_page = ((arg + length as u64 + PAGESIZE as u64 - 1) >> PAGESHIFT) as u32; // Ending page number (rounded up)
-    let npages = end_page - page_num; // Total number of pages spanned
+    let host = vmmap
+        .checked_user_to_sys(arg as usize)
+        .ok_or(Errno::EFAULT)?;
+    let (page_num, npages) = vmmap
+        .calculate_page_range(host as u64, length)
+        .ok_or(Errno::EFAULT)?;
 
     // Validate memory mapping and permissions
     if vmmap.check_addr_mapping(page_num, npages, prot).is_none() {
         return Err(Errno::EFAULT); // Return error if mapping invalid
     }
 
-    // Convert to physical address by adding base address
-    Ok(vmmap.base_address.unwrap() as u64 + arg)
+    // Return the host address validated above.
+    Ok(host as u64)
 }
 
-/// This function translates a virtual memory address to a physical address by adding the base address
-/// of the `vmmap` to the given argument. This translation is needed because the system uses a
-/// virtualized address space within each cage, where guest-visible addresses are offsets from the
-/// base of the cage’s allocated memory region. Adding the base address produces the actual physical
-/// (host) address used for memory operations.
+/// Translate a guest virtual address according to this cage's address model.
 ///
 /// # Arguments
 /// * `cage` - Reference to the memory cage containing the virtual memory map
@@ -238,7 +242,10 @@ pub fn check_and_convert_addr_ext(
 pub fn translate_vmmap_addr(cage: &Cage, arg: u64) -> Result<u64, Errno> {
     // Get read lock on virtual memory map
     let vmmap = cage.vmmap.read();
-    Ok(vmmap.base_address.unwrap() as u64 + arg)
+    vmmap
+        .checked_user_to_sys(arg as usize)
+        .map(|addr| addr as u64)
+        .ok_or(Errno::EFAULT)
 }
 
 /// Checks if a given address range is readable for a specific cage
