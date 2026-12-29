@@ -103,7 +103,31 @@ int    gsl_monte_plain_integrate(const gsl_monte_function *f, const double xl[],
                                  size_t dim, size_t calls, void *r, void *s, double *result, double *abserr);
 void   gsl_monte_plain_free(void *s);
 
+/* Phase 7 SPIKE: gsl_multiroot_fsolver — the callback takes gsl_vector* handles (copy-in/out,
+ * slot 783). The app touches the vectors only through gsl_vector_get/set (no HAVE_INLINE). */
+typedef struct gsl_vector gsl_vector;
+gsl_vector *gsl_vector_alloc(size_t n);
+void        gsl_vector_free(gsl_vector *v);
+double      gsl_vector_get(const gsl_vector *v, size_t i);
+void        gsl_vector_set(gsl_vector *v, size_t i, double x);
+typedef struct { int (*f)(const gsl_vector *x, void *params, gsl_vector *f); size_t n; void *params; } gsl_multiroot_function;
+extern void *gsl_multiroot_fsolver_hybrids;   /* library-owned type descriptor (opaque) */
+void       *gsl_multiroot_fsolver_alloc(void *T, size_t n);
+int         gsl_multiroot_fsolver_set(void *s, const gsl_multiroot_function *f, const gsl_vector *x);
+int         gsl_multiroot_fsolver_iterate(void *s);
+gsl_vector *gsl_multiroot_fsolver_root(void *s);
+void        gsl_multiroot_fsolver_free(void *s);
+
 /* native integrands — never seen by the sandbox; the host runs them via the upcall */
+/* Rosenbrock system: f0 = 1 - x0, f1 = 10*(x1 - x0^2); root at (1, 1). Reads x and writes f
+ * via gsl_vector_get/set — those resolve to host memory while inside the callback. */
+static int rosenbrock_f(const gsl_vector *x, void *p, gsl_vector *f) {
+    (void)p;
+    double x0 = gsl_vector_get(x, 0), x1 = gsl_vector_get(x, 1);
+    gsl_vector_set(f, 0, 1.0 * (1.0 - x0));
+    gsl_vector_set(f, 1, 10.0 * (x1 - x0 * x0));
+    return 0; /* GSL_SUCCESS */
+}
 static double mc_one(double *x, size_t dim, void *p) { (void)x; (void)dim; (void)p; return 1.0; } /* ∫ over unit box = 1, variance 0 */
 static double fdf_f(double x, void *p)  { (void)p; return x * x - 2.0; }                           /* root = sqrt(2) */
 static double fdf_df(double x, void *p) { (void)p; return 2.0 * x; }
@@ -288,6 +312,34 @@ int main(void) {
         total++; pass += mcc;
         printf("monte_plain: integral of 1 over [0,1]^2 = %.9f (expect 1.0) -> %s\n",
                mres, mcc ? "PASS" : "FAIL");
+    }
+
+    /* Phase 7 SPIKE (gsl_vector callback via copy-in/out, slot 783): solve the 2-eqn Rosenbrock
+     * system -> root (1,1). The solver STORES the carrier and calls rosenbrock_f DURING iterate,
+     * while the stub's LIB mutex is held — so the app's gsl_vector_get/set MUST be served from
+     * host memory (not re-enter the sandbox) or this deadlocks. Convergence = root stops moving. */
+    {
+        gsl_multiroot_function MR = { rosenbrock_f, 2, 0 };
+        gsl_vector *x0 = gsl_vector_alloc(2);
+        gsl_vector_set(x0, 0, -1.2);
+        gsl_vector_set(x0, 1, 1.0);
+        void *ss = gsl_multiroot_fsolver_alloc(gsl_multiroot_fsolver_hybrids, 2);
+        gsl_multiroot_fsolver_set(ss, &MR, x0);
+        double r0 = 0, r1 = 0;
+        int it = 0, st = 0;
+        for (it = 1; it <= 200; it++) {
+            st = gsl_multiroot_fsolver_iterate(ss);   /* 0=GSL_SUCCESS; nonzero = stop (e.g. ENOPROG=27) */
+            if (st) break;
+        }
+        gsl_vector *rt = gsl_multiroot_fsolver_root(ss);
+        r0 = gsl_vector_get(rt, 0);
+        r1 = gsl_vector_get(rt, 1);
+        gsl_multiroot_fsolver_free(ss);
+        gsl_vector_free(x0);
+        int rc2 = near(r0, 1.0, 1e-6) && near(r1, 1.0, 1e-6);
+        total++; pass += rc2;
+        printf("multiroot hybrids: Rosenbrock root=(%.9f,%.9f) (iters=%d, st=%d, expect (1,1)) -> %s\n",
+               r0, r1, it, st, rc2 ? "PASS" : "FAIL");
     }
 
     printf("-----------------------------------------------------\n");

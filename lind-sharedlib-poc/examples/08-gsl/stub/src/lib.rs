@@ -53,6 +53,7 @@ fn lib() -> &'static Mutex<SandboxedLib> {
         // Register the guest->host callbacks BEFORE init — the runtime consults the global
         // upcall registry whenever the guest calls __lind_upcall(slot, ...).
         register_callback_upcalls();                     // all carriers: gsl_function 777 + ODE 778 (generated)
+        register_multiroot_spike_upcall();                // Phase 7 spike: gsl_vector callback 783 (hand-written)
         let cli = CliOptions::for_sandboxed_lib(module_path());
         let sandboxed_lib = init_sandboxed_lib(cli)
             .unwrap_or_else(|e| panic!("lind sandboxed-lib init failed: {e:?}"));
@@ -370,6 +371,7 @@ include!("monte_plain_generated.rs");       // Phase 5: GENERATED Monte Carlo (p
 include!("monte_miser_generated.rs");       // Phase 5: GENERATED Monte Carlo (miser)
 include!("monte_vegas_generated.rs");       // Phase 5: GENERATED Monte Carlo (vegas)
 include!("root_fdfsolver_generated.rs");    // Phase 6: GENERATED 1-D root finding WITH derivatives — FDF 3-callback carrier (stored)
+include!("multiroot_spike.rs");             // Phase 7 SPIKE (hand-written): N-dim root finding — gsl_vector callback via copy-in/out
 include!("blas_float_generated.rs");       // Stage D2: single-precision BLAS over the float handles
 include!("wavelet.rs");                     // Stage F: wavelet transforms (type ptr + workspace + InOut)
 include!("rstat.rs");                       // Stage G: running statistics (single workspace handle)

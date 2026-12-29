@@ -19,12 +19,21 @@ pub extern "C" fn gsl_vector_free(v: *mut c_void) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gsl_vector_get(v: *mut c_void, i: usize) -> f64 {
+    // Phase 7 spike: a host-borrowed vector set up by a multiroot callback (see
+    // multiroot_spike.rs) — read host memory directly, never re-enter the (locked) sandbox.
+    if borrowed_contains(v as usize) {
+        return unsafe { *(v as *const f64).add(i) };
+    }
     let _r = call_f64("lind_gsl_vector_get", &mut [Arg::Handle { class: CLASS_VECTOR, token: v as u64, release: false }, Arg::USize(i)]);
     _r
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gsl_vector_set(v: *mut c_void, i: usize, x: f64) {
+    if borrowed_contains(v as usize) {
+        unsafe { *(v as *mut f64).add(i) = x; }
+        return;
+    }
     let _r = call("lind_gsl_vector_set", &mut [Arg::Handle { class: CLASS_VECTOR, token: v as u64, release: false }, Arg::USize(i), Arg::F64(x)]);
 }
 
