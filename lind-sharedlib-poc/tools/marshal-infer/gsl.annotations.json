@@ -320,6 +320,36 @@
     "n": 24,
     "params": 32
    }
+  },
+  "gsl_multifit_function_fdf": {
+   "kind": "vhandle",
+   "handler_shape": "multifit_fdf",
+   "struct_tag": "gsl_multifit_function_fdf_s",
+   "helper_prefix": "mfit",
+   "active_stack": "ACTIVE_MULTIFIT",
+   "slots": {
+    "f": 791,
+    "df": 792,
+    "fdf": 793
+   },
+   "handlers": {
+    "f": "mfit_f_upcall",
+    "df": "mfit_df_upcall",
+    "fdf": "mfit_fdf_upcall"
+   },
+   "trampolines": {
+    "f": "lind_mfit_f",
+    "df": "lind_mfit_df",
+    "fdf": "lind_mfit_fdf"
+   },
+   "host_fields": {
+    "f": 0,
+    "df": 8,
+    "fdf": 16,
+    "n": 24,
+    "p": 32,
+    "params": 40
+   }
   }
  },
  "_callback_lifetime_comment": "Per consuming-function lifetime, the one fact not in DWARF. oneshot = the integrand is used only during this call (RAII push/pop around the single guest call). stored = the consumer keeps the gsl_function and re-evaluates it; the host pushes the active integrand around set + each iterate (later phase).",
@@ -351,7 +381,9 @@
   "gsl_multimin_fminimizer_set": "stored",
   "gsl_multimin_fminimizer_iterate": "stored",
   "gsl_multimin_fdfminimizer_set": "stored",
-  "gsl_multimin_fdfminimizer_iterate": "stored"
+  "gsl_multimin_fdfminimizer_iterate": "stored",
+  "gsl_multifit_fdfsolver_set": "stored",
+  "gsl_multifit_fdfsolver_iterate": "stored"
  },
  "_callback_stored_comment": "Stored-lifetime callback families (1-D root/min solvers). The consumer keeps the gsl_function across many iterate() calls, so the integrand is bound to the solver handle at `set` (recorded in the shared SOLVER_FNS map keyed by the handle token) and pushed active again around every `iterate`; `free` drops the binding. `key_arg` is the arg index holding the solver handle (the map key). The `set` function also carries the `callback` arg + \"stored\" lifetime above; iterate/free are listed here because they have NO callback arg of their own yet must (iterate) push / (free) drop the stored integrand. The C `set` forwarder must pass a STATIC carrier (GSL stores &F and re-reads it), not a stack local \u2014 the emitter emits one per module. This is the one fact DWARF cannot give; everything else (handle/scalar shapes, the callback arg on `set`) is inferred.",
  "callback_stored": {
@@ -537,6 +569,15 @@
     "gsl_multimin_fdfminimizer_iterate"
    ],
    "free": "gsl_multimin_fdfminimizer_free",
+   "key_arg": 0
+  },
+  "gsl_multifit_fdfsolver": {
+   "carrier": "gsl_multifit_function_fdf",
+   "set": "gsl_multifit_fdfsolver_set",
+   "iterate": [
+    "gsl_multifit_fdfsolver_iterate"
+   ],
+   "free": "gsl_multifit_fdfsolver_free",
    "key_arg": 0
   }
  }

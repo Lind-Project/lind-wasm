@@ -158,6 +158,19 @@ double      gsl_multimin_fdfminimizer_minimum(void *s);
 gsl_vector *gsl_multimin_fdfminimizer_x(void *s);
 void        gsl_multimin_fdfminimizer_free(void *s);
 
+/* Phase 9: gsl_multifit_fdfsolver (nonlinear least squares) — residual gsl_vector (length n) +
+ * Jacobian gsl_matrix (n x p). x is a p-vector. The carrier has BOTH n and p. */
+typedef struct { int (*f)(const gsl_vector *x, void *params, gsl_vector *f);
+                 int (*df)(const gsl_vector *x, void *params, gsl_matrix *J);
+                 int (*fdf)(const gsl_vector *x, void *params, gsl_vector *f, gsl_matrix *J);
+                 size_t n; size_t p; void *params; size_t nevalf; size_t nevaldf; } gsl_multifit_function_fdf;
+extern void *gsl_multifit_fdfsolver_lmsder;   /* library-owned type descriptor (opaque) */
+void       *gsl_multifit_fdfsolver_alloc(void *T, size_t n, size_t p);
+int         gsl_multifit_fdfsolver_set(void *s, gsl_multifit_function_fdf *f, const gsl_vector *x);
+int         gsl_multifit_fdfsolver_iterate(void *s);
+gsl_vector *gsl_multifit_fdfsolver_position(void *s);
+void        gsl_multifit_fdfsolver_free(void *s);
+
 /* native integrands — never seen by the sandbox; the host runs them via the upcall */
 /* Rosenbrock system: f0 = 1 - x0, f1 = 10*(x1 - x0^2); root at (1, 1). Reads x and writes f
  * via gsl_vector_get/set — those resolve to host memory while inside the callback. */
@@ -194,6 +207,24 @@ static void parab2_df(const gsl_vector *v, void *p, gsl_vector *g) {
 }
 static void parab2_fdf(const gsl_vector *v, void *p, double *f, gsl_vector *g) {
     *f = parab2(v, p); parab2_df(v, p, g);
+}
+/* Least-squares model y = a*t + b fitted to exact data (a=2, b=3), n=5 obs, p=2 params.
+ * residual_i = (a*t_i + b) - y_i; Jacobian rows [t_i, 1]. */
+static double g_t[5] = { 0.0, 1.0, 2.0, 3.0, 4.0 };
+static double g_y[5] = { 3.0, 5.0, 7.0, 9.0, 11.0 };   /* 2*t + 3 */
+static int fit_f(const gsl_vector *x, void *pr, gsl_vector *f) {
+    (void)pr;
+    double a = gsl_vector_get(x, 0), b = gsl_vector_get(x, 1);
+    for (int i = 0; i < 5; i++) gsl_vector_set(f, i, (a * g_t[i] + b) - g_y[i]);
+    return 0;
+}
+static int fit_df(const gsl_vector *x, void *pr, gsl_matrix *J) {
+    (void)pr; (void)x;
+    for (int i = 0; i < 5; i++) { gsl_matrix_set(J, i, 0, g_t[i]); gsl_matrix_set(J, i, 1, 1.0); }
+    return 0;
+}
+static int fit_fdf(const gsl_vector *x, void *pr, gsl_vector *f, gsl_matrix *J) {
+    fit_f(x, pr, f); fit_df(x, pr, J); return 0;
 }
 static double mc_one(double *x, size_t dim, void *p) { (void)x; (void)dim; (void)p; return 1.0; } /* ∫ over unit box = 1, variance 0 */
 static double fdf_f(double x, void *p)  { (void)p; return x * x - 2.0; }                           /* root = sqrt(2) */
@@ -486,6 +517,30 @@ int main(void) {
         total++; pass += rc5;
         printf("multimin_fdf conjugate_fr: min of (x-1)^2+(y-2)^2 at (%.6f,%.6f) (iters=%d, st=%d, expect (1,2)) -> %s\n",
                bx, by, it, st, rc5 ? "PASS" : "FAIL");
+    }
+
+    /* Phase 9 (multifit, slots 791/792/793): nonlinear least squares. residual f writes an n-vector,
+     * Jacobian df writes an n x p matrix (rectangular!). Fit y=a*t+b to exact data -> (a,b)=(2,3).
+     * Exercises both copy-outs together with n != p. */
+    {
+        gsl_multifit_function_fdf FF = { fit_f, fit_df, fit_fdf, 5, 2, 0, 0, 0 };
+        gsl_vector *x0 = gsl_vector_alloc(2);
+        gsl_vector_set(x0, 0, 0.0); gsl_vector_set(x0, 1, 0.0);
+        void *s = gsl_multifit_fdfsolver_alloc(gsl_multifit_fdfsolver_lmsder, 5, 2);
+        gsl_multifit_fdfsolver_set(s, &FF, x0);
+        int it = 0, st = 0;
+        for (it = 1; it <= 200; it++) {
+            st = gsl_multifit_fdfsolver_iterate(s);
+            if (st) break;
+        }
+        gsl_vector *pos = gsl_multifit_fdfsolver_position(s);
+        double a = gsl_vector_get(pos, 0), b = gsl_vector_get(pos, 1);
+        gsl_multifit_fdfsolver_free(s);
+        gsl_vector_free(x0);
+        int rc6 = near(a, 2.0, 1e-4) && near(b, 3.0, 1e-4);
+        total++; pass += rc6;
+        printf("multifit lmsder: fit y=a*t+b -> a=%.6f b=%.6f (iters=%d, st=%d, expect a=2 b=3) -> %s\n",
+               a, b, it, st, rc6 ? "PASS" : "FAIL");
     }
 
     printf("-----------------------------------------------------\n");

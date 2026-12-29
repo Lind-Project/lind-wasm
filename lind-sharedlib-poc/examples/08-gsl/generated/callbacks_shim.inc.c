@@ -55,6 +55,34 @@ double lind_monte_f(double *x, size_t dim, void *params) {
     return io[dim];                                     // host wrote f(x) into io[dim]
 }
 
+// --- @generated multifit callback infra for gsl_multifit_function_fdf (residual gsl_vector + Jacobian gsl_matrix) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct gsl_matrix;
+struct gsl_multifit_function_fdf_s {
+    int (*f)(const struct gsl_vector *x, void *params, struct gsl_vector *f);
+    int (*df)(const struct gsl_vector *x, void *params, struct gsl_matrix *J);
+    int (*fdf)(const struct gsl_vector *x, void *params, struct gsl_vector *f, struct gsl_matrix *J);
+    size_t n;
+    size_t p;
+    void *params;
+    size_t nevalf;                                      // GSL writes these eval counters
+    size_t nevaldf;
+};
+typedef struct gsl_multifit_function_fdf_s gsl_multifit_function_fdf;
+__attribute__((export_name("lind_mfit_f")))
+int lind_mfit_f(const struct gsl_vector *x, void *params, struct gsl_vector *f) {
+    (void)params; return __lind_upcall(791, (int)(intptr_t)x, (int)(intptr_t)f, 0);
+}
+__attribute__((export_name("lind_mfit_df")))
+int lind_mfit_df(const struct gsl_vector *x, void *params, struct gsl_matrix *J) {
+    (void)params; return __lind_upcall(792, (int)(intptr_t)x, (int)(intptr_t)J, 0);
+}
+__attribute__((export_name("lind_mfit_fdf")))
+int lind_mfit_fdf(const struct gsl_vector *x, void *params, struct gsl_vector *f, struct gsl_matrix *J) {
+    (void)params; return __lind_upcall(793, (int)(intptr_t)x, (int)(intptr_t)f, (int)(intptr_t)J);
+}
+
 // --- @generated vhandle callback infra for gsl_multimin_function (shape: multimin_f) ---
 #include <stdint.h>
 struct gsl_vector;                                      // incomplete; only pointers cross here

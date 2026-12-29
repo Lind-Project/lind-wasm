@@ -602,6 +602,131 @@ fn {hd['fdf']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
 }}
 '''
 
+def callback_vhandle_multifit_store_rust():
+    """Shared store for multifit (nonlinear least squares), emitted ONCE: solver token ->
+    (f, df, fdf, params, n, p). multifit is the only family with BOTH n (residuals) and p (params),
+    so the binding is a 6-tuple. BORROWED_MAT/borrowed_mat_cols come from the fdf store (shared)."""
+    return (
+        '// --- @generated multifit binding store (nonlinear least squares; 6-tuple with n and p) ---\n'
+        'static CALLBACK_VHANDLE_MULTIFIT_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize, usize, usize, usize)>>> = OnceLock::new();\n'
+        'fn callback_vhandle_multifit_fns() -> &\'static Mutex<HashMap<u64, (usize, usize, usize, usize, usize, usize)>> {\n'
+        '    CALLBACK_VHANDLE_MULTIFIT_FNS.get_or_init(|| Mutex::new(HashMap::new()))\n'
+        '}\n')
+
+def callback_vhandle_multifit_infra_rust(carrier, spec):
+    """Rust infra for handler_shape multifit_fdf: residual f (gsl_vector, length n), Jacobian df
+    (gsl_matrix, n rows x p cols), and fdf (both). x is a p-vector; the binding is a 6-tuple
+    (f,df,fdf,params,n,p). Reuses CALLBACK_BORROWED (vectors) + BORROWED_MAT (the n x p Jacobian)."""
+    g = carrier_rust_struct(carrier) + "Guard"
+    stack = spec["active_stack"]; pfx = spec["helper_prefix"]; sl = spec["slots"]; hd = spec["handlers"]
+    return f'''// --- @generated multifit callback infra for {carrier}: residual (gsl_vector n) + Jacobian (gsl_matrix n x p) ---
+thread_local! {{
+    static {stack}: core::cell::RefCell<Vec<(usize, usize, usize, usize, usize, usize)>> =
+        const {{ core::cell::RefCell::new(Vec::new()) }};
+}}
+struct {g};
+impl {g} {{
+    fn from_parts(f: usize, df: usize, fdf: usize, pp: usize, n: usize, p: usize) -> Self {{
+        {stack}.with(|s| s.borrow_mut().push((f, df, fdf, pp, n, p)));
+        {g}
+    }}
+}}
+impl Drop for {g} {{
+    fn drop(&mut self) {{ {stack}.with(|s| {{ s.borrow_mut().pop(); }}); }}
+}}
+
+#[inline] fn {pfx}_u32le(b: &[u8]) -> u32 {{ u32::from_le_bytes(b.try_into().unwrap()) }}
+fn {pfx}_vec_hdr(ctx: &UpcallCtx, q: i32) -> Option<(i32, i32)> {{
+    let h = ctx.read_bytes(q, 12)?; if h.len() != 12 {{ return None; }}
+    Some(({pfx}_u32le(&h[4..8]) as i32, {pfx}_u32le(&h[8..12]) as i32))
+}}
+fn {pfx}_mat_hdr(ctx: &UpcallCtx, q: i32) -> Option<(i32, i32)> {{
+    let h = ctx.read_bytes(q, 16)?; if h.len() != 16 {{ return None; }}
+    Some(({pfx}_u32le(&h[8..12]) as i32, {pfx}_u32le(&h[12..16]) as i32))
+}}
+fn {pfx}_read_vec(ctx: &UpcallCtx, q: i32, len: usize) -> Option<Vec<f64>> {{
+    let (stride, data) = {pfx}_vec_hdr(ctx, q)?;
+    let mut v = vec![0f64; len];
+    for i in 0..len {{
+        let b = ctx.read_bytes(data + (i as i32) * stride * 8, 8)?;
+        if b.len() != 8 {{ return None; }}
+        v[i] = f64::from_le_bytes(b.try_into().unwrap());
+    }}
+    Some(v)
+}}
+fn {pfx}_write_vec(ctx: &UpcallCtx, q: i32, buf: &[f64]) {{
+    if let Some((stride, data)) = {pfx}_vec_hdr(ctx, q) {{
+        for (i, x) in buf.iter().enumerate() {{ ctx.write_bytes(data + (i as i32) * stride * 8, &x.to_le_bytes()); }}
+    }}
+}}
+// write a row-major (rows x cols) host buffer into a guest gsl_matrix.
+fn {pfx}_write_mat(ctx: &UpcallCtx, q: i32, buf: &[f64], rows: usize, cols: usize) {{
+    if let Some((tda, data)) = {pfx}_mat_hdr(ctx, q) {{
+        for i in 0..rows {{ for j in 0..cols {{
+            ctx.write_bytes(data + ((i as i32) * tda + j as i32) * 8, &buf[i * cols + j].to_le_bytes());
+        }} }}
+    }}
+}}
+
+// slot {sl['f']}: f(x, params, f_resid) — x is a p-vector in, residual is an n-vector out.
+fn {hd['f']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, fv) = (a[0], a[1]);
+    let (f, _df, _fdf, pp, n, p) = {stack}.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0, 0)));
+    let xbuf = match {pfx}_read_vec(ctx, xv, p) {{ Some(v) => v, None => return -1 }};
+    let mut fbuf = vec![0f64; n];
+    let (xs, fs) = (xbuf.as_ptr() as usize, fbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.insert(xs, p); m.insert(fs, n); }});
+    let st = if f != 0 {{
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int = unsafe {{ core::mem::transmute(f) }};
+        g(xs as *const c_void, pp as *mut c_void, fs as *mut c_void)
+    }} else {{ -1 }};
+    {pfx}_write_vec(ctx, fv, &fbuf);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&fs); }});
+    st as i32
+}}
+
+// slot {sl['df']}: df(x, params, J) — Jacobian (n rows x p cols) matrix out.
+fn {hd['df']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, jv) = (a[0], a[1]);
+    let (_f, df, _fdf, pp, n, p) = {stack}.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0, 0)));
+    let xbuf = match {pfx}_read_vec(ctx, xv, p) {{ Some(v) => v, None => return -1 }};
+    let mut jbuf = vec![0f64; n * p];
+    let (xs, js) = (xbuf.as_ptr() as usize, jbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| {{ b.borrow_mut().insert(xs, p); }});
+    BORROWED_MAT.with(|b| {{ b.borrow_mut().insert(js, p); }});   // cols = p
+    let st = if df != 0 {{
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int = unsafe {{ core::mem::transmute(df) }};
+        g(xs as *const c_void, pp as *mut c_void, js as *mut c_void)
+    }} else {{ -1 }};
+    {pfx}_write_mat(ctx, jv, &jbuf, n, p);
+    CALLBACK_BORROWED.with(|b| {{ b.borrow_mut().remove(&xs); }});
+    BORROWED_MAT.with(|b| {{ b.borrow_mut().remove(&js); }});
+    st as i32
+}}
+
+// slot {sl['fdf']}: fdf(x, params, f_resid, J) — residual (n) + Jacobian (n x p) at once.
+fn {hd['fdf']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, fv, jv) = (a[0], a[1], a[2]);
+    let (_f, _df, fdf, pp, n, p) = {stack}.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0, 0)));
+    let xbuf = match {pfx}_read_vec(ctx, xv, p) {{ Some(v) => v, None => return -1 }};
+    let mut fbuf = vec![0f64; n];
+    let mut jbuf = vec![0f64; n * p];
+    let (xs, fs, js) = (xbuf.as_ptr() as usize, fbuf.as_mut_ptr() as usize, jbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.insert(xs, p); m.insert(fs, n); }});
+    BORROWED_MAT.with(|b| {{ b.borrow_mut().insert(js, p); }});
+    let st = if fdf != 0 {{
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void, *mut c_void) -> c_int =
+            unsafe {{ core::mem::transmute(fdf) }};
+        g(xs as *const c_void, pp as *mut c_void, fs as *mut c_void, js as *mut c_void)
+    }} else {{ -1 }};
+    {pfx}_write_vec(ctx, fv, &fbuf);
+    {pfx}_write_mat(ctx, jv, &jbuf, n, p);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&fs); }});
+    BORROWED_MAT.with(|b| {{ b.borrow_mut().remove(&js); }});
+    st as i32
+}}
+'''
+
 def callback_vhandle_multimin_fdf_infra_rust(carrier, spec):
     """Rust infra for a VHANDLE carrier with handler_shape multimin_fdf (gradient minimization): a
     3-callback carrier where f is scalar-out (double f(x,void*)), df writes a gsl_vector GRADIENT
@@ -763,6 +888,8 @@ def callback_vhandle_infra_rust(carrier, spec):
     shape = spec.get("handler_shape", "multiroot_f")
     if shape == "multiroot_fdf":
         return callback_vhandle_fdf_infra_rust(carrier, spec)
+    if shape == "multifit_fdf":
+        return callback_vhandle_multifit_infra_rust(carrier, spec)
     if shape == "multimin_fdf":
         return callback_vhandle_multimin_fdf_infra_rust(carrier, spec)
     if shape == "multimin_f":
@@ -838,6 +965,36 @@ def callback_vhandle_infra_c(carrier, spec):
     shape = spec.get("handler_shape", "multiroot_f")
     if shape == "multiroot_fdf":
         return callback_vhandle_fdf_infra_c(carrier, spec)
+    if shape == "multifit_fdf":
+        tag = spec["struct_tag"]; sl = spec["slots"]; tr = spec["trampolines"]
+        return f'''// --- @generated multifit callback infra for {carrier} (residual gsl_vector + Jacobian gsl_matrix) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct gsl_matrix;
+struct {tag} {{
+    int (*f)(const struct gsl_vector *x, void *params, struct gsl_vector *f);
+    int (*df)(const struct gsl_vector *x, void *params, struct gsl_matrix *J);
+    int (*fdf)(const struct gsl_vector *x, void *params, struct gsl_vector *f, struct gsl_matrix *J);
+    size_t n;
+    size_t p;
+    void *params;
+    size_t nevalf;                                      // GSL writes these eval counters
+    size_t nevaldf;
+}};
+typedef struct {tag} {carrier};
+__attribute__((export_name("{tr['f']}")))
+int {tr['f']}(const struct gsl_vector *x, void *params, struct gsl_vector *f) {{
+    (void)params; return __lind_upcall({sl['f']}, (int)(intptr_t)x, (int)(intptr_t)f, 0);
+}}
+__attribute__((export_name("{tr['df']}")))
+int {tr['df']}(const struct gsl_vector *x, void *params, struct gsl_matrix *J) {{
+    (void)params; return __lind_upcall({sl['df']}, (int)(intptr_t)x, (int)(intptr_t)J, 0);
+}}
+__attribute__((export_name("{tr['fdf']}")))
+int {tr['fdf']}(const struct gsl_vector *x, void *params, struct gsl_vector *f, struct gsl_matrix *J) {{
+    (void)params; return __lind_upcall({sl['fdf']}, (int)(intptr_t)x, (int)(intptr_t)f, (int)(intptr_t)J);
+}}
+'''
     if shape == "multimin_fdf":
         tag = spec["struct_tag"]; sl = spec["slots"]; tr = spec["trampolines"]
         return f'''// --- @generated vhandle-fdf (multimin) callback infra for {carrier} (f scalar + df/fdf gsl_vector gradient) ---
@@ -1321,6 +1478,8 @@ def emit_vhandle_set(name, rec):
     (GSL keeps &carrier across iterate()). The carrier arg is replaced by `n` in the lind signature."""
     fam, key_arg = VHANDLE_SET[name]
     carrier = fam["carrier"]; spec = CALLBACKS[carrier]
+    if spec.get("handler_shape") == "multifit_fdf":
+        return emit_vhandle_multifit_set(name, rec)
     if spec.get("handler_shape") in ("multiroot_fdf", "multimin_fdf"):
         return emit_vhandle_fdf_set(name, rec)
     g = carrier_rust_struct(carrier) + "Guard"
@@ -1376,6 +1535,8 @@ def emit_vhandle_iterate(name, rec):
     push active via the guard for this one call, then forward normally (plain C pass-through)."""
     fam, ka = VHANDLE_ITER[name]
     carrier = fam["carrier"]; g = carrier_rust_struct(carrier) + "Guard"
+    if CALLBACKS[carrier].get("handler_shape") == "multifit_fdf":
+        return emit_vhandle_multifit_iterate(name, rec)
     if CALLBACKS[carrier].get("handler_shape") in ("multiroot_fdf", "multimin_fdf"):
         return emit_vhandle_fdf_iterate(name, rec)
     rust_params, c_params, preludes, exprs = [], [], [], []
@@ -1467,6 +1628,91 @@ def emit_vhandle_fdf_iterate(name, rec):
     preludes = [
         f"let (ff, df, fdf, pp, n) = callback_vhandle_fdf_fns().lock().unwrap().get(&(a{ka} as u64)).copied().unwrap_or((0, 0, 0, 0, 0));",
         f"let _g = {g}::from_parts(ff, df, fdf, pp, n);",
+    ] + preludes
+    lind = "lind_" + name
+    ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
+    rust_fn = assemble_rust(name, ret_arrow, rust_params, preludes, call_stmt, [], final_expr)
+    cret = c_ret_spelling(rec)
+    cparms = ", ".join(c_params) or "void"
+    call_args = ", ".join(f"a{i}" for i in range(len(c_params)))
+    ret_kw = "" if cret == "void" else "return "
+    shim_fn = (f"extern {cret} {name}({cparms});\n"
+               f'__attribute__((export_name("{lind}")))\n'
+               f"{cret} {lind}({cparms}) {{ {ret_kw}{name}({call_args}); }}")
+    CARRIERS_USED.add(carrier)
+    return rust_fn, shim_fn
+
+def emit_vhandle_multifit_set(name, rec):
+    """multifit stored `set`: read (f,df,fdf,n,p,params) from the app's gsl_multifit_function_fdf (HOST
+    struct {f@0,df@8,fdf@16,n@24,p@32,params@40}), bind the 6-tuple, and hand GSL a carrier the shim
+    mallocs = {f,df,fdf,n,p,0,0,0}. The carrier arg is replaced by TWO scalars `n, p` (both needed to
+    size the carrier)."""
+    fam, key_arg = VHANDLE_SET[name]
+    carrier = fam["carrier"]; spec = CALLBACKS[carrier]
+    g = carrier_rust_struct(carrier) + "Guard"
+    fld = spec["host_fields"]
+    fi, dfi, fdfi, ni, pi, pai = (fld["f"] // 8, fld["df"] // 8, fld["fdf"] // 8,
+                                  fld["n"] // 8, fld["p"] // 8, fld["params"] // 8)
+    tr = spec["trampolines"]
+    args = rec.get("args", []) or []
+    ci = next(i for i, a in enumerate(args) if a.get("kind") == "callback")
+    rust_params, c_real_params, exprs, preludes, call_real = [], [], [], [], []
+    for i, a in enumerate(args):
+        pn = f"a{i}"
+        if i == ci:
+            rust_params.append(f"{pn}: *const c_void")
+            preludes += [
+                f"let base = {pn} as *const usize;",
+                f"let (ff, df, fdf, n, p, pp) = unsafe {{ (*base.add({fi}), *base.add({dfi}), *base.add({fdfi}), *base.add({ni}), *base.add({pi}), *base.add({pai})) }};",
+                f"callback_vhandle_multifit_fns().lock().unwrap().insert(a{key_arg} as u64, (ff, df, fdf, pp, n, p));",
+                f"let _g = {g}::from_parts(ff, df, fdf, pp, n, p);",
+            ]
+            c_real_params.append(f"const {carrier} * {pn}")
+            exprs.append("Arg::USize(n)")
+            exprs.append("Arg::USize(p)")
+            call_real.append("F")
+            continue
+        e = encode_arg(a, pn, False)
+        rust_params.append(e.rust_param); c_real_params.append(e.c_param)
+        preludes += e.prelude; exprs.append(e.expr)
+        call_real.append(pn)
+    lind = "lind_" + name
+    ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
+    rust_fn = assemble_rust(name, ret_arrow, rust_params, preludes, call_stmt, [], final_expr)
+    cret = c_ret_spelling(rec)
+    proto = ", ".join(c_real_params) or "void"
+    fwd_params = ", ".join((f"size_t n, size_t p" if j == ci else cp) for j, cp in enumerate(c_real_params))
+    err = "" if cret == "void" else " -1"
+    shim_fn = (f"extern {cret} {name}({proto});\n"
+               f'__attribute__((export_name("{lind}")))\n'
+               f"{cret} {lind}({fwd_params}) {{\n"
+               f"    {carrier} *F = malloc(sizeof *F);   // must outlive the solver (GSL keeps &F)\n"
+               f"    if (!F) return{err};\n"
+               f"    F->f = {tr['f']};\n"
+               f"    F->df = {tr['df']};\n"
+               f"    F->fdf = {tr['fdf']};\n"
+               f"    F->n = n;\n"
+               f"    F->p = p;\n"
+               f"    F->params = 0;\n"
+               f"    F->nevalf = 0;\n"
+               f"    F->nevaldf = 0;\n"
+               f"    {('' if cret == 'void' else 'return ')}{name}({', '.join(call_real)});\n"
+               "}")
+    CARRIERS_USED.add(carrier)
+    return rust_fn, shim_fn
+
+def emit_vhandle_multifit_iterate(name, rec):
+    """A multifit stored `_iterate`: look up the 6-tuple bound at set(), push the guard, pass through."""
+    fam, ka = VHANDLE_ITER[name]
+    carrier = fam["carrier"]; g = carrier_rust_struct(carrier) + "Guard"
+    rust_params, c_params, preludes, exprs = [], [], [], []
+    for i, a in enumerate(rec.get("args", []) or []):
+        e = encode_arg(a, f"a{i}", False)
+        rust_params.append(e.rust_param); c_params.append(e.c_param)
+        preludes += e.prelude; exprs.append(e.expr)
+    preludes = [
+        f"let (ff, df, fdf, pp, n, p) = callback_vhandle_multifit_fns().lock().unwrap().get(&(a{ka} as u64)).copied().unwrap_or((0, 0, 0, 0, 0, 0));",
+        f"let _g = {g}::from_parts(ff, df, fdf, pp, n, p);",
     ] + preludes
     lind = "lind_" + name
     ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
@@ -1683,7 +1929,9 @@ def emit_fn(name, rec, blen=None):
         CARRIERS_USED.add(FDF_FREE[name][0]["carrier"])
     if name in VHANDLE_FREE:
         fam_vf, ka = VHANDLE_FREE[name]
-        store = ("callback_vhandle_fdf_fns" if CALLBACKS[fam_vf["carrier"]].get("handler_shape") in ("multiroot_fdf", "multimin_fdf")
+        _hs = CALLBACKS[fam_vf["carrier"]].get("handler_shape")
+        store = ("callback_vhandle_multifit_fns" if _hs == "multifit_fdf"
+                 else "callback_vhandle_fdf_fns" if _hs in ("multiroot_fdf", "multimin_fdf")
                  else "callback_vhandle_fns")
         preludes = [f"{store}().lock().unwrap().remove(&(a{ka} as u64));"] + preludes
         CARRIERS_USED.add(fam_vf["carrier"])
@@ -1880,8 +2128,10 @@ def emit_callbacks_infra():
     if CB_VHANDLE:
         rs.append(callback_vhandle_store_rust())   # shared token->(f,pp,n) store + BORROWED/borrowed_contains
         _vh_shapes = {CALLBACKS[c].get("handler_shape") for c in CALLBACKS if CALLBACKS[c].get("kind") == "vhandle"}
-        if _vh_shapes & {"multiroot_fdf", "multimin_fdf"}:
+        if _vh_shapes & {"multiroot_fdf", "multimin_fdf", "multifit_fdf"}:
             rs.append(callback_vhandle_fdf_store_rust())  # token->(f,df,fdf,pp,n) + BORROWED_MAT/borrowed_mat_cols
+        if "multifit_fdf" in _vh_shapes:
+            rs.append(callback_vhandle_multifit_store_rust())  # token->(f,df,fdf,pp,n,p) 6-tuple
     rs.append(callback_register_rust(carriers))
     shim = ["// @generated by emit_stub_shim.py callbacks — do not edit. #included by gsl_lind_shim.c",
             "// BEFORE the per-module *_shim.inc.c and the hand solvers — they reuse the carrier",

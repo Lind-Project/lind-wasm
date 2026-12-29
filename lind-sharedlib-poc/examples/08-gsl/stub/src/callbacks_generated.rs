@@ -150,6 +150,113 @@ fn monte_func_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
     0
 }
 
+// --- @generated multifit callback infra for gsl_multifit_function_fdf: residual (gsl_vector n) + Jacobian (gsl_matrix n x p) ---
+thread_local! {
+    static ACTIVE_MULTIFIT: core::cell::RefCell<Vec<(usize, usize, usize, usize, usize, usize)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+struct GslMultifitFunctionFdfGuard;
+impl GslMultifitFunctionFdfGuard {
+    fn from_parts(f: usize, df: usize, fdf: usize, pp: usize, n: usize, p: usize) -> Self {
+        ACTIVE_MULTIFIT.with(|s| s.borrow_mut().push((f, df, fdf, pp, n, p)));
+        GslMultifitFunctionFdfGuard
+    }
+}
+impl Drop for GslMultifitFunctionFdfGuard {
+    fn drop(&mut self) { ACTIVE_MULTIFIT.with(|s| { s.borrow_mut().pop(); }); }
+}
+
+#[inline] fn mfit_u32le(b: &[u8]) -> u32 { u32::from_le_bytes(b.try_into().unwrap()) }
+fn mfit_vec_hdr(ctx: &UpcallCtx, q: i32) -> Option<(i32, i32)> {
+    let h = ctx.read_bytes(q, 12)?; if h.len() != 12 { return None; }
+    Some((mfit_u32le(&h[4..8]) as i32, mfit_u32le(&h[8..12]) as i32))
+}
+fn mfit_mat_hdr(ctx: &UpcallCtx, q: i32) -> Option<(i32, i32)> {
+    let h = ctx.read_bytes(q, 16)?; if h.len() != 16 { return None; }
+    Some((mfit_u32le(&h[8..12]) as i32, mfit_u32le(&h[12..16]) as i32))
+}
+fn mfit_read_vec(ctx: &UpcallCtx, q: i32, len: usize) -> Option<Vec<f64>> {
+    let (stride, data) = mfit_vec_hdr(ctx, q)?;
+    let mut v = vec![0f64; len];
+    for i in 0..len {
+        let b = ctx.read_bytes(data + (i as i32) * stride * 8, 8)?;
+        if b.len() != 8 { return None; }
+        v[i] = f64::from_le_bytes(b.try_into().unwrap());
+    }
+    Some(v)
+}
+fn mfit_write_vec(ctx: &UpcallCtx, q: i32, buf: &[f64]) {
+    if let Some((stride, data)) = mfit_vec_hdr(ctx, q) {
+        for (i, x) in buf.iter().enumerate() { ctx.write_bytes(data + (i as i32) * stride * 8, &x.to_le_bytes()); }
+    }
+}
+// write a row-major (rows x cols) host buffer into a guest gsl_matrix.
+fn mfit_write_mat(ctx: &UpcallCtx, q: i32, buf: &[f64], rows: usize, cols: usize) {
+    if let Some((tda, data)) = mfit_mat_hdr(ctx, q) {
+        for i in 0..rows { for j in 0..cols {
+            ctx.write_bytes(data + ((i as i32) * tda + j as i32) * 8, &buf[i * cols + j].to_le_bytes());
+        } }
+    }
+}
+
+// slot 791: f(x, params, f_resid) — x is a p-vector in, residual is an n-vector out.
+fn mfit_f_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, fv) = (a[0], a[1]);
+    let (f, _df, _fdf, pp, n, p) = ACTIVE_MULTIFIT.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0, 0)));
+    let xbuf = match mfit_read_vec(ctx, xv, p) { Some(v) => v, None => return -1 };
+    let mut fbuf = vec![0f64; n];
+    let (xs, fs) = (xbuf.as_ptr() as usize, fbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.insert(xs, p); m.insert(fs, n); });
+    let st = if f != 0 {
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int = unsafe { core::mem::transmute(f) };
+        g(xs as *const c_void, pp as *mut c_void, fs as *mut c_void)
+    } else { -1 };
+    mfit_write_vec(ctx, fv, &fbuf);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&fs); });
+    st as i32
+}
+
+// slot 792: df(x, params, J) — Jacobian (n rows x p cols) matrix out.
+fn mfit_df_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, jv) = (a[0], a[1]);
+    let (_f, df, _fdf, pp, n, p) = ACTIVE_MULTIFIT.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0, 0)));
+    let xbuf = match mfit_read_vec(ctx, xv, p) { Some(v) => v, None => return -1 };
+    let mut jbuf = vec![0f64; n * p];
+    let (xs, js) = (xbuf.as_ptr() as usize, jbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| { b.borrow_mut().insert(xs, p); });
+    BORROWED_MAT.with(|b| { b.borrow_mut().insert(js, p); });   // cols = p
+    let st = if df != 0 {
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int = unsafe { core::mem::transmute(df) };
+        g(xs as *const c_void, pp as *mut c_void, js as *mut c_void)
+    } else { -1 };
+    mfit_write_mat(ctx, jv, &jbuf, n, p);
+    CALLBACK_BORROWED.with(|b| { b.borrow_mut().remove(&xs); });
+    BORROWED_MAT.with(|b| { b.borrow_mut().remove(&js); });
+    st as i32
+}
+
+// slot 793: fdf(x, params, f_resid, J) — residual (n) + Jacobian (n x p) at once.
+fn mfit_fdf_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, fv, jv) = (a[0], a[1], a[2]);
+    let (_f, _df, fdf, pp, n, p) = ACTIVE_MULTIFIT.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0, 0)));
+    let xbuf = match mfit_read_vec(ctx, xv, p) { Some(v) => v, None => return -1 };
+    let mut fbuf = vec![0f64; n];
+    let mut jbuf = vec![0f64; n * p];
+    let (xs, fs, js) = (xbuf.as_ptr() as usize, fbuf.as_mut_ptr() as usize, jbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.insert(xs, p); m.insert(fs, n); });
+    BORROWED_MAT.with(|b| { b.borrow_mut().insert(js, p); });
+    let st = if fdf != 0 {
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void, *mut c_void) -> c_int =
+            unsafe { core::mem::transmute(fdf) };
+        g(xs as *const c_void, pp as *mut c_void, fs as *mut c_void, js as *mut c_void)
+    } else { -1 };
+    mfit_write_vec(ctx, fv, &fbuf);
+    mfit_write_mat(ctx, jv, &jbuf, n, p);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&fs); });
+    BORROWED_MAT.with(|b| { b.borrow_mut().remove(&js); });
+    st as i32
+}
+
 // --- @generated vhandle callback infra for gsl_multimin_function: double f(const gsl_vector*, void*) ---
 thread_local! {
     static ACTIVE_MULTIMIN: core::cell::RefCell<Vec<(usize, usize, usize)>> =
@@ -557,6 +664,12 @@ pub(crate) fn borrowed_mat_cols(m: usize) -> Option<usize> {
     BORROWED_MAT.with(|b| b.borrow().get(&m).copied())
 }
 
+// --- @generated multifit binding store (nonlinear least squares; 6-tuple with n and p) ---
+static CALLBACK_VHANDLE_MULTIFIT_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize, usize, usize, usize)>>> = OnceLock::new();
+fn callback_vhandle_multifit_fns() -> &'static Mutex<HashMap<u64, (usize, usize, usize, usize, usize, usize)>> {
+    CALLBACK_VHANDLE_MULTIFIT_FNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 // Called from lib()'s init, BEFORE the sandbox is created.
 pub fn register_callback_upcalls() {
     register_upcall(777, Box::new(gsl_function_upcall));
@@ -564,6 +677,9 @@ pub fn register_callback_upcalls() {
     register_upcall(781, Box::new(fdf_df_upcall));
     register_upcall(782, Box::new(fdf_fdf_upcall));
     register_upcall(779, Box::new(monte_func_upcall));
+    register_upcall(791, Box::new(mfit_f_upcall));
+    register_upcall(792, Box::new(mfit_df_upcall));
+    register_upcall(793, Box::new(mfit_fdf_upcall));
     register_upcall(787, Box::new(multimin_f_upcall));
     register_upcall(788, Box::new(mmfdf_f_upcall));
     register_upcall(789, Box::new(mmfdf_df_upcall));

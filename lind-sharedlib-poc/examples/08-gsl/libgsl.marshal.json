@@ -796,26 +796,31 @@
     },
     {
       "name":"gsl_multifit_fdfsolver_dif_df",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_matrix"}
+      ],
       "warnings":[
-        "arg2 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg2 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg2 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg2: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "arg2: pointer direction undetermined",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg2: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
       "name":"gsl_multifit_fdfsolver_dif_fdf",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_matrix"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "arg1: pointer direction undetermined",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
@@ -36949,25 +36954,29 @@
     },
     {
       "name":"gsl_multifit_fdfsolver_set",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multifit_fdfsolver"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "arg1: pointer direction undetermined",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
       "name":"gsl_multifit_fdfsolver_wset",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multifit_fdfsolver"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
@@ -37041,24 +37050,30 @@
     },
     {
       "name":"gsl_multifit_eval_wf",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg0 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg0 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg0 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg0: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
       "name":"gsl_multifit_eval_wdf",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_matrix"}
+      ],
       "warnings":[
-        "arg0 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg0 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg0 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg0: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
@@ -48041,71 +48056,89 @@
     },
     {
       "name":"gsl_multifit_fdfridge_set",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multifit_fdfridge"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"scalar","type":"double","size":8}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "arg1: pointer direction undetermined",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
       "name":"gsl_multifit_fdfridge_wset",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multifit_fdfridge"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"scalar","type":"double","size":8},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
       "name":"gsl_multifit_fdfridge_set2",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multifit_fdfridge"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "arg1: pointer direction undetermined",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
       "name":"gsl_multifit_fdfridge_wset2",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multifit_fdfridge"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
       "name":"gsl_multifit_fdfridge_set3",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multifit_fdfridge"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_matrix"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "arg1: pointer direction undetermined",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
       "name":"gsl_multifit_fdfridge_wset3",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multifit_fdfridge"},
+        {"kind":"callback","carrier":"gsl_multifit_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_matrix"},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multifit_function_fdf' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multifit_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {
