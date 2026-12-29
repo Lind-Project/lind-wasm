@@ -68,6 +68,34 @@ double lind_multimin_f(const struct gsl_vector *x, void *params) {
     return io;                                          // host wrote f(x) into io
 }
 
+// --- @generated vhandle-fdf (multimin) callback infra for gsl_multimin_function_fdf (f scalar + df/fdf gsl_vector gradient) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct gsl_multimin_function_fdf_s {
+    double (*f)(const struct gsl_vector *x, void *params);
+    void (*df)(const struct gsl_vector *x, void *params, struct gsl_vector *g);
+    void (*fdf)(const struct gsl_vector *x, void *params, double *f, struct gsl_vector *g);
+    size_t n;
+    void *params;
+};
+typedef struct gsl_multimin_function_fdf_s gsl_multimin_function_fdf;
+__attribute__((export_name("lind_mmfdf_f")))
+double lind_mmfdf_f(const struct gsl_vector *x, void *params) {
+    (void)params; double io;
+    __lind_upcall(788, (int)(intptr_t)x, (int)(intptr_t)&io, 0);
+    return io;
+}
+__attribute__((export_name("lind_mmfdf_df")))
+void lind_mmfdf_df(const struct gsl_vector *x, void *params, struct gsl_vector *g) {
+    (void)params; __lind_upcall(789, (int)(intptr_t)x, (int)(intptr_t)g, 0);
+}
+__attribute__((export_name("lind_mmfdf_fdf")))
+void lind_mmfdf_fdf(const struct gsl_vector *x, void *params, double *f, struct gsl_vector *g) {
+    (void)params; double io;
+    __lind_upcall(790, (int)(intptr_t)x, (int)(intptr_t)&io, (int)(intptr_t)g);
+    *f = io;
+}
+
 // --- @generated vhandle callback infra for gsl_multiroot_function (shape: multiroot_f) ---
 #include <stdint.h>
 struct gsl_vector;                                      // incomplete; only pointers cross here

@@ -238,6 +238,7 @@ int lind_gsl_fft_halfcomplex_unpack(const double *hc, double *cc, size_t stride,
 #include "generated/multiroot_fsolver_shim.inc.c" // Phase 7: GENERATED gsl_multiroot_fsolver — gsl_vector VHANDLE callback (copy-in/out)
 #include "generated/multiroot_fdfsolver_shim.inc.c" // Phase 7: GENERATED gsl_multiroot_fdfsolver — gsl_matrix Jacobian VHANDLE callback
 #include "generated/multimin_fminimizer_shim.inc.c" // Phase 8: GENERATED gsl_multimin_fminimizer (simplex) — gsl_vector VHANDLE callback
+#include "generated/multimin_fdfminimizer_shim.inc.c" // Phase 8b: GENERATED gsl_multimin_fdfminimizer (gradient) — f scalar + df gsl_vector gradient
 
 // ---------------------------------------------------------------------------
 // Stage F: wavelet transforms (no callbacks). A type-pointer constructor

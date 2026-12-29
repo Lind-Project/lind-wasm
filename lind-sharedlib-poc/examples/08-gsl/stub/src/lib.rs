@@ -373,6 +373,7 @@ include!("root_fdfsolver_generated.rs");    // Phase 6: GENERATED 1-D root findi
 include!("multiroot_fsolver_generated.rs"); // Phase 7: GENERATED N-dim root finding — gsl_vector VHANDLE callback via copy-in/out
 include!("multiroot_fdfsolver_generated.rs"); // Phase 7: GENERATED multiroot_fdf — gsl_matrix Jacobian VHANDLE callback (copy-out)
 include!("multimin_fminimizer_generated.rs"); // Phase 8: GENERATED N-dim minimization (simplex) — gsl_vector VHANDLE callback (vec-in/scalar-out)
+include!("multimin_fdfminimizer_generated.rs"); // Phase 8b: GENERATED N-dim minimization (gradient) — f scalar + df gsl_vector gradient
 include!("blas_float_generated.rs");       // Stage D2: single-precision BLAS over the float handles
 include!("wavelet.rs");                     // Stage F: wavelet transforms (type ptr + workspace + InOut)
 include!("rstat.rs");                       // Stage G: running statistics (single workspace handle)

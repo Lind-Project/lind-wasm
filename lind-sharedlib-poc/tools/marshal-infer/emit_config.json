@@ -27,9 +27,10 @@
   "gsl_root_fdfsolver": 48,
   "gsl_multiroot_fsolver": 49,
   "gsl_multiroot_fdfsolver": 50,
-  "gsl_multimin_fminimizer": 51
+  "gsl_multimin_fminimizer": 51,
+  "gsl_multimin_fdfminimizer": 52
  },
- "next_class_id": 52,
+ "next_class_id": 53,
  "modules": {
   "rng": {
    "rs_out": "stub/src/rng_generated.rs",
@@ -445,6 +446,39 @@
     "gsl_multimin_fminimizer_minimum",
     "gsl_multimin_fminimizer_x",
     "gsl_multimin_fminimizer_free"
+   ]
+  },
+  "multimin_fdfminimizer": {
+   "_comment": "Phase 8b: N-dim minimization with gradients. gsl_multimin_function_fdf is a VHANDLE carrier (handler_shape multimin_fdf): f scalar-out, df writes a gsl_vector gradient, fdf both. STORED. set takes (x, step_size double, tol double). type-pointer alloc conjugate_fr/conjugate_pr/vector_bfgs/vector_bfgs2/steepest_descent + trailing size_t n. x() returns a gsl_vector handle; minimum() a double.",
+   "rs_out": "stub/src/multimin_fdfminimizer_generated.rs",
+   "shim_out": "generated/multimin_fdfminimizer_shim.inc.c",
+   "include_prefix": "gsl_multimin_fdfminimizer_",
+   "handle_class": "gsl_multimin_fdfminimizer",
+   "type_pointer": {
+    "ctor": "gsl_multimin_fdfminimizer_alloc",
+    "enum_type": "gsl_multimin_fdfminimizer_type",
+    "descriptors": [
+     "gsl_multimin_fdfminimizer_conjugate_fr",
+     "gsl_multimin_fdfminimizer_conjugate_pr",
+     "gsl_multimin_fdfminimizer_vector_bfgs",
+     "gsl_multimin_fdfminimizer_vector_bfgs2",
+     "gsl_multimin_fdfminimizer_steepest_descent"
+    ],
+    "trailing_args": [
+     {
+      "name": "n",
+      "rust": "usize",
+      "c": "size_t",
+      "wire": "USize"
+     }
+    ]
+   },
+   "only": [
+    "gsl_multimin_fdfminimizer_set",
+    "gsl_multimin_fdfminimizer_iterate",
+    "gsl_multimin_fdfminimizer_minimum",
+    "gsl_multimin_fdfminimizer_x",
+    "gsl_multimin_fdfminimizer_free"
    ]
   }
  }

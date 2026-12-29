@@ -602,6 +602,104 @@ fn {hd['fdf']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
 }}
 '''
 
+def callback_vhandle_multimin_fdf_infra_rust(carrier, spec):
+    """Rust infra for a VHANDLE carrier with handler_shape multimin_fdf (gradient minimization): a
+    3-callback carrier where f is scalar-out (double f(x,void*)), df writes a gsl_vector GRADIENT
+    (void df(x,void*,gsl_vector*)), and fdf writes both a scalar (double* f) and the gradient vector.
+    Reuses the 5-tuple (f,df,fdf,params,n) store; all copy-out is vectors (no matrix)."""
+    g = carrier_rust_struct(carrier) + "Guard"
+    stack = spec["active_stack"]; pfx = spec["helper_prefix"]; sl = spec["slots"]; hd = spec["handlers"]
+    return f'''// --- @generated vhandle-fdf (multimin) callback infra for {carrier}: f scalar + df/fdf gsl_vector gradient ---
+thread_local! {{
+    static {stack}: core::cell::RefCell<Vec<(usize, usize, usize, usize, usize)>> =
+        const {{ core::cell::RefCell::new(Vec::new()) }};
+}}
+struct {g};
+impl {g} {{
+    fn from_parts(f: usize, df: usize, fdf: usize, pp: usize, n: usize) -> Self {{
+        {stack}.with(|s| s.borrow_mut().push((f, df, fdf, pp, n)));
+        {g}
+    }}
+}}
+impl Drop for {g} {{
+    fn drop(&mut self) {{ {stack}.with(|s| {{ s.borrow_mut().pop(); }}); }}
+}}
+
+#[inline] fn {pfx}_u32le(b: &[u8]) -> u32 {{ u32::from_le_bytes(b.try_into().unwrap()) }}
+fn {pfx}_vec_hdr(ctx: &UpcallCtx, p: i32) -> Option<(i32, i32)> {{
+    let h = ctx.read_bytes(p, 12)?; if h.len() != 12 {{ return None; }}
+    Some(({pfx}_u32le(&h[4..8]) as i32, {pfx}_u32le(&h[8..12]) as i32))
+}}
+fn {pfx}_read_vec(ctx: &UpcallCtx, p: i32, n: usize) -> Option<Vec<f64>> {{
+    let (stride, data) = {pfx}_vec_hdr(ctx, p)?;
+    let mut v = vec![0f64; n];
+    for i in 0..n {{
+        let b = ctx.read_bytes(data + (i as i32) * stride * 8, 8)?;
+        if b.len() != 8 {{ return None; }}
+        v[i] = f64::from_le_bytes(b.try_into().unwrap());
+    }}
+    Some(v)
+}}
+fn {pfx}_write_vec(ctx: &UpcallCtx, p: i32, buf: &[f64]) {{
+    if let Some((stride, data)) = {pfx}_vec_hdr(ctx, p) {{
+        for (i, x) in buf.iter().enumerate() {{ ctx.write_bytes(data + (i as i32) * stride * 8, &x.to_le_bytes()); }}
+    }}
+}}
+
+// slot {sl['f']}: f(x, params) -> double. a = [guest x*, guest &result].
+fn {hd['f']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, rv) = (a[0], a[1]);
+    let (f, _df, _fdf, pp, n) = {stack}.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match {pfx}_read_vec(ctx, xv, n) {{ Some(v) => v, None => return -1 }};
+    let xs = xbuf.as_ptr() as usize;
+    CALLBACK_BORROWED.with(|b| {{ b.borrow_mut().insert(xs, n); }});
+    let v = if f != 0 {{
+        let g: extern "C" fn(*const c_void, *mut c_void) -> f64 = unsafe {{ core::mem::transmute(f) }};
+        g(xs as *const c_void, pp as *mut c_void)
+    }} else {{ 0.0 }};
+    ctx.write_bytes(rv, &v.to_le_bytes());
+    CALLBACK_BORROWED.with(|b| {{ b.borrow_mut().remove(&xs); }});
+    0
+}}
+
+// slot {sl['df']}: df(x, params, g) -> void; writes the gradient gsl_vector g.
+fn {hd['df']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, gv) = (a[0], a[1]);
+    let (_f, df, _fdf, pp, n) = {stack}.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match {pfx}_read_vec(ctx, xv, n) {{ Some(v) => v, None => return -1 }};
+    let mut gbuf = vec![0f64; n];
+    let (xs, gs) = (xbuf.as_ptr() as usize, gbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.insert(xs, n); m.insert(gs, n); }});
+    if df != 0 {{
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) = unsafe {{ core::mem::transmute(df) }};
+        g(xs as *const c_void, pp as *mut c_void, gs as *mut c_void);
+    }}
+    {pfx}_write_vec(ctx, gv, &gbuf);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&gs); }});
+    0
+}}
+
+// slot {sl['fdf']}: fdf(x, params, *f, g) -> void; writes scalar *f and gradient g.
+fn {hd['fdf']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, rv, gv) = (a[0], a[1], a[2]);
+    let (_f, _df, fdf, pp, n) = {stack}.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match {pfx}_read_vec(ctx, xv, n) {{ Some(v) => v, None => return -1 }};
+    let mut gbuf = vec![0f64; n];
+    let mut fval = 0f64;
+    let (xs, gs) = (xbuf.as_ptr() as usize, gbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.insert(xs, n); m.insert(gs, n); }});
+    if fdf != 0 {{
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut f64, *mut c_void) =
+            unsafe {{ core::mem::transmute(fdf) }};
+        g(xs as *const c_void, pp as *mut c_void, &mut fval, gs as *mut c_void);
+    }}
+    ctx.write_bytes(rv, &fval.to_le_bytes());
+    {pfx}_write_vec(ctx, gv, &gbuf);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&gs); }});
+    0
+}}
+'''
+
 def callback_vhandle_multimin_f_infra_rust(carrier, spec):
     """Rust infra for a VHANDLE carrier with handler_shape multimin_f: double f(const gsl_vector* x,
     void* params) — a gsl_vector handle IN, a scalar OUT. Same 3-tuple store/guard as multiroot_f; the
@@ -665,6 +763,8 @@ def callback_vhandle_infra_rust(carrier, spec):
     shape = spec.get("handler_shape", "multiroot_f")
     if shape == "multiroot_fdf":
         return callback_vhandle_fdf_infra_rust(carrier, spec)
+    if shape == "multimin_fdf":
+        return callback_vhandle_multimin_fdf_infra_rust(carrier, spec)
     if shape == "multimin_f":
         return callback_vhandle_multimin_f_infra_rust(carrier, spec)
     if shape != "multiroot_f":
@@ -738,6 +838,36 @@ def callback_vhandle_infra_c(carrier, spec):
     shape = spec.get("handler_shape", "multiroot_f")
     if shape == "multiroot_fdf":
         return callback_vhandle_fdf_infra_c(carrier, spec)
+    if shape == "multimin_fdf":
+        tag = spec["struct_tag"]; sl = spec["slots"]; tr = spec["trampolines"]
+        return f'''// --- @generated vhandle-fdf (multimin) callback infra for {carrier} (f scalar + df/fdf gsl_vector gradient) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct {tag} {{
+    double (*f)(const struct gsl_vector *x, void *params);
+    void (*df)(const struct gsl_vector *x, void *params, struct gsl_vector *g);
+    void (*fdf)(const struct gsl_vector *x, void *params, double *f, struct gsl_vector *g);
+    size_t n;
+    void *params;
+}};
+typedef struct {tag} {carrier};
+__attribute__((export_name("{tr['f']}")))
+double {tr['f']}(const struct gsl_vector *x, void *params) {{
+    (void)params; double io;
+    __lind_upcall({sl['f']}, (int)(intptr_t)x, (int)(intptr_t)&io, 0);
+    return io;
+}}
+__attribute__((export_name("{tr['df']}")))
+void {tr['df']}(const struct gsl_vector *x, void *params, struct gsl_vector *g) {{
+    (void)params; __lind_upcall({sl['df']}, (int)(intptr_t)x, (int)(intptr_t)g, 0);
+}}
+__attribute__((export_name("{tr['fdf']}")))
+void {tr['fdf']}(const struct gsl_vector *x, void *params, double *f, struct gsl_vector *g) {{
+    (void)params; double io;
+    __lind_upcall({sl['fdf']}, (int)(intptr_t)x, (int)(intptr_t)&io, (int)(intptr_t)g);
+    *f = io;
+}}
+'''
     if shape == "multimin_f":
         tag, slot, tramp = spec["struct_tag"], spec["slot"], spec["trampoline"]
         return f'''// --- @generated vhandle callback infra for {carrier} (shape: multimin_f) ---
@@ -1191,7 +1321,7 @@ def emit_vhandle_set(name, rec):
     (GSL keeps &carrier across iterate()). The carrier arg is replaced by `n` in the lind signature."""
     fam, key_arg = VHANDLE_SET[name]
     carrier = fam["carrier"]; spec = CALLBACKS[carrier]
-    if spec.get("handler_shape") == "multiroot_fdf":
+    if spec.get("handler_shape") in ("multiroot_fdf", "multimin_fdf"):
         return emit_vhandle_fdf_set(name, rec)
     g = carrier_rust_struct(carrier) + "Guard"
     fld = spec["host_fields"]
@@ -1246,7 +1376,7 @@ def emit_vhandle_iterate(name, rec):
     push active via the guard for this one call, then forward normally (plain C pass-through)."""
     fam, ka = VHANDLE_ITER[name]
     carrier = fam["carrier"]; g = carrier_rust_struct(carrier) + "Guard"
-    if CALLBACKS[carrier].get("handler_shape") == "multiroot_fdf":
+    if CALLBACKS[carrier].get("handler_shape") in ("multiroot_fdf", "multimin_fdf"):
         return emit_vhandle_fdf_iterate(name, rec)
     rust_params, c_params, preludes, exprs = [], [], [], []
     for i, a in enumerate(rec.get("args", []) or []):
@@ -1553,7 +1683,7 @@ def emit_fn(name, rec, blen=None):
         CARRIERS_USED.add(FDF_FREE[name][0]["carrier"])
     if name in VHANDLE_FREE:
         fam_vf, ka = VHANDLE_FREE[name]
-        store = ("callback_vhandle_fdf_fns" if CALLBACKS[fam_vf["carrier"]].get("handler_shape") == "multiroot_fdf"
+        store = ("callback_vhandle_fdf_fns" if CALLBACKS[fam_vf["carrier"]].get("handler_shape") in ("multiroot_fdf", "multimin_fdf")
                  else "callback_vhandle_fns")
         preludes = [f"{store}().lock().unwrap().remove(&(a{ka} as u64));"] + preludes
         CARRIERS_USED.add(fam_vf["carrier"])
@@ -1750,7 +1880,7 @@ def emit_callbacks_infra():
     if CB_VHANDLE:
         rs.append(callback_vhandle_store_rust())   # shared token->(f,pp,n) store + BORROWED/borrowed_contains
         _vh_shapes = {CALLBACKS[c].get("handler_shape") for c in CALLBACKS if CALLBACKS[c].get("kind") == "vhandle"}
-        if "multiroot_fdf" in _vh_shapes:
+        if _vh_shapes & {"multiroot_fdf", "multimin_fdf"}:
             rs.append(callback_vhandle_fdf_store_rust())  # token->(f,df,fdf,pp,n) + BORROWED_MAT/borrowed_mat_cols
     rs.append(callback_register_rust(carriers))
     shim = ["// @generated by emit_stub_shim.py callbacks — do not edit. #included by gsl_lind_shim.c",

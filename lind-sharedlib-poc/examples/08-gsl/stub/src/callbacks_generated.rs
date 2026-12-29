@@ -198,6 +198,96 @@ fn multimin_f_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
     0
 }
 
+// --- @generated vhandle-fdf (multimin) callback infra for gsl_multimin_function_fdf: f scalar + df/fdf gsl_vector gradient ---
+thread_local! {
+    static ACTIVE_MULTIMIN_FDF: core::cell::RefCell<Vec<(usize, usize, usize, usize, usize)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+struct GslMultiminFunctionFdfGuard;
+impl GslMultiminFunctionFdfGuard {
+    fn from_parts(f: usize, df: usize, fdf: usize, pp: usize, n: usize) -> Self {
+        ACTIVE_MULTIMIN_FDF.with(|s| s.borrow_mut().push((f, df, fdf, pp, n)));
+        GslMultiminFunctionFdfGuard
+    }
+}
+impl Drop for GslMultiminFunctionFdfGuard {
+    fn drop(&mut self) { ACTIVE_MULTIMIN_FDF.with(|s| { s.borrow_mut().pop(); }); }
+}
+
+#[inline] fn mmfdf_u32le(b: &[u8]) -> u32 { u32::from_le_bytes(b.try_into().unwrap()) }
+fn mmfdf_vec_hdr(ctx: &UpcallCtx, p: i32) -> Option<(i32, i32)> {
+    let h = ctx.read_bytes(p, 12)?; if h.len() != 12 { return None; }
+    Some((mmfdf_u32le(&h[4..8]) as i32, mmfdf_u32le(&h[8..12]) as i32))
+}
+fn mmfdf_read_vec(ctx: &UpcallCtx, p: i32, n: usize) -> Option<Vec<f64>> {
+    let (stride, data) = mmfdf_vec_hdr(ctx, p)?;
+    let mut v = vec![0f64; n];
+    for i in 0..n {
+        let b = ctx.read_bytes(data + (i as i32) * stride * 8, 8)?;
+        if b.len() != 8 { return None; }
+        v[i] = f64::from_le_bytes(b.try_into().unwrap());
+    }
+    Some(v)
+}
+fn mmfdf_write_vec(ctx: &UpcallCtx, p: i32, buf: &[f64]) {
+    if let Some((stride, data)) = mmfdf_vec_hdr(ctx, p) {
+        for (i, x) in buf.iter().enumerate() { ctx.write_bytes(data + (i as i32) * stride * 8, &x.to_le_bytes()); }
+    }
+}
+
+// slot 788: f(x, params) -> double. a = [guest x*, guest &result].
+fn mmfdf_f_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, rv) = (a[0], a[1]);
+    let (f, _df, _fdf, pp, n) = ACTIVE_MULTIMIN_FDF.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match mmfdf_read_vec(ctx, xv, n) { Some(v) => v, None => return -1 };
+    let xs = xbuf.as_ptr() as usize;
+    CALLBACK_BORROWED.with(|b| { b.borrow_mut().insert(xs, n); });
+    let v = if f != 0 {
+        let g: extern "C" fn(*const c_void, *mut c_void) -> f64 = unsafe { core::mem::transmute(f) };
+        g(xs as *const c_void, pp as *mut c_void)
+    } else { 0.0 };
+    ctx.write_bytes(rv, &v.to_le_bytes());
+    CALLBACK_BORROWED.with(|b| { b.borrow_mut().remove(&xs); });
+    0
+}
+
+// slot 789: df(x, params, g) -> void; writes the gradient gsl_vector g.
+fn mmfdf_df_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, gv) = (a[0], a[1]);
+    let (_f, df, _fdf, pp, n) = ACTIVE_MULTIMIN_FDF.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match mmfdf_read_vec(ctx, xv, n) { Some(v) => v, None => return -1 };
+    let mut gbuf = vec![0f64; n];
+    let (xs, gs) = (xbuf.as_ptr() as usize, gbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.insert(xs, n); m.insert(gs, n); });
+    if df != 0 {
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) = unsafe { core::mem::transmute(df) };
+        g(xs as *const c_void, pp as *mut c_void, gs as *mut c_void);
+    }
+    mmfdf_write_vec(ctx, gv, &gbuf);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&gs); });
+    0
+}
+
+// slot 790: fdf(x, params, *f, g) -> void; writes scalar *f and gradient g.
+fn mmfdf_fdf_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, rv, gv) = (a[0], a[1], a[2]);
+    let (_f, _df, fdf, pp, n) = ACTIVE_MULTIMIN_FDF.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match mmfdf_read_vec(ctx, xv, n) { Some(v) => v, None => return -1 };
+    let mut gbuf = vec![0f64; n];
+    let mut fval = 0f64;
+    let (xs, gs) = (xbuf.as_ptr() as usize, gbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.insert(xs, n); m.insert(gs, n); });
+    if fdf != 0 {
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut f64, *mut c_void) =
+            unsafe { core::mem::transmute(fdf) };
+        g(xs as *const c_void, pp as *mut c_void, &mut fval, gs as *mut c_void);
+    }
+    ctx.write_bytes(rv, &fval.to_le_bytes());
+    mmfdf_write_vec(ctx, gv, &gbuf);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&gs); });
+    0
+}
+
 // --- @generated vhandle callback infra for gsl_multiroot_function: int f(const gsl_vector*, void*, gsl_vector*) ---
 thread_local! {
     static ACTIVE_MULTIROOT: core::cell::RefCell<Vec<(usize, usize, usize)>> =
@@ -475,6 +565,9 @@ pub fn register_callback_upcalls() {
     register_upcall(782, Box::new(fdf_fdf_upcall));
     register_upcall(779, Box::new(monte_func_upcall));
     register_upcall(787, Box::new(multimin_f_upcall));
+    register_upcall(788, Box::new(mmfdf_f_upcall));
+    register_upcall(789, Box::new(mmfdf_df_upcall));
+    register_upcall(790, Box::new(mmfdf_fdf_upcall));
     register_upcall(783, Box::new(multiroot_f_upcall));
     register_upcall(784, Box::new(mrfdf_f_upcall));
     register_upcall(785, Box::new(mrfdf_df_upcall));

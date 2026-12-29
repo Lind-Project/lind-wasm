@@ -14387,13 +14387,17 @@
     },
     {
       "name":"gsl_multimin_fdfminimizer_set",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multimin_fdfminimizer"},
+        {"kind":"callback","carrier":"gsl_multimin_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"scalar","type":"double","size":8},
+        {"kind":"scalar","type":"double","size":8}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multimin_function_fdf' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multimin_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {

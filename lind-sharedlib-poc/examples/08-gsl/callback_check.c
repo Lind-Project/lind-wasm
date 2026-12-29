@@ -145,6 +145,19 @@ double      gsl_multimin_fminimizer_minimum(void *s);
 gsl_vector *gsl_multimin_fminimizer_x(void *s);
 void        gsl_multimin_fminimizer_free(void *s);
 
+/* Phase 8b: gsl_multimin_fdfminimizer (gradient) — f scalar + df writes a gsl_vector gradient + fdf. */
+typedef struct { double (*f)(const gsl_vector *x, void *params);
+                 void (*df)(const gsl_vector *x, void *params, gsl_vector *g);
+                 void (*fdf)(const gsl_vector *x, void *params, double *f, gsl_vector *g);
+                 size_t n; void *params; } gsl_multimin_function_fdf;
+extern void *gsl_multimin_fdfminimizer_conjugate_fr;   /* library-owned type descriptor (opaque) */
+void       *gsl_multimin_fdfminimizer_alloc(void *T, size_t n);
+int         gsl_multimin_fdfminimizer_set(void *s, gsl_multimin_function_fdf *fdf, const gsl_vector *x, double step_size, double tol);
+int         gsl_multimin_fdfminimizer_iterate(void *s);
+double      gsl_multimin_fdfminimizer_minimum(void *s);
+gsl_vector *gsl_multimin_fdfminimizer_x(void *s);
+void        gsl_multimin_fdfminimizer_free(void *s);
+
 /* native integrands — never seen by the sandbox; the host runs them via the upcall */
 /* Rosenbrock system: f0 = 1 - x0, f1 = 10*(x1 - x0^2); root at (1, 1). Reads x and writes f
  * via gsl_vector_get/set — those resolve to host memory while inside the callback. */
@@ -171,6 +184,16 @@ static double parab2(const gsl_vector *v, void *p) {
     (void)p;
     double x = gsl_vector_get(v, 0), y = gsl_vector_get(v, 1);
     return (x - 1.0) * (x - 1.0) + (y - 2.0) * (y - 2.0);
+}
+/* gradient of parab2: (2(x-1), 2(y-2)) — writes a gsl_vector. */
+static void parab2_df(const gsl_vector *v, void *p, gsl_vector *g) {
+    (void)p;
+    double x = gsl_vector_get(v, 0), y = gsl_vector_get(v, 1);
+    gsl_vector_set(g, 0, 2.0 * (x - 1.0));
+    gsl_vector_set(g, 1, 2.0 * (y - 2.0));
+}
+static void parab2_fdf(const gsl_vector *v, void *p, double *f, gsl_vector *g) {
+    *f = parab2(v, p); parab2_df(v, p, g);
 }
 static double mc_one(double *x, size_t dim, void *p) { (void)x; (void)dim; (void)p; return 1.0; } /* ∫ over unit box = 1, variance 0 */
 static double fdf_f(double x, void *p)  { (void)p; return x * x - 2.0; }                           /* root = sqrt(2) */
@@ -438,6 +461,31 @@ int main(void) {
         total++; pass += rc4;
         printf("multimin nmsimplex2: min of (x-1)^2+(y-2)^2 at (%.6f,%.6f) (iters=%d, st=%d, expect (1,2)) -> %s\n",
                bx, by, it, st, rc4 ? "PASS" : "FAIL");
+    }
+
+    /* Phase 8b (vhandle: f scalar + df gsl_vector gradient, slots 788/789/790): minimize the same
+     * paraboloid with a GRADIENT method (Fletcher-Reeves conjugate gradient) -> (1,2). df writes a
+     * gsl_vector gradient (host copy-out); fdf writes a scalar + the gradient. */
+    {
+        gsl_multimin_function_fdf MF = { parab2, parab2_df, parab2_fdf, 2, 0 };
+        gsl_vector *x0 = gsl_vector_alloc(2);
+        gsl_vector_set(x0, 0, 5.0); gsl_vector_set(x0, 1, 5.0);
+        void *mm = gsl_multimin_fdfminimizer_alloc(gsl_multimin_fdfminimizer_conjugate_fr, 2);
+        gsl_multimin_fdfminimizer_set(mm, &MF, x0, 0.1, 1e-4);
+        int it = 0, st = 0;
+        for (it = 1; it <= 400; it++) {
+            st = gsl_multimin_fdfminimizer_iterate(mm);
+            if (st) break;
+            if (gsl_multimin_fdfminimizer_minimum(mm) < 1e-12) break;
+        }
+        gsl_vector *best = gsl_multimin_fdfminimizer_x(mm);
+        double bx = gsl_vector_get(best, 0), by = gsl_vector_get(best, 1);
+        gsl_multimin_fdfminimizer_free(mm);
+        gsl_vector_free(x0);
+        int rc5 = near(bx, 1.0, 1e-4) && near(by, 2.0, 1e-4);
+        total++; pass += rc5;
+        printf("multimin_fdf conjugate_fr: min of (x-1)^2+(y-2)^2 at (%.6f,%.6f) (iters=%d, st=%d, expect (1,2)) -> %s\n",
+               bx, by, it, st, rc5 ? "PASS" : "FAIL");
     }
 
     printf("-----------------------------------------------------\n");
