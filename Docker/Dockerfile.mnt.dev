@@ -63,7 +63,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends -qq \
 # Install a pinned WABT version for wasm2wat/wat2wasm/wasm-objdump.
 RUN curl -fsSL "https://github.com/WebAssembly/wabt/releases/download/${WABT_VERSION}/wabt-${WABT_VERSION}.tar.xz" -o /tmp/wabt.tar.xz && \
     mkdir -p /tmp/wabt-src && \
-    tar -xJf /tmp/wabt.tar.xz -C /tmp/wabt-src --strip-components=1 && \
+    tar -xJf /tmp/wabt.tar.xz -C /tmp/wabt-src --strip-components=1 --no-same-owner && \
     cmake -S /tmp/wabt-src -B /tmp/wabt-src/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF && \
     cmake --build /tmp/wabt-src/build --target wasm2wat wat2wasm wasm-objdump --parallel "$(nproc)" && \
     install -m 0755 /tmp/wabt-src/build/wasm2wat /usr/local/bin/wasm2wat && \
@@ -77,8 +77,8 @@ RUN groupadd --gid 1000 ${USERNAME} && \
     echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
 # --- Install libtinfo5 as root ---
-RUN wget http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.3_amd64.deb && \
-    apt install ./libtinfo5_6.3-2ubuntu0.3_amd64.deb
+RUN apt-get update && apt-get install -y --no-install-recommends libtinfo5 && \
+    rm -rf /var/lib/apt/lists/*
 
 # --- Switch to user ASAP ---
 USER ${USERNAME}
@@ -96,10 +96,15 @@ RUN mkdir -p /home/${USERNAME}/lind-wasm
 # --- Switch back to root for installing Clang binaries ---
 USER root
 
+# --- Install Rust as root ---
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    sh -s -- -y --profile minimal
+RUN /root/.cargo/bin/rustup component add rust-src --toolchain nightly-2026-02-11-x86_64-unknown-linux-gnu
+
 # Install Clang to /opt instead of lind-wasm directory (which will be mounted)
 RUN mkdir -p /opt/clang && \
     curl -sL https://github.com/llvm/llvm-project/releases/download/${LLVM_VERSION}/${CLANG_PACKAGE}.tar.xz | \
-    tar -xJ -C /opt/clang --strip-components=1 && \
+    tar -xJ -C /opt/clang --strip-components=1 --no-same-owner && \
     ln -sf /opt/clang/bin/* /usr/local/bin/
 
 # Install the final .NET 9 SDK and its native runtime dependencies.
@@ -115,7 +120,7 @@ RUN apt-get update && \
 USER ${USERNAME}
 
 # --- Fix PATH ---
-ENV PATH="/usr/local/bin:/home/${USERNAME}/.cargo/bin:/home/${USERNAME}/go/bin:$PATH"
+ENV PATH="/usr/local/bin:/home/${USERNAME}/.cargo/bin:/root/.cargo/bin:/home/${USERNAME}/go/bin:$PATH"
 ENV CLANG="/opt/clang"
 ENV MATH_TEST_DIR="math_tests"
 ENV LIND_WASM_ROOT=/home/${USERNAME}/lind-wasm
