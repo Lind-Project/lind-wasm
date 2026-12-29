@@ -62,6 +62,13 @@ int   gsl_integration_qawf(const gsl_function *f, double a, double epsabs, size_
                            void *w, void *cycle_w, void *wf, double *result, double *abserr);
 #define GSL_INTEG_COSINE 0
 
+/* Phase 10: gsl_function mop-up — fixed Gauss-Kronrod rule, legacy diff, Gauss-Legendre fixed. */
+void   gsl_integration_qk15(const gsl_function *f, double a, double b, double *result, double *abserr, double *resabs, double *resasc);
+int    gsl_diff_central(const gsl_function *f, double x, double *result, double *abserr);
+void  *gsl_integration_glfixed_table_alloc(size_t n);
+void   gsl_integration_glfixed_table_free(void *t);
+double gsl_integration_glfixed(const gsl_function *f, double a, double b, void *t);
+
 extern void *gsl_root_fsolver_brent;    /* library-owned type descriptor (opaque) */
 void  *gsl_root_fsolver_alloc(void *T);
 int    gsl_root_fsolver_set(void *s, const gsl_function *f, double lo, double hi);
@@ -541,6 +548,23 @@ int main(void) {
         total++; pass += rc6;
         printf("multifit lmsder: fit y=a*t+b -> a=%.6f b=%.6f (iters=%d, st=%d, expect a=2 b=3) -> %s\n",
                a, b, it, st, rc6 ? "PASS" : "FAIL");
+    }
+
+    /* Phase 10 (gsl_function mop-up): fixed Gauss-Kronrod rule, legacy numerical diff, and
+     * Gauss-Legendre fixed quadrature — all the already-proven scalar gsl_function carrier. */
+    {
+        gsl_function QF = { sq, 0 };                 /* x^2 */
+        double qr = 0, qe = 0, qra = 0, qrs = 0;
+        gsl_integration_qk15(&QF, 0.0, 1.0, &qr, &qe, &qra, &qrs);   /* int x^2 on [0,1] = 1/3 */
+        double dr = 0, de = 0;
+        gsl_diff_central(&QF, 2.0, &dr, &de);                        /* d/dx x^2 at 2 = 4 */
+        void *gt = gsl_integration_glfixed_table_alloc(4);
+        double gv = gsl_integration_glfixed(&QF, 0.0, 1.0, gt);      /* n=4 -> exact for x^2 = 1/3 */
+        gsl_integration_glfixed_table_free(gt);
+        int pc = near(qr, 1.0 / 3.0, 1e-9) && near(dr, 4.0, 1e-6) && near(gv, 1.0 / 3.0, 1e-9);
+        total++; pass += pc;
+        printf("gsl_function mop-up: qk15=%.9f diff_central(x^2@2)=%.6f glfixed=%.9f (expect 1/3, 4, 1/3) -> %s\n",
+               qr, dr, gv, pc ? "PASS" : "FAIL");
     }
 
     printf("-----------------------------------------------------\n");

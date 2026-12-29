@@ -240,6 +240,9 @@ int lind_gsl_fft_halfcomplex_unpack(const double *hc, double *cc, size_t stride,
 #include "generated/multimin_fminimizer_shim.inc.c" // Phase 8: GENERATED gsl_multimin_fminimizer (simplex) — gsl_vector VHANDLE callback
 #include "generated/multimin_fdfminimizer_shim.inc.c" // Phase 8b: GENERATED gsl_multimin_fdfminimizer (gradient) — f scalar + df gsl_vector gradient
 #include "generated/multifit_fdfsolver_shim.inc.c"  // Phase 9: GENERATED gsl_multifit_fdfsolver — residual gsl_vector + Jacobian gsl_matrix (n x p)
+#include "generated/integration_qk_shim.inc.c"      // Phase 10: GENERATED Gauss-Kronrod rules (qk15..qk61)
+#include "generated/diff_shim.inc.c"                 // Phase 10: GENERATED legacy numerical differentiation (gsl_diff_*)
+#include "generated/glfixed_shim.inc.c"              // Phase 10: GENERATED Gauss-Legendre fixed quadrature + table handle
 
 // ---------------------------------------------------------------------------
 // Stage F: wavelet transforms (no callbacks). A type-pointer constructor

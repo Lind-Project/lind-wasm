@@ -29,9 +29,10 @@
   "gsl_multiroot_fdfsolver": 50,
   "gsl_multimin_fminimizer": 51,
   "gsl_multimin_fdfminimizer": 52,
-  "gsl_multifit_fdfsolver": 53
+  "gsl_multifit_fdfsolver": 53,
+  "gsl_integration_glfixed_table": 54
  },
- "next_class_id": 54,
+ "next_class_id": 55,
  "modules": {
   "rng": {
    "rs_out": "stub/src/rng_generated.rs",
@@ -516,6 +517,43 @@
     "gsl_multifit_fdfsolver_iterate",
     "gsl_multifit_fdfsolver_position",
     "gsl_multifit_fdfsolver_free"
+   ]
+  },
+  "integration_qk": {
+   "_comment": "Phase 10: fixed-order Gauss-Kronrod rules. oneshot gsl_function; (a,b) + 4 scalar-out doubles (result/abserr/resabs/resasc). No handle.",
+   "rs_out": "stub/src/integration_qk_generated.rs",
+   "shim_out": "generated/integration_qk_shim.inc.c",
+   "include_prefix": "gsl_integration_qk",
+   "only": [
+    "gsl_integration_qk15",
+    "gsl_integration_qk21",
+    "gsl_integration_qk31",
+    "gsl_integration_qk41",
+    "gsl_integration_qk51",
+    "gsl_integration_qk61"
+   ]
+  },
+  "diff": {
+   "_comment": "Phase 10: legacy numerical differentiation (superseded by gsl_deriv). oneshot gsl_function + x + result/abserr out.",
+   "rs_out": "stub/src/diff_generated.rs",
+   "shim_out": "generated/diff_shim.inc.c",
+   "include_prefix": "gsl_diff_",
+   "only": [
+    "gsl_diff_central",
+    "gsl_diff_forward",
+    "gsl_diff_backward"
+   ]
+  },
+  "glfixed": {
+   "_comment": "Phase 10: Gauss-Legendre fixed-order quadrature. gsl_integration_glfixed is a oneshot gsl_function + a glfixed_table handle, returns the integral (double). Plain table alloc(size_t n).",
+   "rs_out": "stub/src/glfixed_generated.rs",
+   "shim_out": "generated/glfixed_shim.inc.c",
+   "include_prefix": "gsl_integration_glfixed",
+   "handle_class": "gsl_integration_glfixed_table",
+   "only": [
+    "gsl_integration_glfixed_table_alloc",
+    "gsl_integration_glfixed_table_free",
+    "gsl_integration_glfixed"
    ]
   }
  }

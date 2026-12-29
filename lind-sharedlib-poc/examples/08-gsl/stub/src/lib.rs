@@ -375,6 +375,9 @@ include!("multiroot_fdfsolver_generated.rs"); // Phase 7: GENERATED multiroot_fd
 include!("multimin_fminimizer_generated.rs"); // Phase 8: GENERATED N-dim minimization (simplex) — gsl_vector VHANDLE callback (vec-in/scalar-out)
 include!("multimin_fdfminimizer_generated.rs"); // Phase 8b: GENERATED N-dim minimization (gradient) — f scalar + df gsl_vector gradient
 include!("multifit_fdfsolver_generated.rs");  // Phase 9: GENERATED nonlinear least squares — residual gsl_vector + Jacobian gsl_matrix (n x p)
+include!("integration_qk_generated.rs");      // Phase 10: GENERATED fixed-order Gauss-Kronrod rules (qk15..qk61) — oneshot gsl_function
+include!("diff_generated.rs");                // Phase 10: GENERATED legacy numerical differentiation (gsl_diff_*) — oneshot gsl_function
+include!("glfixed_generated.rs");             // Phase 10: GENERATED Gauss-Legendre fixed quadrature — oneshot gsl_function + table handle
 include!("blas_float_generated.rs");       // Stage D2: single-precision BLAS over the float handles
 include!("wavelet.rs");                     // Stage F: wavelet transforms (type ptr + workspace + InOut)
 include!("rstat.rs");                       // Stage G: running statistics (single workspace handle)
