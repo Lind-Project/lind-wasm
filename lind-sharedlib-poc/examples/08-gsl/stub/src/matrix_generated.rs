@@ -19,12 +19,21 @@ pub extern "C" fn gsl_matrix_free(m: *mut c_void) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gsl_matrix_get(m: *mut c_void, i: usize, j: usize) -> f64 {
+    // Phase 7 (fdf): a host-borrowed Jacobian matrix during a callback — read host memory
+    // (row-major, `cols` columns) instead of re-entering the locked sandbox.
+    if let Some(cols) = borrowed_mat_cols(m as usize) {
+        return unsafe { *(m as *const f64).add(i * cols + j) };
+    }
     let _r = call_f64("lind_gsl_matrix_get", &mut [Arg::Handle { class: CLASS_MATRIX, token: m as u64, release: false }, Arg::USize(i), Arg::USize(j)]);
     _r
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gsl_matrix_set(m: *mut c_void, i: usize, j: usize, x: f64) {
+    if let Some(cols) = borrowed_mat_cols(m as usize) {
+        unsafe { *(m as *mut f64).add(i * cols + j) = x; }
+        return;
+    }
     let _r = call("lind_gsl_matrix_set", &mut [Arg::Handle { class: CLASS_MATRIX, token: m as u64, release: false }, Arg::USize(i), Arg::USize(j), Arg::F64(x)]);
 }
 

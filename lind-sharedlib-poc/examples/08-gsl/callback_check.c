@@ -118,6 +118,22 @@ int         gsl_multiroot_fsolver_iterate(void *s);
 gsl_vector *gsl_multiroot_fsolver_root(void *s);
 void        gsl_multiroot_fsolver_free(void *s);
 
+/* Phase 7 spike #2: gsl_multiroot_fdfsolver — the df/fdf callbacks write a gsl_matrix Jacobian
+ * (2-D copy-out; the app fills it via gsl_matrix_set, served from a host buffer during the callback). */
+typedef struct gsl_matrix gsl_matrix;
+void        gsl_matrix_set(gsl_matrix *m, size_t i, size_t j, double x);
+double      gsl_matrix_get(const gsl_matrix *m, size_t i, size_t j);
+typedef struct { int (*f)(const gsl_vector *x, void *params, gsl_vector *f);
+                 int (*df)(const gsl_vector *x, void *params, gsl_matrix *J);
+                 int (*fdf)(const gsl_vector *x, void *params, gsl_vector *f, gsl_matrix *J);
+                 size_t n; void *params; } gsl_multiroot_function_fdf;
+extern void *gsl_multiroot_fdfsolver_hybridsj;   /* library-owned type descriptor (opaque) */
+void       *gsl_multiroot_fdfsolver_alloc(void *T, size_t n);
+int         gsl_multiroot_fdfsolver_set(void *s, const gsl_multiroot_function_fdf *fdf, const gsl_vector *x);
+int         gsl_multiroot_fdfsolver_iterate(void *s);
+gsl_vector *gsl_multiroot_fdfsolver_root(void *s);
+void        gsl_multiroot_fdfsolver_free(void *s);
+
 /* native integrands — never seen by the sandbox; the host runs them via the upcall */
 /* Rosenbrock system: f0 = 1 - x0, f1 = 10*(x1 - x0^2); root at (1, 1). Reads x and writes f
  * via gsl_vector_get/set — those resolve to host memory while inside the callback. */
@@ -127,6 +143,17 @@ static int rosenbrock_f(const gsl_vector *x, void *p, gsl_vector *f) {
     gsl_vector_set(f, 0, 1.0 * (1.0 - x0));
     gsl_vector_set(f, 1, 10.0 * (x1 - x0 * x0));
     return 0; /* GSL_SUCCESS */
+}
+/* Analytic Jacobian of the Rosenbrock residual: J = [[-1, 0], [-20*x0, 10]] — writes a gsl_matrix. */
+static int rosenbrock_df(const gsl_vector *x, void *p, gsl_matrix *J) {
+    (void)p;
+    double x0 = gsl_vector_get(x, 0);
+    gsl_matrix_set(J, 0, 0, -1.0);      gsl_matrix_set(J, 0, 1, 0.0);
+    gsl_matrix_set(J, 1, 0, -20.0 * x0); gsl_matrix_set(J, 1, 1, 10.0);
+    return 0;
+}
+static int rosenbrock_fdf(const gsl_vector *x, void *p, gsl_vector *f, gsl_matrix *J) {
+    rosenbrock_f(x, p, f); rosenbrock_df(x, p, J); return 0;
 }
 static double mc_one(double *x, size_t dim, void *p) { (void)x; (void)dim; (void)p; return 1.0; } /* ∫ over unit box = 1, variance 0 */
 static double fdf_f(double x, void *p)  { (void)p; return x * x - 2.0; }                           /* root = sqrt(2) */
@@ -340,6 +367,33 @@ int main(void) {
         total++; pass += rc2;
         printf("multiroot hybrids: Rosenbrock root=(%.9f,%.9f) (iters=%d, st=%d, expect (1,1)) -> %s\n",
                r0, r1, it, st, rc2 ? "PASS" : "FAIL");
+    }
+
+    /* Phase 7 spike #2 (gsl_matrix Jacobian copy-out, slots 784/785/786): same Rosenbrock system but
+     * solved with an ANALYTIC Jacobian via gsl_multiroot_fdfsolver (hybridsj). df writes a gsl_matrix J;
+     * the host handler copies J back into the guest matrix. root -> (1,1). Exercises the 2-D copy-out. */
+    {
+        gsl_multiroot_function_fdf FDF = { rosenbrock_f, rosenbrock_df, rosenbrock_fdf, 2, 0 };
+        gsl_vector *x0 = gsl_vector_alloc(2);
+        gsl_vector_set(x0, 0, -1.2);
+        gsl_vector_set(x0, 1, 1.0);
+        void *ss = gsl_multiroot_fdfsolver_alloc(gsl_multiroot_fdfsolver_hybridsj, 2);
+        gsl_multiroot_fdfsolver_set(ss, &FDF, x0);
+        double r0 = 0, r1 = 0;
+        int it = 0, st = 0;
+        for (it = 1; it <= 200; it++) {
+            st = gsl_multiroot_fdfsolver_iterate(ss);
+            if (st) break;
+        }
+        gsl_vector *rt = gsl_multiroot_fdfsolver_root(ss);
+        r0 = gsl_vector_get(rt, 0);
+        r1 = gsl_vector_get(rt, 1);
+        gsl_multiroot_fdfsolver_free(ss);
+        gsl_vector_free(x0);
+        int rc3 = near(r0, 1.0, 1e-6) && near(r1, 1.0, 1e-6);
+        total++; pass += rc3;
+        printf("multiroot_fdf hybridsj: Rosenbrock root=(%.9f,%.9f) (iters=%d, st=%d, expect (1,1)) -> %s\n",
+               r0, r1, it, st, rc3 ? "PASS" : "FAIL");
     }
 
     printf("-----------------------------------------------------\n");

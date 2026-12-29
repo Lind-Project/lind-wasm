@@ -236,6 +236,7 @@ int lind_gsl_fft_halfcomplex_unpack(const double *hc, double *cc, size_t stride,
 #include "generated/monte_vegas_shim.inc.c"   // Phase 5: GENERATED Monte Carlo (vegas)
 #include "generated/root_fdfsolver_shim.inc.c" // Phase 6: GENERATED root_fdfsolver (fdf 3-callback carrier)
 #include "generated/multiroot_fsolver_shim.inc.c" // Phase 7: GENERATED gsl_multiroot_fsolver — gsl_vector VHANDLE callback (copy-in/out)
+#include "generated/multiroot_fdf_spike_shim.inc.c" // Phase 7 SPIKE #2: gsl_multiroot_fdfsolver — gsl_matrix Jacobian (copy-out)
 
 // ---------------------------------------------------------------------------
 // Stage F: wavelet transforms (no callbacks). A type-pointer constructor
