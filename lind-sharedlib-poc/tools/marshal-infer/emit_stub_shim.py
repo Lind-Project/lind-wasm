@@ -338,7 +338,9 @@ def callback_register_rust(carriers):
     out = []
     for c in carriers:
         sp = CALLBACKS[c]
-        if sp.get("kind") == "fdf":
+        # A carrier with a `slots` dict wires three handlers (fdf scalar, or vhandle multiroot_fdf);
+        # otherwise a single slot/handler (scalar/vector/vhandle multiroot_f).
+        if "slots" in sp:
             for role in ("f", "df", "fdf"):
                 out.append(f"    register_upcall({sp['slots'][role]}, Box::new({sp['handlers'][role]}));")
         else:
@@ -460,16 +462,157 @@ def callback_vhandle_store_rust():
         '    CALLBACK_BORROWED.with(|b| b.borrow().contains_key(&v))\n'
         '}\n')
 
-def callback_vhandle_infra_rust(carrier, spec):
-    """Per-carrier Rust infra for a VHANDLE carrier: the active-binding stack (f, params, n), the
-    RAII guard, and the copy-in/out slot handler. The carrier is built in-guest around the vector
-    trampoline; the (f, params, n) binding is held in the shared vhandle store (bound at set()).
-    `handler_shape` picks the callback ABI (multiroot_f: int f(const gsl_vector*, void*, gsl_vector*))."""
+def callback_vhandle_fdf_store_rust():
+    """Shared infra for VHANDLE-FDF families (multiroot_fdf/multifit), emitted ONCE: the solver token
+    -> (f, df, fdf, params, n) binding store, PLUS the BORROWED_MAT map + borrowed_mat_cols() that the
+    matrix module's gsl_matrix_get/set consult to serve a host-side borrowed Jacobian during a
+    callback (row-major, `cols` columns; element [i][j] at sentinel + i*cols + j)."""
+    return (
+        '// --- @generated vhandle-fdf binding store (shared by multiroot_fdf/multifit) ---\n'
+        'static CALLBACK_VHANDLE_FDF_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize, usize, usize)>>> = OnceLock::new();\n'
+        'fn callback_vhandle_fdf_fns() -> &\'static Mutex<HashMap<u64, (usize, usize, usize, usize, usize)>> {\n'
+        '    CALLBACK_VHANDLE_FDF_FNS.get_or_init(|| Mutex::new(HashMap::new()))\n'
+        '}\n\n'
+        '// Host-borrowed Jacobian matrices for one callback: sentinel (== host *f64 of a row-major\n'
+        '// buffer) -> columns. gsl_matrix_get/set check this BEFORE the sandbox path (element [i][j]\n'
+        '// at sentinel + i*cols + j), so the app\'s matrix writes hit host memory, no sandbox re-entry.\n'
+        'thread_local! {\n'
+        '    static BORROWED_MAT: core::cell::RefCell<HashMap<usize, usize>> =\n'
+        '        core::cell::RefCell::new(HashMap::new());\n'
+        '}\n'
+        '/// Columns of a currently-borrowed host matrix, or None (used by gsl_matrix_get/set).\n'
+        'pub(crate) fn borrowed_mat_cols(m: usize) -> Option<usize> {\n'
+        '    BORROWED_MAT.with(|b| b.borrow().get(&m).copied())\n'
+        '}\n')
+
+def callback_vhandle_fdf_infra_rust(carrier, spec):
+    """Per-carrier Rust infra for a VHANDLE-FDF carrier (3 callbacks f/df/fdf). The active binding is a
+    5-tuple (f,df,fdf,params,n); f writes a gsl_vector, df writes a gsl_matrix Jacobian, fdf both. The
+    handler reads n from the active tuple (so the fdf trampoline can pass 3 pointers x/f/J). Models the
+    proven Phase-7 matrix spike. Vector element [i] at data+i*stride*8; matrix [i][j] at data+(i*tda+j)*8."""
     g = carrier_rust_struct(carrier) + "Guard"
-    stack, slot, handler = spec["active_stack"], spec["slot"], spec["handler"]
+    stack = spec["active_stack"]; pfx = spec["helper_prefix"]; sl = spec["slots"]; hd = spec["handlers"]
+    return f'''// --- @generated vhandle-fdf callback infra for {carrier}: f (gsl_vector) + df/fdf (gsl_matrix Jacobian) ---
+thread_local! {{
+    static {stack}: core::cell::RefCell<Vec<(usize, usize, usize, usize, usize)>> =
+        const {{ core::cell::RefCell::new(Vec::new()) }};
+}}
+// RAII: push the active (f, df, fdf, params, n) for one guest call (set/iterate), pop on drop.
+struct {g};
+impl {g} {{
+    fn from_parts(f: usize, df: usize, fdf: usize, pp: usize, n: usize) -> Self {{
+        {stack}.with(|s| s.borrow_mut().push((f, df, fdf, pp, n)));
+        {g}
+    }}
+}}
+impl Drop for {g} {{
+    fn drop(&mut self) {{ {stack}.with(|s| {{ s.borrow_mut().pop(); }}); }}
+}}
+
+#[inline] fn {pfx}_u32le(b: &[u8]) -> u32 {{ u32::from_le_bytes(b.try_into().unwrap()) }}
+// (stride, data) of a guest gsl_vector header (wasm32: size@0,stride@4,data@8).
+fn {pfx}_vec_hdr(ctx: &UpcallCtx, p: i32) -> Option<(i32, i32)> {{
+    let h = ctx.read_bytes(p, 12)?; if h.len() != 12 {{ return None; }}
+    Some(({pfx}_u32le(&h[4..8]) as i32, {pfx}_u32le(&h[8..12]) as i32))
+}}
+// (tda, data) of a guest gsl_matrix header (wasm32: size1@0,size2@4,tda@8,data@12).
+fn {pfx}_mat_hdr(ctx: &UpcallCtx, p: i32) -> Option<(i32, i32)> {{
+    let h = ctx.read_bytes(p, 16)?; if h.len() != 16 {{ return None; }}
+    Some(({pfx}_u32le(&h[8..12]) as i32, {pfx}_u32le(&h[12..16]) as i32))
+}}
+fn {pfx}_read_vec(ctx: &UpcallCtx, p: i32, n: usize) -> Option<Vec<f64>> {{
+    let (stride, data) = {pfx}_vec_hdr(ctx, p)?;
+    let mut v = vec![0f64; n];
+    for i in 0..n {{
+        let b = ctx.read_bytes(data + (i as i32) * stride * 8, 8)?;
+        if b.len() != 8 {{ return None; }}
+        v[i] = f64::from_le_bytes(b.try_into().unwrap());
+    }}
+    Some(v)
+}}
+fn {pfx}_write_vec(ctx: &UpcallCtx, p: i32, buf: &[f64]) {{
+    if let Some((stride, data)) = {pfx}_vec_hdr(ctx, p) {{
+        for (i, x) in buf.iter().enumerate() {{ ctx.write_bytes(data + (i as i32) * stride * 8, &x.to_le_bytes()); }}
+    }}
+}}
+fn {pfx}_write_mat(ctx: &UpcallCtx, p: i32, buf: &[f64], n: usize) {{
+    if let Some((tda, data)) = {pfx}_mat_hdr(ctx, p) {{
+        for i in 0..n {{ for j in 0..n {{
+            ctx.write_bytes(data + ((i as i32) * tda + j as i32) * 8, &buf[i * n + j].to_le_bytes());
+        }} }}
+    }}
+}}
+
+// slot {sl['f']}: f(x, params, f_vec) — vector residual copy-out.
+fn {hd['f']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, fv) = (a[0], a[1]);
+    let (f, _df, _fdf, pp, n) = {stack}.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match {pfx}_read_vec(ctx, xv, n) {{ Some(v) => v, None => return -1 }};
+    let mut fbuf = vec![0f64; n];
+    let (xs, fs) = (xbuf.as_ptr() as usize, fbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.insert(xs, n); m.insert(fs, n); }});
+    let st = if f != 0 {{
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int = unsafe {{ core::mem::transmute(f) }};
+        g(xs as *const c_void, pp as *mut c_void, fs as *mut c_void)
+    }} else {{ -1 }};
+    {pfx}_write_vec(ctx, fv, &fbuf);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&fs); }});
+    st as i32
+}}
+
+// slot {sl['df']}: df(x, params, J) — Jacobian gsl_matrix copy-out.
+fn {hd['df']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, jv) = (a[0], a[1]);
+    let (_f, df, _fdf, pp, n) = {stack}.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match {pfx}_read_vec(ctx, xv, n) {{ Some(v) => v, None => return -1 }};
+    let mut jbuf = vec![0f64; n * n];
+    let (xs, js) = (xbuf.as_ptr() as usize, jbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| {{ b.borrow_mut().insert(xs, n); }});
+    BORROWED_MAT.with(|b| {{ b.borrow_mut().insert(js, n); }});
+    let st = if df != 0 {{
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int = unsafe {{ core::mem::transmute(df) }};
+        g(xs as *const c_void, pp as *mut c_void, js as *mut c_void)
+    }} else {{ -1 }};
+    {pfx}_write_mat(ctx, jv, &jbuf, n);
+    CALLBACK_BORROWED.with(|b| {{ b.borrow_mut().remove(&xs); }});
+    BORROWED_MAT.with(|b| {{ b.borrow_mut().remove(&js); }});
+    st as i32
+}}
+
+// slot {sl['fdf']}: fdf(x, params, f_vec, J) — both at once.
+fn {hd['fdf']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, fv, jv) = (a[0], a[1], a[2]);
+    let (_f, _df, fdf, pp, n) = {stack}.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match {pfx}_read_vec(ctx, xv, n) {{ Some(v) => v, None => return -1 }};
+    let mut fbuf = vec![0f64; n];
+    let mut jbuf = vec![0f64; n * n];
+    let (xs, fs, js) = (xbuf.as_ptr() as usize, fbuf.as_mut_ptr() as usize, jbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.insert(xs, n); m.insert(fs, n); }});
+    BORROWED_MAT.with(|b| {{ b.borrow_mut().insert(js, n); }});
+    let st = if fdf != 0 {{
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void, *mut c_void) -> c_int =
+            unsafe {{ core::mem::transmute(fdf) }};
+        g(xs as *const c_void, pp as *mut c_void, fs as *mut c_void, js as *mut c_void)
+    }} else {{ -1 }};
+    {pfx}_write_vec(ctx, fv, &fbuf);
+    {pfx}_write_mat(ctx, jv, &jbuf, n);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&fs); }});
+    BORROWED_MAT.with(|b| {{ b.borrow_mut().remove(&js); }});
+    st as i32
+}}
+'''
+
+def callback_vhandle_infra_rust(carrier, spec):
+    """Per-carrier Rust infra for a VHANDLE carrier: the active-binding stack, RAII guard, and the
+    copy-in/out slot handler(s). `handler_shape` picks the ABI: multiroot_f (one callback, vec->vec)
+    or multiroot_fdf (three callbacks f/df/fdf where df/fdf write a gsl_matrix Jacobian)."""
     shape = spec.get("handler_shape", "multiroot_f")
+    if shape == "multiroot_fdf":
+        return callback_vhandle_fdf_infra_rust(carrier, spec)
     if shape != "multiroot_f":
         sys.exit(f"ERROR: unknown vhandle handler_shape {shape!r} for {carrier}")
+    g = carrier_rust_struct(carrier) + "Guard"
+    stack, slot, handler = spec["active_stack"], spec["slot"], spec["handler"]
     return f'''// --- @generated vhandle callback infra for {carrier}: int f(const gsl_vector*, void*, gsl_vector*) ---
 thread_local! {{
     static {stack}: core::cell::RefCell<Vec<(usize, usize, usize)>> =
@@ -534,10 +677,12 @@ def callback_vhandle_infra_c(carrier, spec):
     """Per-carrier C infra for a VHANDLE carrier: the carrier struct + the exported vector-handle
     trampoline. The trampoline receives the guest gsl_vector pointers from GSL and upcalls with them
     + n (stashed in the carrier's params at set). Exported for the same fpcast reason as the others."""
-    tag, slot, tramp = spec["struct_tag"], spec["slot"], spec["trampoline"]
     shape = spec.get("handler_shape", "multiroot_f")
+    if shape == "multiroot_fdf":
+        return callback_vhandle_fdf_infra_c(carrier, spec)
     if shape != "multiroot_f":
         sys.exit(f"ERROR: unknown vhandle handler_shape {shape!r} for {carrier}")
+    tag, slot, tramp = spec["struct_tag"], spec["slot"], spec["trampoline"]
     return f'''// --- @generated vhandle callback infra for {carrier} (shape: multiroot_f) ---
 #include <stdint.h>
 struct gsl_vector;                                      // incomplete; only pointers cross here
@@ -551,6 +696,37 @@ __attribute__((export_name("{tramp}")))
 int {tramp}(const struct gsl_vector *x, void *params, struct gsl_vector *f) {{
     size_t n = (size_t)(intptr_t)params;                // stashed at set
     return __lind_upcall({slot}, (int)(intptr_t)x, (int)(intptr_t)f, (int)n);
+}}
+'''
+
+def callback_vhandle_fdf_infra_c(carrier, spec):
+    """C infra for a VHANDLE-FDF carrier: the 3-callback carrier struct + three exported trampolines.
+    f writes a gsl_vector, df/fdf a gsl_matrix. n is read host-side from the active binding (not passed),
+    so the fdf trampoline can carry all three pointers x/f/J in the three upcall args."""
+    tag = spec["struct_tag"]; sl = spec["slots"]; tr = spec["trampolines"]
+    return f'''// --- @generated vhandle-fdf callback infra for {carrier} (f vec + df/fdf gsl_matrix) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct gsl_matrix;
+struct {tag} {{
+    int (*f)(const struct gsl_vector *x, void *params, struct gsl_vector *f);
+    int (*df)(const struct gsl_vector *x, void *params, struct gsl_matrix *J);
+    int (*fdf)(const struct gsl_vector *x, void *params, struct gsl_vector *f, struct gsl_matrix *J);
+    size_t n;
+    void *params;
+}};
+typedef struct {tag} {carrier};
+__attribute__((export_name("{tr['f']}")))
+int {tr['f']}(const struct gsl_vector *x, void *params, struct gsl_vector *f) {{
+    (void)params; return __lind_upcall({sl['f']}, (int)(intptr_t)x, (int)(intptr_t)f, 0);
+}}
+__attribute__((export_name("{tr['df']}")))
+int {tr['df']}(const struct gsl_vector *x, void *params, struct gsl_matrix *J) {{
+    (void)params; return __lind_upcall({sl['df']}, (int)(intptr_t)x, (int)(intptr_t)J, 0);
+}}
+__attribute__((export_name("{tr['fdf']}")))
+int {tr['fdf']}(const struct gsl_vector *x, void *params, struct gsl_vector *f, struct gsl_matrix *J) {{
+    (void)params; return __lind_upcall({sl['fdf']}, (int)(intptr_t)x, (int)(intptr_t)f, (int)(intptr_t)J);
 }}
 '''
 
@@ -942,6 +1118,8 @@ def emit_vhandle_set(name, rec):
     (GSL keeps &carrier across iterate()). The carrier arg is replaced by `n` in the lind signature."""
     fam, key_arg = VHANDLE_SET[name]
     carrier = fam["carrier"]; spec = CALLBACKS[carrier]
+    if spec.get("handler_shape") == "multiroot_fdf":
+        return emit_vhandle_fdf_set(name, rec)
     g = carrier_rust_struct(carrier) + "Guard"
     fld = spec["host_fields"]
     fi, ni, pi = fld["f"] // 8, fld["n"] // 8, fld["params"] // 8
@@ -995,6 +1173,8 @@ def emit_vhandle_iterate(name, rec):
     push active via the guard for this one call, then forward normally (plain C pass-through)."""
     fam, ka = VHANDLE_ITER[name]
     carrier = fam["carrier"]; g = carrier_rust_struct(carrier) + "Guard"
+    if CALLBACKS[carrier].get("handler_shape") == "multiroot_fdf":
+        return emit_vhandle_fdf_iterate(name, rec)
     rust_params, c_params, preludes, exprs = [], [], [], []
     for i, a in enumerate(rec.get("args", []) or []):
         e = encode_arg(a, f"a{i}", False)
@@ -1003,6 +1183,87 @@ def emit_vhandle_iterate(name, rec):
     preludes = [
         f"let (fp, pp, n) = callback_vhandle_fns().lock().unwrap().get(&(a{ka} as u64)).copied().unwrap_or((0, 0, 0));",
         f"let _g = {g}::from_parts(fp, pp, n);",
+    ] + preludes
+    lind = "lind_" + name
+    ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
+    rust_fn = assemble_rust(name, ret_arrow, rust_params, preludes, call_stmt, [], final_expr)
+    cret = c_ret_spelling(rec)
+    cparms = ", ".join(c_params) or "void"
+    call_args = ", ".join(f"a{i}" for i in range(len(c_params)))
+    ret_kw = "" if cret == "void" else "return "
+    shim_fn = (f"extern {cret} {name}({cparms});\n"
+               f'__attribute__((export_name("{lind}")))\n'
+               f"{cret} {lind}({cparms}) {{ {ret_kw}{name}({call_args}); }}")
+    CARRIERS_USED.add(carrier)
+    return rust_fn, shim_fn
+
+def emit_vhandle_fdf_set(name, rec):
+    """VHANDLE-FDF stored `set`: read (f,df,fdf,n,params) from the app's gsl_multiroot_function_fdf (HOST
+    struct {f@0,df@8,fdf@16,n@24,params@32}), bind the 5-tuple to the solver token, push the guard, and
+    hand GSL a carrier the shim mallocs = {f_tramp, df_tramp, fdf_tramp, n, 0}. Carrier arg -> `n`."""
+    fam, key_arg = VHANDLE_SET[name]
+    carrier = fam["carrier"]; spec = CALLBACKS[carrier]
+    g = carrier_rust_struct(carrier) + "Guard"
+    fld = spec["host_fields"]
+    fi, dfi, fdfi, ni, pi = fld["f"] // 8, fld["df"] // 8, fld["fdf"] // 8, fld["n"] // 8, fld["params"] // 8
+    tr = spec["trampolines"]
+    args = rec.get("args", []) or []
+    ci = next(i for i, a in enumerate(args) if a.get("kind") == "callback")
+    rust_params, c_real_params, exprs, preludes, call_real = [], [], [], [], []
+    for i, a in enumerate(args):
+        pn = f"a{i}"
+        if i == ci:
+            rust_params.append(f"{pn}: *const c_void")
+            preludes += [
+                f"let base = {pn} as *const usize;",
+                f"let (ff, df, fdf, n, pp) = unsafe {{ (*base.add({fi}), *base.add({dfi}), *base.add({fdfi}), *base.add({ni}), *base.add({pi})) }};",
+                f"callback_vhandle_fdf_fns().lock().unwrap().insert(a{key_arg} as u64, (ff, df, fdf, pp, n));",
+                f"let _g = {g}::from_parts(ff, df, fdf, pp, n);",
+            ]
+            c_real_params.append(f"const {carrier} * {pn}")
+            exprs.append("Arg::USize(n)")
+            call_real.append("F")
+            continue
+        e = encode_arg(a, pn, False)
+        rust_params.append(e.rust_param); c_real_params.append(e.c_param)
+        preludes += e.prelude; exprs.append(e.expr)
+        call_real.append(pn)
+    lind = "lind_" + name
+    ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
+    rust_fn = assemble_rust(name, ret_arrow, rust_params, preludes, call_stmt, [], final_expr)
+    cret = c_ret_spelling(rec)
+    proto = ", ".join(c_real_params) or "void"
+    fwd_params = ", ".join((f"size_t {cp.rsplit(None, 1)[-1]}" if j == ci else cp)
+                           for j, cp in enumerate(c_real_params))
+    nparm = c_real_params[ci].rsplit(None, 1)[-1]
+    err = "" if cret == "void" else " -1"
+    shim_fn = (f"extern {cret} {name}({proto});\n"
+               f'__attribute__((export_name("{lind}")))\n'
+               f"{cret} {lind}({fwd_params}) {{\n"
+               f"    {carrier} *F = malloc(sizeof *F);   // must outlive the solver (GSL keeps &F)\n"
+               f"    if (!F) return{err};\n"
+               f"    F->f = {tr['f']};\n"
+               f"    F->df = {tr['df']};\n"
+               f"    F->fdf = {tr['fdf']};\n"
+               f"    F->n = {nparm};\n"
+               f"    F->params = 0;\n"
+               f"    {('' if cret == 'void' else 'return ')}{name}({', '.join(call_real)});\n"
+               "}")
+    CARRIERS_USED.add(carrier)
+    return rust_fn, shim_fn
+
+def emit_vhandle_fdf_iterate(name, rec):
+    """A VHANDLE-FDF stored `_iterate`: look up the 5-tuple bound at set(), push the guard, pass through."""
+    fam, ka = VHANDLE_ITER[name]
+    carrier = fam["carrier"]; g = carrier_rust_struct(carrier) + "Guard"
+    rust_params, c_params, preludes, exprs = [], [], [], []
+    for i, a in enumerate(rec.get("args", []) or []):
+        e = encode_arg(a, f"a{i}", False)
+        rust_params.append(e.rust_param); c_params.append(e.c_param)
+        preludes += e.prelude; exprs.append(e.expr)
+    preludes = [
+        f"let (ff, df, fdf, pp, n) = callback_vhandle_fdf_fns().lock().unwrap().get(&(a{ka} as u64)).copied().unwrap_or((0, 0, 0, 0, 0));",
+        f"let _g = {g}::from_parts(ff, df, fdf, pp, n);",
     ] + preludes
     lind = "lind_" + name
     ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
@@ -1218,9 +1479,11 @@ def emit_fn(name, rec, blen=None):
         preludes = [f"callback_fdf_fns().lock().unwrap().remove(&(a{ka} as u64));"] + preludes
         CARRIERS_USED.add(FDF_FREE[name][0]["carrier"])
     if name in VHANDLE_FREE:
-        _, ka = VHANDLE_FREE[name]
-        preludes = [f"callback_vhandle_fns().lock().unwrap().remove(&(a{ka} as u64));"] + preludes
-        CARRIERS_USED.add(VHANDLE_FREE[name][0]["carrier"])
+        fam_vf, ka = VHANDLE_FREE[name]
+        store = ("callback_vhandle_fdf_fns" if CALLBACKS[fam_vf["carrier"]].get("handler_shape") == "multiroot_fdf"
+                 else "callback_vhandle_fns")
+        preludes = [f"{store}().lock().unwrap().remove(&(a{ka} as u64));"] + preludes
+        CARRIERS_USED.add(fam_vf["carrier"])
     args_literal = "&mut [" + ", ".join(exprs) + "]"
     lind = "lind_" + name
     ret_arrow, call_stmt, final_expr = ret_pieces(rec, args_literal, lind)
@@ -1413,6 +1676,9 @@ def emit_callbacks_infra():
         rs.append(callback_fdf_store_rust())       # shared token->(f,df,fdf,pp) store for fdf families
     if CB_VHANDLE:
         rs.append(callback_vhandle_store_rust())   # shared token->(f,pp,n) store + BORROWED/borrowed_contains
+        _vh_shapes = {CALLBACKS[c].get("handler_shape") for c in CALLBACKS if CALLBACKS[c].get("kind") == "vhandle"}
+        if "multiroot_fdf" in _vh_shapes:
+            rs.append(callback_vhandle_fdf_store_rust())  # token->(f,df,fdf,pp,n) + BORROWED_MAT/borrowed_mat_cols
     rs.append(callback_register_rust(carriers))
     shim = ["// @generated by emit_stub_shim.py callbacks — do not edit. #included by gsl_lind_shim.c",
             "// BEFORE the per-module *_shim.inc.c and the hand solvers — they reuse the carrier",

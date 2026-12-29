@@ -25,9 +25,10 @@
   "gsl_monte_miser_state": 46,
   "gsl_monte_vegas_state": 47,
   "gsl_root_fdfsolver": 48,
-  "gsl_multiroot_fsolver": 49
+  "gsl_multiroot_fsolver": 49,
+  "gsl_multiroot_fdfsolver": 50
  },
- "next_class_id": 50,
+ "next_class_id": 51,
  "modules": {
   "rng": {
    "rs_out": "stub/src/rng_generated.rs",
@@ -381,6 +382,37 @@
     "gsl_multiroot_fsolver_iterate",
     "gsl_multiroot_fsolver_root",
     "gsl_multiroot_fsolver_free"
+   ]
+  },
+  "multiroot_fdfsolver": {
+   "_comment": "Phase 7: N-dim root finding WITH derivatives. gsl_multiroot_function_fdf is a VHANDLE carrier (handler_shape multiroot_fdf): 3 callbacks f/df/fdf where df/fdf write a gsl_matrix Jacobian (2-D copy-out). STORED. type-pointer alloc hybridsj/hybridj/newton/gnewton + trailing size_t n. root returns a gsl_vector handle.",
+   "rs_out": "stub/src/multiroot_fdfsolver_generated.rs",
+   "shim_out": "generated/multiroot_fdfsolver_shim.inc.c",
+   "include_prefix": "gsl_multiroot_fdfsolver_",
+   "handle_class": "gsl_multiroot_fdfsolver",
+   "type_pointer": {
+    "ctor": "gsl_multiroot_fdfsolver_alloc",
+    "enum_type": "gsl_multiroot_fdfsolver_type",
+    "descriptors": [
+     "gsl_multiroot_fdfsolver_hybridsj",
+     "gsl_multiroot_fdfsolver_hybridj",
+     "gsl_multiroot_fdfsolver_newton",
+     "gsl_multiroot_fdfsolver_gnewton"
+    ],
+    "trailing_args": [
+     {
+      "name": "n",
+      "rust": "usize",
+      "c": "size_t",
+      "wire": "USize"
+     }
+    ]
+   },
+   "only": [
+    "gsl_multiroot_fdfsolver_set",
+    "gsl_multiroot_fdfsolver_iterate",
+    "gsl_multiroot_fdfsolver_root",
+    "gsl_multiroot_fdfsolver_free"
    ]
   }
  }

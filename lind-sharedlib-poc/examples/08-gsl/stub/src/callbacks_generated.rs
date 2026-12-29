@@ -209,6 +209,115 @@ fn multiroot_f_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
     status as i32
 }
 
+// --- @generated vhandle-fdf callback infra for gsl_multiroot_function_fdf: f (gsl_vector) + df/fdf (gsl_matrix Jacobian) ---
+thread_local! {
+    static ACTIVE_MRFDF: core::cell::RefCell<Vec<(usize, usize, usize, usize, usize)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+// RAII: push the active (f, df, fdf, params, n) for one guest call (set/iterate), pop on drop.
+struct GslMultirootFunctionFdfGuard;
+impl GslMultirootFunctionFdfGuard {
+    fn from_parts(f: usize, df: usize, fdf: usize, pp: usize, n: usize) -> Self {
+        ACTIVE_MRFDF.with(|s| s.borrow_mut().push((f, df, fdf, pp, n)));
+        GslMultirootFunctionFdfGuard
+    }
+}
+impl Drop for GslMultirootFunctionFdfGuard {
+    fn drop(&mut self) { ACTIVE_MRFDF.with(|s| { s.borrow_mut().pop(); }); }
+}
+
+#[inline] fn mrfdf_u32le(b: &[u8]) -> u32 { u32::from_le_bytes(b.try_into().unwrap()) }
+// (stride, data) of a guest gsl_vector header (wasm32: size@0,stride@4,data@8).
+fn mrfdf_vec_hdr(ctx: &UpcallCtx, p: i32) -> Option<(i32, i32)> {
+    let h = ctx.read_bytes(p, 12)?; if h.len() != 12 { return None; }
+    Some((mrfdf_u32le(&h[4..8]) as i32, mrfdf_u32le(&h[8..12]) as i32))
+}
+// (tda, data) of a guest gsl_matrix header (wasm32: size1@0,size2@4,tda@8,data@12).
+fn mrfdf_mat_hdr(ctx: &UpcallCtx, p: i32) -> Option<(i32, i32)> {
+    let h = ctx.read_bytes(p, 16)?; if h.len() != 16 { return None; }
+    Some((mrfdf_u32le(&h[8..12]) as i32, mrfdf_u32le(&h[12..16]) as i32))
+}
+fn mrfdf_read_vec(ctx: &UpcallCtx, p: i32, n: usize) -> Option<Vec<f64>> {
+    let (stride, data) = mrfdf_vec_hdr(ctx, p)?;
+    let mut v = vec![0f64; n];
+    for i in 0..n {
+        let b = ctx.read_bytes(data + (i as i32) * stride * 8, 8)?;
+        if b.len() != 8 { return None; }
+        v[i] = f64::from_le_bytes(b.try_into().unwrap());
+    }
+    Some(v)
+}
+fn mrfdf_write_vec(ctx: &UpcallCtx, p: i32, buf: &[f64]) {
+    if let Some((stride, data)) = mrfdf_vec_hdr(ctx, p) {
+        for (i, x) in buf.iter().enumerate() { ctx.write_bytes(data + (i as i32) * stride * 8, &x.to_le_bytes()); }
+    }
+}
+fn mrfdf_write_mat(ctx: &UpcallCtx, p: i32, buf: &[f64], n: usize) {
+    if let Some((tda, data)) = mrfdf_mat_hdr(ctx, p) {
+        for i in 0..n { for j in 0..n {
+            ctx.write_bytes(data + ((i as i32) * tda + j as i32) * 8, &buf[i * n + j].to_le_bytes());
+        } }
+    }
+}
+
+// slot 784: f(x, params, f_vec) — vector residual copy-out.
+fn mrfdf_f_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, fv) = (a[0], a[1]);
+    let (f, _df, _fdf, pp, n) = ACTIVE_MRFDF.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match mrfdf_read_vec(ctx, xv, n) { Some(v) => v, None => return -1 };
+    let mut fbuf = vec![0f64; n];
+    let (xs, fs) = (xbuf.as_ptr() as usize, fbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.insert(xs, n); m.insert(fs, n); });
+    let st = if f != 0 {
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int = unsafe { core::mem::transmute(f) };
+        g(xs as *const c_void, pp as *mut c_void, fs as *mut c_void)
+    } else { -1 };
+    mrfdf_write_vec(ctx, fv, &fbuf);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&fs); });
+    st as i32
+}
+
+// slot 785: df(x, params, J) — Jacobian gsl_matrix copy-out.
+fn mrfdf_df_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, jv) = (a[0], a[1]);
+    let (_f, df, _fdf, pp, n) = ACTIVE_MRFDF.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match mrfdf_read_vec(ctx, xv, n) { Some(v) => v, None => return -1 };
+    let mut jbuf = vec![0f64; n * n];
+    let (xs, js) = (xbuf.as_ptr() as usize, jbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| { b.borrow_mut().insert(xs, n); });
+    BORROWED_MAT.with(|b| { b.borrow_mut().insert(js, n); });
+    let st = if df != 0 {
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int = unsafe { core::mem::transmute(df) };
+        g(xs as *const c_void, pp as *mut c_void, js as *mut c_void)
+    } else { -1 };
+    mrfdf_write_mat(ctx, jv, &jbuf, n);
+    CALLBACK_BORROWED.with(|b| { b.borrow_mut().remove(&xs); });
+    BORROWED_MAT.with(|b| { b.borrow_mut().remove(&js); });
+    st as i32
+}
+
+// slot 786: fdf(x, params, f_vec, J) — both at once.
+fn mrfdf_fdf_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, fv, jv) = (a[0], a[1], a[2]);
+    let (_f, _df, fdf, pp, n) = ACTIVE_MRFDF.with(|s| s.borrow().last().copied().unwrap_or((0, 0, 0, 0, 0)));
+    let xbuf = match mrfdf_read_vec(ctx, xv, n) { Some(v) => v, None => return -1 };
+    let mut fbuf = vec![0f64; n];
+    let mut jbuf = vec![0f64; n * n];
+    let (xs, fs, js) = (xbuf.as_ptr() as usize, fbuf.as_mut_ptr() as usize, jbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.insert(xs, n); m.insert(fs, n); });
+    BORROWED_MAT.with(|b| { b.borrow_mut().insert(js, n); });
+    let st = if fdf != 0 {
+        let g: extern "C" fn(*const c_void, *mut c_void, *mut c_void, *mut c_void) -> c_int =
+            unsafe { core::mem::transmute(fdf) };
+        g(xs as *const c_void, pp as *mut c_void, fs as *mut c_void, js as *mut c_void)
+    } else { -1 };
+    mrfdf_write_vec(ctx, fv, &fbuf);
+    mrfdf_write_mat(ctx, jv, &jbuf, n);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.remove(&xs); m.remove(&fs); });
+    BORROWED_MAT.with(|b| { b.borrow_mut().remove(&js); });
+    st as i32
+}
+
 // --- @generated vector callback infra for gsl_odeiv2_system (shape: ode) ---
 thread_local! {
     static ACTIVE_ODE: core::cell::RefCell<Vec<(usize, usize)>> =
@@ -292,6 +401,24 @@ pub(crate) fn borrowed_contains(v: usize) -> bool {
     CALLBACK_BORROWED.with(|b| b.borrow().contains_key(&v))
 }
 
+// --- @generated vhandle-fdf binding store (shared by multiroot_fdf/multifit) ---
+static CALLBACK_VHANDLE_FDF_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize, usize, usize)>>> = OnceLock::new();
+fn callback_vhandle_fdf_fns() -> &'static Mutex<HashMap<u64, (usize, usize, usize, usize, usize)>> {
+    CALLBACK_VHANDLE_FDF_FNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Host-borrowed Jacobian matrices for one callback: sentinel (== host *f64 of a row-major
+// buffer) -> columns. gsl_matrix_get/set check this BEFORE the sandbox path (element [i][j]
+// at sentinel + i*cols + j), so the app's matrix writes hit host memory, no sandbox re-entry.
+thread_local! {
+    static BORROWED_MAT: core::cell::RefCell<HashMap<usize, usize>> =
+        core::cell::RefCell::new(HashMap::new());
+}
+/// Columns of a currently-borrowed host matrix, or None (used by gsl_matrix_get/set).
+pub(crate) fn borrowed_mat_cols(m: usize) -> Option<usize> {
+    BORROWED_MAT.with(|b| b.borrow().get(&m).copied())
+}
+
 // Called from lib()'s init, BEFORE the sandbox is created.
 pub fn register_callback_upcalls() {
     register_upcall(777, Box::new(gsl_function_upcall));
@@ -300,5 +427,8 @@ pub fn register_callback_upcalls() {
     register_upcall(782, Box::new(fdf_fdf_upcall));
     register_upcall(779, Box::new(monte_func_upcall));
     register_upcall(783, Box::new(multiroot_f_upcall));
+    register_upcall(784, Box::new(mrfdf_f_upcall));
+    register_upcall(785, Box::new(mrfdf_df_upcall));
+    register_upcall(786, Box::new(mrfdf_fdf_upcall));
     register_upcall(778, Box::new(ode_func_upcall));
 }

@@ -53722,13 +53722,15 @@
     },
     {
       "name":"gsl_multiroot_fdfsolver_set",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multiroot_fdfsolver"},
+        {"kind":"callback","carrier":"gsl_multiroot_function_fdf"},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'df': pointer to fn/unresolved — not marshalable",
-        "arg1 field 'fdf': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multiroot_function_fdf' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multiroot_function_fdf' — callback arg (trampoline emitted from config)"
       ]
     },
     {

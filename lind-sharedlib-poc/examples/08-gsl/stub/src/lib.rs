@@ -52,8 +52,7 @@ fn lib() -> &'static Mutex<SandboxedLib> {
     LIB.get_or_init(|| {
         // Register the guest->host callbacks BEFORE init — the runtime consults the global
         // upcall registry whenever the guest calls __lind_upcall(slot, ...).
-        register_callback_upcalls();                     // all carriers: gsl_function 777 + ODE 778 + multiroot 783 (generated)
-        register_multiroot_fdf_spike_upcalls();           // Phase 7 spike #2: multiroot_fdf matrix-Jacobian 784/785/786 (hand-written)
+        register_callback_upcalls();                     // all carriers: gsl_function 777 + ODE 778 + multiroot 783 + multiroot_fdf 784/785/786 (generated)
         let cli = CliOptions::for_sandboxed_lib(module_path());
         let sandboxed_lib = init_sandboxed_lib(cli)
             .unwrap_or_else(|e| panic!("lind sandboxed-lib init failed: {e:?}"));
@@ -372,7 +371,7 @@ include!("monte_miser_generated.rs");       // Phase 5: GENERATED Monte Carlo (m
 include!("monte_vegas_generated.rs");       // Phase 5: GENERATED Monte Carlo (vegas)
 include!("root_fdfsolver_generated.rs");    // Phase 6: GENERATED 1-D root finding WITH derivatives — FDF 3-callback carrier (stored)
 include!("multiroot_fsolver_generated.rs"); // Phase 7: GENERATED N-dim root finding — gsl_vector VHANDLE callback via copy-in/out
-include!("multiroot_fdf_spike.rs");         // Phase 7 SPIKE #2 (hand-written): multiroot_fdf — gsl_matrix Jacobian copy-out
+include!("multiroot_fdfsolver_generated.rs"); // Phase 7: GENERATED multiroot_fdf — gsl_matrix Jacobian VHANDLE callback (copy-out)
 include!("blas_float_generated.rs");       // Stage D2: single-precision BLAS over the float handles
 include!("wavelet.rs");                     // Stage F: wavelet transforms (type ptr + workspace + InOut)
 include!("rstat.rs");                       // Stage G: running statistics (single workspace handle)

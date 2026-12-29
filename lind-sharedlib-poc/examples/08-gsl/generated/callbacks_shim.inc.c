@@ -70,6 +70,31 @@ int lind_multiroot_f(const struct gsl_vector *x, void *params, struct gsl_vector
     return __lind_upcall(783, (int)(intptr_t)x, (int)(intptr_t)f, (int)n);
 }
 
+// --- @generated vhandle-fdf callback infra for gsl_multiroot_function_fdf (f vec + df/fdf gsl_matrix) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct gsl_matrix;
+struct gsl_multiroot_function_fdf_s {
+    int (*f)(const struct gsl_vector *x, void *params, struct gsl_vector *f);
+    int (*df)(const struct gsl_vector *x, void *params, struct gsl_matrix *J);
+    int (*fdf)(const struct gsl_vector *x, void *params, struct gsl_vector *f, struct gsl_matrix *J);
+    size_t n;
+    void *params;
+};
+typedef struct gsl_multiroot_function_fdf_s gsl_multiroot_function_fdf;
+__attribute__((export_name("lind_mrfdf_f")))
+int lind_mrfdf_f(const struct gsl_vector *x, void *params, struct gsl_vector *f) {
+    (void)params; return __lind_upcall(784, (int)(intptr_t)x, (int)(intptr_t)f, 0);
+}
+__attribute__((export_name("lind_mrfdf_df")))
+int lind_mrfdf_df(const struct gsl_vector *x, void *params, struct gsl_matrix *J) {
+    (void)params; return __lind_upcall(785, (int)(intptr_t)x, (int)(intptr_t)J, 0);
+}
+__attribute__((export_name("lind_mrfdf_fdf")))
+int lind_mrfdf_fdf(const struct gsl_vector *x, void *params, struct gsl_vector *f, struct gsl_matrix *J) {
+    (void)params; return __lind_upcall(786, (int)(intptr_t)x, (int)(intptr_t)f, (int)(intptr_t)J);
+}
+
 // --- @generated vector callback infra for gsl_odeiv2_system (shape: ode) ---
 #include <stddef.h>
 struct gsl_odeiv2_system_s {
