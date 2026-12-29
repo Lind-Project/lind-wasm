@@ -55,6 +55,21 @@ double lind_monte_f(double *x, size_t dim, void *params) {
     return io[dim];                                     // host wrote f(x) into io[dim]
 }
 
+// --- @generated vhandle callback infra for gsl_multiroot_function (shape: multiroot_f) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct gsl_multiroot_function_s {
+    int (*f)(const struct gsl_vector *x, void *params, struct gsl_vector *f);
+    size_t n;
+    void *params;
+};
+typedef struct gsl_multiroot_function_s gsl_multiroot_function;
+__attribute__((export_name("lind_multiroot_f")))
+int lind_multiroot_f(const struct gsl_vector *x, void *params, struct gsl_vector *f) {
+    size_t n = (size_t)(intptr_t)params;                // stashed at set
+    return __lind_upcall(783, (int)(intptr_t)x, (int)(intptr_t)f, (int)n);
+}
+
 // --- @generated vector callback infra for gsl_odeiv2_system (shape: ode) ---
 #include <stddef.h>
 struct gsl_odeiv2_system_s {

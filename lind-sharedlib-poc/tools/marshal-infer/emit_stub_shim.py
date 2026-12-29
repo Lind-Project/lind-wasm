@@ -89,6 +89,23 @@ for _fam, _spec in CB_VECTOR.items():
 # map — the stub reads (fn,params) from the passed carrier and pushes it active for that call.
 CB_VECTOR_ONESHOT = ANN.get("callback_vector_oneshot", {})   # consumer func -> {carrier, dim_arg}
 
+# VHANDLE families (Phase 7): the callback receives gsl_vector/gsl_matrix HANDLES, not raw arrays —
+# int f(const gsl_vector *x, void *params, gsl_vector *f). Borrowing the guest handle as a token and
+# letting the app's gsl_vector_get/set round-trip into the sandbox would DEADLOCK (the callback fires
+# while the outer iterate holds LIB.lock(); std::Mutex is non-reentrant). So the host handler does
+# COPY-IN/OUT: read the input vector out via UpcallCtx into a host buffer, run the app against host
+# buffers (gsl_vector_get/set served from a BORROWED map — no sandbox re-entry), write the output
+# back. STORED lifetime like fdf (set binds, iterate replays, free drops). Proven by the Phase 7 spike.
+CB_VHANDLE = ANN.get("callback_vhandle", {})
+VHANDLE_SET, VHANDLE_ITER, VHANDLE_FREE = {}, {}, {}
+for _fam, _spec in CB_VHANDLE.items():
+    _ka = _spec.get("key_arg", 0)
+    VHANDLE_SET[_spec["set"]] = (_spec, _ka)
+    for _it in _spec.get("iterate", []):
+        VHANDLE_ITER[_it] = (_spec, _ka)
+    if _spec.get("free"):
+        VHANDLE_FREE[_spec["free"]] = (_spec, _ka)
+
 def class_const(hc):
     return "CLASS_" + hc.replace("gsl_", "").upper()
 
@@ -268,6 +285,8 @@ def callback_infra_rust(carrier, spec):
         return callback_vector_infra_rust_one(carrier, spec)
     if spec.get("kind") == "fdf":
         return callback_fdf_infra_rust(carrier, spec)
+    if spec.get("kind") == "vhandle":
+        return callback_vhandle_infra_rust(carrier, spec)
     s, g = carrier_rust_struct(carrier), carrier_rust_struct(carrier) + "Guard"
     stack, slot, handler = spec["active_stack"], spec["slot"], spec["handler"]
     return f'''// --- @generated callback infra for {carrier}: double(double, void*) ---
@@ -417,6 +436,124 @@ def callback_fdf_store_rust():
             '    CALLBACK_FDF_FNS.get_or_init(|| Mutex::new(HashMap::new()))\n'
             '}\n')
 
+def callback_vhandle_store_rust():
+    """Shared infra for VHANDLE families (gsl_vector handle callbacks), emitted ONCE: the solver
+    token -> (f, params, n) binding store, PLUS the BORROWED map + borrowed_contains() that the
+    vector module's gsl_vector_get/set consult to serve a host-side borrowed vector during a
+    callback (so the app's element access never re-enters the locked sandbox). See the Phase 7 spike."""
+    return (
+        '// --- @generated vhandle-callback binding store (shared by multiroot/multimin/multifit) ---\n'
+        'static CALLBACK_VHANDLE_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize)>>> = OnceLock::new();\n'
+        'fn callback_vhandle_fns() -> &\'static Mutex<HashMap<u64, (usize, usize, usize)>> {\n'
+        '    CALLBACK_VHANDLE_FNS.get_or_init(|| Mutex::new(HashMap::new()))\n'
+        '}\n\n'
+        '// Host-borrowed vectors live only for one callback: sentinel (== host *f64 of a copied\n'
+        '// buffer) -> element count. The vector module\'s gsl_vector_get/set check this BEFORE the\n'
+        '// sandbox path, so the app\'s element access during a callback hits host memory and never\n'
+        '// re-enters the (locked) sandbox.\n'
+        'thread_local! {\n'
+        '    static CALLBACK_BORROWED: core::cell::RefCell<HashMap<usize, usize>> =\n'
+        '        core::cell::RefCell::new(HashMap::new());\n'
+        '}\n'
+        '/// True if `v` is a currently-borrowed host vector (used by gsl_vector_get/set).\n'
+        'pub(crate) fn borrowed_contains(v: usize) -> bool {\n'
+        '    CALLBACK_BORROWED.with(|b| b.borrow().contains_key(&v))\n'
+        '}\n')
+
+def callback_vhandle_infra_rust(carrier, spec):
+    """Per-carrier Rust infra for a VHANDLE carrier: the active-binding stack (f, params, n), the
+    RAII guard, and the copy-in/out slot handler. The carrier is built in-guest around the vector
+    trampoline; the (f, params, n) binding is held in the shared vhandle store (bound at set()).
+    `handler_shape` picks the callback ABI (multiroot_f: int f(const gsl_vector*, void*, gsl_vector*))."""
+    g = carrier_rust_struct(carrier) + "Guard"
+    stack, slot, handler = spec["active_stack"], spec["slot"], spec["handler"]
+    shape = spec.get("handler_shape", "multiroot_f")
+    if shape != "multiroot_f":
+        sys.exit(f"ERROR: unknown vhandle handler_shape {shape!r} for {carrier}")
+    return f'''// --- @generated vhandle callback infra for {carrier}: int f(const gsl_vector*, void*, gsl_vector*) ---
+thread_local! {{
+    static {stack}: core::cell::RefCell<Vec<(usize, usize, usize)>> =
+        const {{ core::cell::RefCell::new(Vec::new()) }};
+}}
+
+// RAII: push the active (f, params, n) for one guest call (set/iterate), pop on drop.
+struct {g};
+impl {g} {{
+    fn from_parts(fp: usize, pp: usize, n: usize) -> Self {{
+        {stack}.with(|st| st.borrow_mut().push((fp, pp, n)));
+        {g}
+    }}
+}}
+impl Drop for {g} {{
+    fn drop(&mut self) {{ {stack}.with(|st| {{ st.borrow_mut().pop(); }}); }}
+}}
+
+// slot {slot}: multiroot f(x, params, f). a = [guest x*, guest f*, n]. COPY-IN/OUT.
+// Guest gsl_vector (wasm32): {{ size@0, stride@4, data@8 }} (4-byte fields); element i is a
+// little-endian f64 at data + i*stride*8. Read x into a host buffer, run the app's native callback
+// against host sentinels (its gsl_vector_get/set hit host memory via CALLBACK_BORROWED), write f back.
+fn {handler}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, fv, n) = (a[0], a[1], a[2] as usize);
+    let rd_hdr = |p: i32| -> Option<(i32, i32)> {{
+        let h = ctx.read_bytes(p, 12)?;
+        if h.len() != 12 {{ return None; }}
+        let stride = u32::from_le_bytes(h[4..8].try_into().unwrap()) as i32;
+        let data = u32::from_le_bytes(h[8..12].try_into().unwrap()) as i32;
+        Some((stride, data))
+    }};
+    let (x_stride, x_data) = match rd_hdr(xv) {{ Some(v) => v, None => return -1 }};
+    let (f_stride, f_data) = match rd_hdr(fv) {{ Some(v) => v, None => return -1 }};
+    let mut xbuf = vec![0f64; n];
+    for i in 0..n {{
+        let off = x_data + (i as i32) * x_stride * 8;
+        match ctx.read_bytes(off, 8) {{
+            Some(b) if b.len() == 8 => xbuf[i] = f64::from_le_bytes(b.try_into().unwrap()),
+            _ => return -1,
+        }}
+    }}
+    let mut fbuf = vec![0f64; n];
+    let (x_sent, f_sent) = (xbuf.as_mut_ptr() as usize, fbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.insert(x_sent, n); m.insert(f_sent, n); }});
+    let (fp, pp, _n) = {stack}.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0)));
+    let status = if fp != 0 {{
+        // SAFETY: fp is the app's native callback; C ABI int(const gsl_vector*, void*, gsl_vector*).
+        let f: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int =
+            unsafe {{ core::mem::transmute(fp) }};
+        f(x_sent as *const c_void, pp as *mut c_void, f_sent as *mut c_void)
+    }} else {{ -1 }};
+    for i in 0..n {{
+        let off = f_data + (i as i32) * f_stride * 8;
+        ctx.write_bytes(off, &fbuf[i].to_le_bytes());
+    }}
+    CALLBACK_BORROWED.with(|b| {{ let mut m = b.borrow_mut(); m.remove(&x_sent); m.remove(&f_sent); }});
+    status as i32
+}}
+'''
+
+def callback_vhandle_infra_c(carrier, spec):
+    """Per-carrier C infra for a VHANDLE carrier: the carrier struct + the exported vector-handle
+    trampoline. The trampoline receives the guest gsl_vector pointers from GSL and upcalls with them
+    + n (stashed in the carrier's params at set). Exported for the same fpcast reason as the others."""
+    tag, slot, tramp = spec["struct_tag"], spec["slot"], spec["trampoline"]
+    shape = spec.get("handler_shape", "multiroot_f")
+    if shape != "multiroot_f":
+        sys.exit(f"ERROR: unknown vhandle handler_shape {shape!r} for {carrier}")
+    return f'''// --- @generated vhandle callback infra for {carrier} (shape: multiroot_f) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct {tag} {{
+    int (*f)(const struct gsl_vector *x, void *params, struct gsl_vector *f);
+    size_t n;
+    void *params;
+}};
+typedef struct {tag} {carrier};
+__attribute__((export_name("{tramp}")))
+int {tramp}(const struct gsl_vector *x, void *params, struct gsl_vector *f) {{
+    size_t n = (size_t)(intptr_t)params;                // stashed at set
+    return __lind_upcall({slot}, (int)(intptr_t)x, (int)(intptr_t)f, (int)n);
+}}
+'''
+
 def callback_fdf_infra_c(carrier, spec):
     """C infra for an FDF carrier: the carrier struct (f, df, fdf, params) + three exported
     trampolines. Exported (not static) for the same fpcast reason as the scalar trampoline."""
@@ -556,6 +693,8 @@ def callback_infra_c(carrier, spec):
         return callback_vector_infra_c(carrier, spec)
     if spec.get("kind") == "fdf":
         return callback_fdf_infra_c(carrier, spec)
+    if spec.get("kind") == "vhandle":
+        return callback_vhandle_infra_c(carrier, spec)
     tag, slot, tramp = spec["struct_tag"], spec["slot"], spec["trampoline"]
     return f'''// --- @generated callback infra for {carrier} ---
 #include <stdint.h>
@@ -796,6 +935,88 @@ def emit_fdf_iterate(name, rec):
     CARRIERS_USED.add(carrier)
     return rust_fn, shim_fn
 
+def emit_vhandle_set(name, rec):
+    """VHANDLE stored `set`: read (f, n, params) from the app's gsl_multiroot_function (a HOST 64-bit
+    struct {f@0, n@8, params@16}), bind (f, params, n) to the solver token, push active via the guard,
+    and hand GSL a carrier the SHIM mallocs — {trampoline, n, (void*)n} — which outlives the solver
+    (GSL keeps &carrier across iterate()). The carrier arg is replaced by `n` in the lind signature."""
+    fam, key_arg = VHANDLE_SET[name]
+    carrier = fam["carrier"]; spec = CALLBACKS[carrier]
+    g = carrier_rust_struct(carrier) + "Guard"
+    fld = spec["host_fields"]
+    fi, ni, pi = fld["f"] // 8, fld["n"] // 8, fld["params"] // 8
+    args = rec.get("args", []) or []
+    ci = next(i for i, a in enumerate(args) if a.get("kind") == "callback")
+    rust_params, c_real_params, exprs, preludes, call_real = [], [], [], [], []
+    for i, a in enumerate(args):
+        pn = f"a{i}"
+        if i == ci:
+            rust_params.append(f"{pn}: *const c_void")
+            preludes += [
+                f"let base = {pn} as *const usize;",
+                f"let (fp, n, pp) = unsafe {{ (*base.add({fi}), *base.add({ni}), *base.add({pi})) }};",
+                f"callback_vhandle_fns().lock().unwrap().insert(a{key_arg} as u64, (fp, pp, n));",
+                f"let _g = {g}::from_parts(fp, pp, n);",
+            ]
+            c_real_params.append(f"const {carrier} * {pn}")   # real proto: carrier pointer
+            exprs.append("Arg::USize(n)")                       # lind receives n in the carrier's place
+            call_real.append("F")
+            continue
+        e = encode_arg(a, pn, False)
+        rust_params.append(e.rust_param); c_real_params.append(e.c_param)
+        preludes += e.prelude; exprs.append(e.expr)
+        call_real.append(pn)
+    lind = "lind_" + name
+    ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
+    rust_fn = assemble_rust(name, ret_arrow, rust_params, preludes, call_stmt, [], final_expr)
+    cret = c_ret_spelling(rec)
+    proto = ", ".join(c_real_params) or "void"
+    # lind signature: the carrier param becomes `size_t n`; others keep their real spelling.
+    fwd_params = ", ".join((f"size_t {cp.rsplit(None, 1)[-1]}" if j == ci else cp)
+                           for j, cp in enumerate(c_real_params))
+    nparm = c_real_params[ci].rsplit(None, 1)[-1]   # the carrier param name (now size_t n)
+    tr = spec["trampoline"]
+    err = "" if cret == "void" else " -1"
+    shim_fn = (f"extern {cret} {name}({proto});\n"
+               f'__attribute__((export_name("{lind}")))\n'
+               f"{cret} {lind}({fwd_params}) {{\n"
+               f"    {carrier} *F = malloc(sizeof *F);   // must outlive the solver (GSL keeps &F)\n"
+               f"    if (!F) return{err};\n"
+               f"    F->f = {tr};\n"
+               f"    F->n = {nparm};\n"
+               f"    F->params = (void *)(intptr_t){nparm};   // trampoline reads n from here\n"
+               f"    {('' if cret == 'void' else 'return ')}{name}({', '.join(call_real)});\n"
+               "}")
+    CARRIERS_USED.add(carrier)
+    return rust_fn, shim_fn
+
+def emit_vhandle_iterate(name, rec):
+    """A VHANDLE stored `_iterate`: look up (f, params, n) bound at set() (keyed by the solver token),
+    push active via the guard for this one call, then forward normally (plain C pass-through)."""
+    fam, ka = VHANDLE_ITER[name]
+    carrier = fam["carrier"]; g = carrier_rust_struct(carrier) + "Guard"
+    rust_params, c_params, preludes, exprs = [], [], [], []
+    for i, a in enumerate(rec.get("args", []) or []):
+        e = encode_arg(a, f"a{i}", False)
+        rust_params.append(e.rust_param); c_params.append(e.c_param)
+        preludes += e.prelude; exprs.append(e.expr)
+    preludes = [
+        f"let (fp, pp, n) = callback_vhandle_fns().lock().unwrap().get(&(a{ka} as u64)).copied().unwrap_or((0, 0, 0));",
+        f"let _g = {g}::from_parts(fp, pp, n);",
+    ] + preludes
+    lind = "lind_" + name
+    ret_arrow, call_stmt, final_expr = ret_pieces(rec, "&mut [" + ", ".join(exprs) + "]", lind)
+    rust_fn = assemble_rust(name, ret_arrow, rust_params, preludes, call_stmt, [], final_expr)
+    cret = c_ret_spelling(rec)
+    cparms = ", ".join(c_params) or "void"
+    call_args = ", ".join(f"a{i}" for i in range(len(c_params)))
+    ret_kw = "" if cret == "void" else "return "
+    shim_fn = (f"extern {cret} {name}({cparms});\n"
+               f'__attribute__((export_name("{lind}")))\n'
+               f"{cret} {lind}({cparms}) {{ {ret_kw}{name}({call_args}); }}")
+    CARRIERS_USED.add(carrier)
+    return rust_fn, shim_fn
+
 def emit_vector_family(name, rec, spec, carrier):
     """Vector-callback family wrapper (Phase 4): the app's system struct carries a native RHS
     bound to the driver token at `alloc`; `apply` replays it (guard + dim-sized in/out vector).
@@ -964,6 +1185,8 @@ def emit_fn(name, rec, blen=None):
         return emit_vector_oneshot_fn(name, rec, blen)
     if name in FDF_SET:
         return emit_fdf_set(name, rec)
+    if name in VHANDLE_SET:
+        return emit_vhandle_set(name, rec)
     cb = [(i, a) for i, a in enumerate(rec.get("args", []) or []) if a.get("kind") == "callback"]
     if cb:
         return emit_callback_fn(name, rec, cb, blen)
@@ -971,6 +1194,8 @@ def emit_fn(name, rec, blen=None):
         return emit_stored_iterate(name, rec)
     if name in FDF_ITER:
         return emit_fdf_iterate(name, rec)
+    if name in VHANDLE_ITER:
+        return emit_vhandle_iterate(name, rec)
     if name in VECTOR_ALLOC:
         return emit_vector_family(name, rec, *VECTOR_ALLOC[name])
     if name in VECTOR_APPLY:
@@ -992,6 +1217,10 @@ def emit_fn(name, rec, blen=None):
         _, ka = FDF_FREE[name]
         preludes = [f"callback_fdf_fns().lock().unwrap().remove(&(a{ka} as u64));"] + preludes
         CARRIERS_USED.add(FDF_FREE[name][0]["carrier"])
+    if name in VHANDLE_FREE:
+        _, ka = VHANDLE_FREE[name]
+        preludes = [f"callback_vhandle_fns().lock().unwrap().remove(&(a{ka} as u64));"] + preludes
+        CARRIERS_USED.add(VHANDLE_FREE[name][0]["carrier"])
     args_literal = "&mut [" + ", ".join(exprs) + "]"
     lind = "lind_" + name
     ret_arrow, call_stmt, final_expr = ret_pieces(rec, args_literal, lind)
@@ -1182,6 +1411,8 @@ def emit_callbacks_infra():
         rs.append(callback_vector_infra_rust())   # shared token->(fp,pp,dim) store for vector families
     if FDF_SET:
         rs.append(callback_fdf_store_rust())       # shared token->(f,df,fdf,pp) store for fdf families
+    if CB_VHANDLE:
+        rs.append(callback_vhandle_store_rust())   # shared token->(f,pp,n) store + BORROWED/borrowed_contains
     rs.append(callback_register_rust(carriers))
     shim = ["// @generated by emit_stub_shim.py callbacks — do not edit. #included by gsl_lind_shim.c",
             "// BEFORE the per-module *_shim.inc.c and the hand solvers — they reuse the carrier",

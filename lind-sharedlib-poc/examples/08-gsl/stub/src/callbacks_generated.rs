@@ -150,6 +150,65 @@ fn monte_func_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
     0
 }
 
+// --- @generated vhandle callback infra for gsl_multiroot_function: int f(const gsl_vector*, void*, gsl_vector*) ---
+thread_local! {
+    static ACTIVE_MULTIROOT: core::cell::RefCell<Vec<(usize, usize, usize)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+// RAII: push the active (f, params, n) for one guest call (set/iterate), pop on drop.
+struct GslMultirootFunctionGuard;
+impl GslMultirootFunctionGuard {
+    fn from_parts(fp: usize, pp: usize, n: usize) -> Self {
+        ACTIVE_MULTIROOT.with(|st| st.borrow_mut().push((fp, pp, n)));
+        GslMultirootFunctionGuard
+    }
+}
+impl Drop for GslMultirootFunctionGuard {
+    fn drop(&mut self) { ACTIVE_MULTIROOT.with(|st| { st.borrow_mut().pop(); }); }
+}
+
+// slot 783: multiroot f(x, params, f). a = [guest x*, guest f*, n]. COPY-IN/OUT.
+// Guest gsl_vector (wasm32): { size@0, stride@4, data@8 } (4-byte fields); element i is a
+// little-endian f64 at data + i*stride*8. Read x into a host buffer, run the app's native callback
+// against host sentinels (its gsl_vector_get/set hit host memory via CALLBACK_BORROWED), write f back.
+fn multiroot_f_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, fv, n) = (a[0], a[1], a[2] as usize);
+    let rd_hdr = |p: i32| -> Option<(i32, i32)> {
+        let h = ctx.read_bytes(p, 12)?;
+        if h.len() != 12 { return None; }
+        let stride = u32::from_le_bytes(h[4..8].try_into().unwrap()) as i32;
+        let data = u32::from_le_bytes(h[8..12].try_into().unwrap()) as i32;
+        Some((stride, data))
+    };
+    let (x_stride, x_data) = match rd_hdr(xv) { Some(v) => v, None => return -1 };
+    let (f_stride, f_data) = match rd_hdr(fv) { Some(v) => v, None => return -1 };
+    let mut xbuf = vec![0f64; n];
+    for i in 0..n {
+        let off = x_data + (i as i32) * x_stride * 8;
+        match ctx.read_bytes(off, 8) {
+            Some(b) if b.len() == 8 => xbuf[i] = f64::from_le_bytes(b.try_into().unwrap()),
+            _ => return -1,
+        }
+    }
+    let mut fbuf = vec![0f64; n];
+    let (x_sent, f_sent) = (xbuf.as_mut_ptr() as usize, fbuf.as_mut_ptr() as usize);
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.insert(x_sent, n); m.insert(f_sent, n); });
+    let (fp, pp, _n) = ACTIVE_MULTIROOT.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0)));
+    let status = if fp != 0 {
+        // SAFETY: fp is the app's native callback; C ABI int(const gsl_vector*, void*, gsl_vector*).
+        let f: extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int =
+            unsafe { core::mem::transmute(fp) };
+        f(x_sent as *const c_void, pp as *mut c_void, f_sent as *mut c_void)
+    } else { -1 };
+    for i in 0..n {
+        let off = f_data + (i as i32) * f_stride * 8;
+        ctx.write_bytes(off, &fbuf[i].to_le_bytes());
+    }
+    CALLBACK_BORROWED.with(|b| { let mut m = b.borrow_mut(); m.remove(&x_sent); m.remove(&f_sent); });
+    status as i32
+}
+
 // --- @generated vector callback infra for gsl_odeiv2_system (shape: ode) ---
 thread_local! {
     static ACTIVE_ODE: core::cell::RefCell<Vec<(usize, usize)>> =
@@ -214,6 +273,25 @@ fn callback_fdf_fns() -> &'static Mutex<HashMap<u64, (usize, usize, usize, usize
     CALLBACK_FDF_FNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// --- @generated vhandle-callback binding store (shared by multiroot/multimin/multifit) ---
+static CALLBACK_VHANDLE_FNS: OnceLock<Mutex<HashMap<u64, (usize, usize, usize)>>> = OnceLock::new();
+fn callback_vhandle_fns() -> &'static Mutex<HashMap<u64, (usize, usize, usize)>> {
+    CALLBACK_VHANDLE_FNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Host-borrowed vectors live only for one callback: sentinel (== host *f64 of a copied
+// buffer) -> element count. The vector module's gsl_vector_get/set check this BEFORE the
+// sandbox path, so the app's element access during a callback hits host memory and never
+// re-enters the (locked) sandbox.
+thread_local! {
+    static CALLBACK_BORROWED: core::cell::RefCell<HashMap<usize, usize>> =
+        core::cell::RefCell::new(HashMap::new());
+}
+/// True if `v` is a currently-borrowed host vector (used by gsl_vector_get/set).
+pub(crate) fn borrowed_contains(v: usize) -> bool {
+    CALLBACK_BORROWED.with(|b| b.borrow().contains_key(&v))
+}
+
 // Called from lib()'s init, BEFORE the sandbox is created.
 pub fn register_callback_upcalls() {
     register_upcall(777, Box::new(gsl_function_upcall));
@@ -221,5 +299,6 @@ pub fn register_callback_upcalls() {
     register_upcall(781, Box::new(fdf_df_upcall));
     register_upcall(782, Box::new(fdf_fdf_upcall));
     register_upcall(779, Box::new(monte_func_upcall));
+    register_upcall(783, Box::new(multiroot_f_upcall));
     register_upcall(778, Box::new(ode_func_upcall));
 }
