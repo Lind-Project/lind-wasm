@@ -1,7 +1,6 @@
 use cage::{
-    get_cage, get_shm_length, is_mmap_error, new_shm_segment, round_up_page, shmat_helper,
-    shmdt_helper, signal::signal::lind_send_signal, MemoryBackingType, VmmapBitWidth, VmmapOps, HEAP_ENTRY_INDEX,
-    SHM_METADATA,
+    get_cage, get_shm_length, is_mmap_error, new_shm_segment, shmat_helper, shmdt_helper,
+    signal::signal::lind_send_signal, MemoryBackingType, VmmapOps, HEAP_ENTRY_INDEX, SHM_METADATA,
 };
 use dashmap::mapref::entry::Entry::{Occupied, Vacant};
 use fdtables;
@@ -847,9 +846,7 @@ pub extern "C" fn mmap_syscall(
     off_arg: u64,
     off_cageid: u64,
 ) -> i64 {
-    // `addr` is a user address that the vmmap translates (including the
-    // cage's logical offset) below, so it is not converted as a pointer here.
-    let addr = sc_convert_sysarg_to_usize(addr_arg, addr_cageid, cageid) as *mut u8;
+    let addr = sc_convert_sysarg_to_usize(addr_arg, addr_cageid, cageid);
     let len = sc_convert_sysarg_to_usize(len_arg, len_cageid, cageid);
     let prot = sc_convert_sysarg_to_i32(prot_arg, prot_cageid, cageid);
     let mut flags = sc_convert_sysarg_to_i32(flags_arg, flags_cageid, cageid);
@@ -896,8 +893,7 @@ pub extern "C" fn mmap_syscall(
     // }
 
     // check if the provided address is multiple of pages
-    let rounded_addr = round_up_page(addr as usize);
-    if rounded_addr != addr as usize {
+    if !addr.is_multiple_of(PAGESIZE as usize) {
         return syscall_error(Errno::EINVAL, "mmap", "address it not aligned") as i64;
     }
 
@@ -905,18 +901,16 @@ pub extern "C" fn mmap_syscall(
     if off < 0 {
         return syscall_error(Errno::EINVAL, "mmap", "offset cannot be negative") as i64;
     }
-    let rounded_off = round_up_page(off as usize);
-    if rounded_off != off as usize {
+    if !(off as usize).is_multiple_of(PAGESIZE as usize) {
         return syscall_error(Errno::EINVAL, "mmap", "offset it not aligned") as i64;
     }
 
     // round up length to be multiple of pages
-    let rounded_length = round_up_page(len);
+    let Some(rounded_length) = len.checked_next_multiple_of(PAGESIZE as usize) else {
+        return syscall_error(Errno::EINVAL, "mmap", "length overflow") as i64;
+    };
 
-    // Keep a selected range reserved until both the host mapping and vmmap
-    // entry are in place, so concurrent allocations cannot choose it as well.
-    let mut vmmap = cage.vmmap.write();
-    let mut useraddr = addr as usize;
+    let mut useraddr = addr;
     // if MAP_FIXED is not set, then we need to find an address for the user
     if flags & MAP_FIXED as i32 == 0 {
         let result;
@@ -926,6 +920,9 @@ pub extern "C" fn mmap_syscall(
             result = vmmap.find_map_space(rounded_length >> PAGESHIFT, 1);
         } else {
             // use address user provided as hint to find address
+            if !vmmap.contains_user_range(useraddr, 1) {
+                return syscall_error(Errno::EINVAL, "mmap", "hint outside cage") as i64;
+            }
             result = vmmap.find_map_space_with_hint(
                 rounded_length >> PAGESHIFT,
                 1,
@@ -942,14 +939,12 @@ pub extern "C" fn mmap_syscall(
         useraddr = vmmap.page_num_to_user(space.start());
     }
 
-    if matches!(vmmap.user_addr_bit_width, VmmapBitWidth::Vmmap32Bit)
-        && (useraddr as u64) + (rounded_length as u64) > 0x100000000u64
+    if !cage
+        .vmmap
+        .read()
+        .contains_user_range(useraddr, rounded_length)
     {
-        return syscall_error(
-            Errno::EINVAL,
-            "mmap",
-            "address range overflows 32-bit space",
-        ) as i64;
+        return syscall_error(Errno::EINVAL, "mmap", "address range outside cage") as i64;
     }
 
     flags |= MAP_FIXED as i32;
@@ -983,55 +978,52 @@ pub extern "C" fn mmap_syscall(
 
         let result = vmmap.sys_to_user(result);
 
-        // if mmap addr is positive, that would mean the mapping is successful and we need to update the vmmap entry
-        if result >= 0 {
-            if result != useraddr {
-                panic!("MAP_FIXED not fixed");
-            }
-
-            let backing = {
-                if flags as u32 & MAP_ANONYMOUS > 0 {
-                    MemoryBackingType::Anonymous
-                } else {
-                    // if we are doing file-backed mapping, we need to set maxprot to the file permission
-                    let flags = fcntl_syscall(
-                        cageid,
-                        fildes as u64,
-                        vfd_cageid,
-                        F_GETFL as u64,
-                        flags_cageid,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ) as i32;
-                    if flags < 0 {
-                        return syscall_error(Errno::EINVAL, "mmap", "invalid file descriptor")
-                            as i64;
-                    }
-                    maxprot &= flags;
-                    MemoryBackingType::FileDescriptor(fildes as u64)
-                }
-            };
-
-            let page_num = vmmap.user_to_page_num(useraddr);
-            // update vmmap entry
-            let _ = vmmap.add_entry_with_overwrite(
-                page_num,
-                rounded_length >> PAGESHIFT,
-                prot,
-                maxprot,
-                flags,
-                backing,
-                off,
-                len as i64,
-                cageid,
-            );
+        if result != useraddr {
+            panic!("MAP_FIXED not fixed");
         }
+
+        let mut vmmap = cage.vmmap.write();
+        let backing = {
+            if flags as u32 & MAP_ANONYMOUS > 0 {
+                MemoryBackingType::Anonymous
+            } else {
+                // if we are doing file-backed mapping, we need to set maxprot to the file permission
+                let flags = fcntl_syscall(
+                    cageid,
+                    fildes as u64,
+                    vfd_cageid,
+                    F_GETFL as u64,
+                    flags_cageid,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ) as i32;
+                if flags < 0 {
+                    return syscall_error(Errno::EINVAL, "mmap", "invalid file descriptor") as i64;
+                }
+                maxprot &= flags;
+                MemoryBackingType::FileDescriptor(fildes as u64)
+            }
+        };
+
+        let page_num = vmmap.user_to_page_num(useraddr);
+        // update vmmap entry
+        let _ = vmmap.add_entry_with_overwrite(
+            page_num,
+            rounded_length >> PAGESHIFT,
+            prot,
+            maxprot,
+            flags,
+            backing,
+            off,
+            len as i64,
+            cageid,
+        );
     }
 
     useraddr as i64
@@ -1173,17 +1165,22 @@ pub extern "C" fn munmap_syscall(
     let cage = get_cage(cageid).unwrap();
 
     // check if the provided address is multiple of pages
-    let rounded_addr = round_up_page(addr as usize);
-    if rounded_addr != addr as usize {
+    if !(addr as usize).is_multiple_of(PAGESIZE as usize) {
         return (syscall_error(Errno::EINVAL, "munmap", "address it not aligned")) as i64;
     }
 
-    let rounded_length = round_up_page(len) as usize;
+    let Some(rounded_length) = len.checked_next_multiple_of(PAGESIZE as usize) else {
+        return syscall_error(Errno::EINVAL, "munmap", "length overflow") as i64;
+    };
 
     let mut vmmap = cage.vmmap.write();
 
-    let req_start = vmmap.sys_to_page_num(rounded_addr);
-    let req_end  = req_start + (rounded_length >> PAGESHIFT);
+    let host = vmmap.guest_ptr_to_sys(addr as usize);
+    let Some((req_start, page_count)) = vmmap.calculate_page_range(host as u64, rounded_length)
+    else {
+        return syscall_error(Errno::EINVAL, "munmap", "address range outside cage") as i64;
+    };
+    let req_end = req_start + page_count;
 
     let overlaps = vmmap.find_unmappable_ranges(req_start, req_end);
 
@@ -1282,7 +1279,13 @@ pub extern "C" fn brk_syscall(
         return vmmap.page_num_to_user(old_brk_page) as i64;
     }
     // round up the break to multiple of pages
-    let brk_page = vmmap.user_to_page_num(round_up_page(brk));
+    let Some(rounded) = brk.checked_next_multiple_of(PAGESIZE as usize) else {
+        return syscall_error(Errno::ENOMEM, "brk", "address overflow") as i64;
+    };
+    if !vmmap.contains_user_range(rounded, 0) {
+        return syscall_error(Errno::ENOMEM, "brk", "address outside cage") as i64;
+    }
+    let brk_page = vmmap.user_to_page_num(rounded);
 
     // shrink heap below heap start is not allowed
     if brk_page < vmmap.heap_start {
@@ -1311,8 +1314,7 @@ pub extern "C" fn brk_syscall(
         heap.cage_id,
     );
 
-    let old_heap_end_usr = vmmap.page_num_to_user(old_brk_page);
-    let old_heap_end_sys = vmmap.user_to_sys(old_heap_end_usr) as *mut u8;
+    let old_heap_end_sys = vmmap.page_num_to_sys(old_brk_page) as *mut u8;
 
     let new_heap_end_usr = vmmap.page_num_to_user(brk_page);
     let new_heap_end_sys = vmmap.user_to_sys(new_heap_end_usr) as *mut u8;
@@ -1325,7 +1327,7 @@ pub extern "C" fn brk_syscall(
         let ret = mmap_inner(
             cageid,
             old_heap_end_sys,
-            ((brk_page - old_brk_page) * PAGESIZE as usize),
+            (brk_page - old_brk_page) * PAGESIZE as usize,
             heap.prot,
             (heap.flags as u32 | MAP_FIXED) as i32,
             -1,
@@ -1345,6 +1347,10 @@ pub extern "C" fn brk_syscall(
             cageid,
             new_heap_end_sys,
             (old_brk_page - brk_page) * PAGESIZE as usize,
+            PROT_NONE,
+            (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as i32,
+            -1,
+            0,
         );
 
         if ret < 0 {
@@ -4859,7 +4865,20 @@ pub extern "C" fn mprotect_syscall(
     }
 
     // Round length up to page boundary (mprotect operates on whole pages)
-    let rounded_length = round_up_page(len as usize) as usize;
+    let Some(rounded_length) = len.checked_next_multiple_of(PAGESIZE as usize) else {
+        return syscall_error(Errno::EINVAL, "mprotect", "length overflow") as i64;
+    };
+
+    let cage = get_cage(cageid).unwrap();
+    let mut vmmap = cage.vmmap.write();
+    let addr = vmmap.guest_ptr_to_sys(addr as usize);
+    if rounded_length != 0
+        && vmmap
+            .calculate_page_range(addr as u64, rounded_length)
+            .is_none()
+    {
+        return syscall_error(Errno::ENOMEM, "mprotect", "address range outside cage") as i64;
+    }
 
     let ret = runtime_memory_call(
         cageid,
@@ -4873,14 +4892,8 @@ pub extern "C" fn mprotect_syscall(
     // Update vmmap to reflect the new protection flags
     // Skip if length is zero (no pages to update) — Linux treats len=0 as a no-op
     if rounded_length > 0 {
-        let cage = get_cage(cageid).unwrap();
-        let mut vmmap = cage.vmmap.write();
         let page = vmmap.sys_to_page_num(addr as usize);
-        vmmap.change_prot(
-            page,
-            rounded_length >> PAGESHIFT as usize,
-            prot,
-        );
+        vmmap.change_prot(page, rounded_length >> PAGESHIFT, prot);
     }
 
     (ret) as i64
@@ -5164,7 +5177,9 @@ pub extern "C" fn shmget_syscall(
     let metadata = &SHM_METADATA;
 
     // The size of the segment should be rounded up to a multiple of pages
-    let rounded_size = round_up_page(size);
+    let Some(rounded_size) = size.checked_next_multiple_of(PAGESIZE as usize) else {
+        return syscall_error(Errno::EINVAL, "shmget", "length overflow") as i64;
+    };
 
     match metadata.shmkeyidtable.entry(key) {
         Occupied(occupied) => {
@@ -5305,13 +5320,14 @@ pub extern "C" fn shmat_syscall(
     };
 
     // Check that the provided address is page aligned.
-    let rounded_addr = round_up_page(useraddr);
-    if rounded_addr != useraddr {
+    if !useraddr.is_multiple_of(PAGESIZE as usize) {
         return (syscall_error(Errno::EINVAL, "shmat", "address is not aligned")) as i64;
     }
 
     // Round up the length to a multiple of the page size.
-    let rounded_length = round_up_page(len);
+    let Some(rounded_length) = len.checked_next_multiple_of(PAGESIZE as usize) else {
+        return syscall_error(Errno::EINVAL, "shmat", "length overflow") as i64;
+    };
 
     // Initialize the user address from the provided address pointer.
     // If addr is null (0), we need to allocate memory space from the virtual memory map (vmmap).
@@ -5320,12 +5336,15 @@ pub extern "C" fn shmat_syscall(
     if useraddr == 0 {
         // Allocate a suitable space in the virtual memory map for the shared memory segment
         // based on the rounded length of the segment.
-        result = vmmap.find_map_space(rounded_length >> PAGESHIFT as usize, 1);
+        result = vmmap.find_map_space(rounded_length >> PAGESHIFT, 1);
     } else {
         // Use the user-specified address as a hint to find an appropriate memory address
         // for the shared memory segment.
+        if !vmmap.contains_user_range(useraddr, 1) {
+            return syscall_error(Errno::EINVAL, "shmat", "hint outside cage") as i64;
+        }
         result = vmmap.find_map_space_with_hint(
-            rounded_length >> PAGESHIFT as usize,
+            rounded_length >> PAGESHIFT,
             1,
             vmmap.user_to_page_num(useraddr),
         );
@@ -5335,9 +5354,16 @@ pub extern "C" fn shmat_syscall(
         return (syscall_error(Errno::ENOMEM, "shmat", "no memory") as i32) as i64;
     }
     let space = result.unwrap();
-    
+
+    // Convert the user address into a system address.
+    // Read the virtual memory map to access the user address space.
+    let vmmap = cage.vmmap.read();
+
     // Update the user address to the start of the allocated memory space.
     useraddr = vmmap.page_num_to_user(space.start());
+    if !vmmap.contains_user_range(useraddr, rounded_length) {
+        return syscall_error(Errno::EINVAL, "shmat", "address range outside cage") as i64;
+    }
 
     // Convert the user address to the corresponding system address for the shared memory segment.
     let sysaddr = vmmap.user_to_sys(useraddr);
@@ -5362,7 +5388,7 @@ pub extern "C" fn shmat_syscall(
     vmmap
         .add_entry_with_overwrite(
             page_num,
-            rounded_length >> PAGESHIFT as usize,
+            rounded_length >> PAGESHIFT,
             prot,
             maxprot,
             0,
@@ -5373,7 +5399,7 @@ pub extern "C" fn shmat_syscall(
         )
         .expect("shmat: failed to add vmmap entry");
 
-    (useraddr as i32) as i64
+    useraddr as i64
 }
 
 /// Linux reference: https://man7.org/linux/man-pages/man3/shmdt.3p.html
@@ -5416,10 +5442,10 @@ pub extern "C" fn shmdt_syscall(
     arg6: u64,
     arg6_cageid: u64,
 ) -> i64 {
-    // NOTE: glibc's shmdt wrapper already calls TRANSLATE_GUEST_POINTER_TO_HOST,
-    // so shmaddr_arg is already a host/system pointer. Do NOT translate again.
-    // This avoids dependency on vmmap.base_address which can change after fork/exec.
-    let sysaddr = sc_convert_to_u8_mut(shmaddr_arg, shmaddr_cageid, cageid) as usize;
+    // Wasm glibc supplies a host pointer. A relocated native cage supplies
+    // the corresponding pointer in its original guest mapping.
+    let cage = get_cage(cageid).unwrap();
+    let sysaddr = cage.vmmap.read().guest_ptr_to_sys(shmaddr_arg as usize);
 
     if !(sc_unusedarg(arg2, arg2_cageid)
         && sc_unusedarg(arg3, arg3_cageid)
@@ -5432,9 +5458,6 @@ pub extern "C" fn shmdt_syscall(
             "shmdt_syscall"
         );
     }
-
-    // Retrieve the cage reference.
-    let cage = get_cage(cageid).unwrap();
 
     // Check that the provided address is aligned on a page boundary.
     if sysaddr & (PAGESIZE as usize - 1) != 0 {
@@ -5453,7 +5476,7 @@ pub extern "C" fn shmdt_syscall(
     let mut vmmap = cage.vmmap.write();
     let page_num = vmmap.sys_to_page_num(sysaddr);
     vmmap
-        .remove_entry(page_num, (length as usize) >> PAGESHIFT as usize)
+        .remove_entry(page_num, (length as usize) >> PAGESHIFT)
         .expect("shmdt: remove_entry failed");
 
     0

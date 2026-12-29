@@ -10,15 +10,13 @@
 //! `threei::copy_data_between_cages`) so the same file can be run against
 //! different implementations of those functions.
 use cage::memory::{check_addr_read, init_vmmap, MemoryBackingType, VmmapOps};
-use cage::timer::IntervalTimer;
-use cage::{
-    add_cage, cagetable_init, AtomicBool, AtomicU64, Cage, Condvar, Mutex, PathBuf, RwLock,
-};
+use cage::{add_cage, cagetable_init, Cage};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use std::alloc::{alloc_zeroed, Layout};
-use std::sync::{Arc, Barrier, OnceLock};
+use std::sync::{Barrier, OnceLock};
 use std::time::{Duration, Instant};
 use sysdefs::constants::fs_const::{MAP_ANONYMOUS, MAP_PRIVATE, PAGESIZE, PROT_READ, PROT_WRITE};
+use sysdefs::constants::lind_platform_const::RUNTIME_TYPE_WASMTIME;
 
 const SRC_CAGE: u64 = 1;
 const DST_CAGE: u64 = 2;
@@ -30,33 +28,12 @@ const MAX_LEN: u64 = 1 << 20;
 // Strings start at this offset inside their first page.
 const STR_PAGE_OFFSET: u64 = 0x100;
 // Data region (RW) where strings and destination buffers live.
-const DATA_FIRST_PAGE: u32 = 256;
+const DATA_FIRST_PAGE: usize = 256;
 
 static BASES: OnceLock<(u64, u64)> = OnceLock::new();
 
 fn make_cage(cageid: u64) -> Cage {
-    Cage {
-        cageid,
-        parent: 1,
-        cwd: RwLock::new(Arc::new(PathBuf::from("/"))),
-        umask: std::sync::atomic::AtomicU32::new(0o022),
-        rev_shm: Mutex::new(Vec::new()),
-        signalhandler: Default::default(),
-        sigset: AtomicU64::new(0),
-        pending_signals: RwLock::new(vec![]),
-        epoch_handler: Default::default(),
-        os_tid_map: Default::default(),
-        main_threadid: RwLock::new(0),
-        interval_timer: IntervalTimer::new(cageid),
-        zombies: Mutex::new(vec![]),
-        wait_cond: Condvar::new(),
-        child_num: AtomicU64::new(0),
-        vmmap: RwLock::new(cage::Vmmap::new()),
-        final_exit_status: RwLock::new(None),
-        exit_group_initiated: AtomicBool::new(false),
-        is_dead: AtomicBool::new(false),
-        grate_inflight: AtomicU64::new(0),
-    }
+    Cage::new(cageid, 1, "/".into(), RUNTIME_TYPE_WASMTIME)
 }
 
 /// Register a cage backed by a fresh page-aligned buffer and a vmmap that
@@ -69,14 +46,14 @@ fn setup_cage(cageid: u64) -> u64 {
     let layout = Layout::from_size_align(size, 1 << 16).unwrap();
     let base = unsafe { alloc_zeroed(layout) } as usize;
     assert!(base != 0);
-    init_vmmap(cageid, base, None);
+    init_vmmap(cageid, base, 0, None, cage::VmmapBitWidth::Vmmap32Bit);
 
     let cage = cage::get_cage(cageid).unwrap();
     let mut vmmap = cage.vmmap.write();
     let flags = (MAP_PRIVATE | MAP_ANONYMOUS) as i32;
     let rw = PROT_READ | PROT_WRITE;
     // (first page, npages, prot)
-    let layout_entries: &[(u32, u32, i32)] = &[
+    let layout_entries: &[(usize, usize, i32)] = &[
         (0, 64, PROT_READ),
         (64, 192, rw),
         (DATA_FIRST_PAGE, 512, rw),
@@ -112,7 +89,7 @@ fn init() -> (u64, u64) {
     })
 }
 
-fn data_addr(base: u64, page: u32) -> u64 {
+fn data_addr(base: u64, page: usize) -> u64 {
     base + ((DATA_FIRST_PAGE + page) as u64) * PAGESIZE as u64
 }
 
@@ -203,7 +180,7 @@ fn bench_strncpy(c: &mut Criterion) {
             b.iter_custom(|iters| {
                 run_concurrent(n, iters, |t| {
                     // separate destination page per thread
-                    let dst = data_addr(dst_base, 16 + t as u32) + STR_PAGE_OFFSET;
+                    let dst = data_addr(dst_base, 16 + t) + STR_PAGE_OFFSET;
                     let _ = black_box(strncpy(black_box(src), dst));
                 })
             })

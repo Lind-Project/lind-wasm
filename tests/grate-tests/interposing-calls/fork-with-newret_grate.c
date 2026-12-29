@@ -82,7 +82,7 @@ int main(int argc, char *argv[]) {
         assert(0);
     } else if (pid == 0) {
         int cageid = getpid();
-        // Set the clone (syscallnum=56) of this cage to call this grate
+        // Set the clone3 (syscallnum=435) of this cage to call this grate
         // function fork_grate 
         // Syntax of register_handler:
         // <targetcage, targetcallnum, this_grate_id, fn_ptr_u64)>

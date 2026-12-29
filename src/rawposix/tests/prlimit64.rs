@@ -1,13 +1,7 @@
-use cage::memory::vmmap::Vmmap;
-use cage::timer::IntervalTimer;
 use cage::{add_cage, cagetable_init, get_cage, remove_cage, Cage};
-use dashmap::DashMap;
-use parking_lot::{Mutex, RwLock};
 use rawposix::sys_calls::prlimit64_syscall;
 use std::mem::{offset_of, size_of};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use sysdefs::constants::lind_platform_const::{
     MAX_CAGEID, MAX_LINEAR_MEMORY_SIZE, RUNTIME_TYPE_MPK, RUNTIME_TYPE_WASMTIME, UNUSED_ARG,
     UNUSED_ID,
@@ -57,30 +51,7 @@ fn prlimit64_uses_calling_cage_runtime_layout() {
     cagetable_init();
     add_cage(
         1,
-        Cage {
-            cageid: 1,
-            parent: 1,
-            cwd: RwLock::new(Arc::new(PathBuf::from("/"))),
-            umask: std::sync::atomic::AtomicU32::new(0o022),
-            rev_shm: Mutex::new(Vec::new()),
-            signalhandler: DashMap::new(),
-            sigset: AtomicU64::new(0),
-            pending_signals: RwLock::new(vec![]),
-            epoch_handler: DashMap::new(),
-            os_tid_map: DashMap::new(),
-            main_threadid: RwLock::new(0),
-            interval_timer: IntervalTimer::new(1),
-            zombies: Mutex::new(vec![]),
-            wait_cond: parking_lot::Condvar::new(),
-            child_num: AtomicU64::new(0),
-            vmmap: RwLock::new(Vmmap::new()),
-            final_exit_status: RwLock::new(None),
-            exit_group_initiated: AtomicBool::new(false),
-            last_thread_id: std::sync::atomic::AtomicI32::new(cage::MAIN_THREAD_ID),
-            is_dead: AtomicBool::new(false),
-            grate_inflight: AtomicU64::new(0),
-            runtime_type: AtomicU64::new(RUNTIME_TYPE_WASMTIME),
-        },
+        Cage::new(1, 1, "/".into(), RUNTIME_TYPE_WASMTIME),
     );
     let cage = get_cage(1).unwrap();
     let resources = [

@@ -209,4 +209,5 @@ pub const SYSCALL_TABLE: &[(u64, RawCallFunc)] = &[
         syscall_const::COPY_FILE_RANGE_SYSCALL as u64,
         copy_file_range_syscall,
     ),
+    (syscall_const::CLONE3_SYSCALL as u64, fork_syscall),
 ];

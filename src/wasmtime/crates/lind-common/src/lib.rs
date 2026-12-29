@@ -205,7 +205,7 @@ fn add_syscall_to_linker<
             );
 
             if call_number as i32 == CLONE3_SYSCALL {
-                // Save the grate-defined return value produced by the normal clone3 execution. 
+                // Save the grate-defined return value produced by the normal clone execution. 
                 // The guest-visible parent return is produced later during Asyncify rewind 
                 // replay, so this value must be carried across that boundary.
                 // NOTE: glibc uses pid_t for the return value of clone. Thus, retval is always

@@ -79,8 +79,8 @@ pub enum MemoryBackingType {
 /// permissions, file offset, file size, shared memory ID, and backing fields to distinguish memory types.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct VmmapEntry {
-    pub page_num: usize,    // Base virtual address shifted right by NACL_PAGESHIFT
-    pub npages: usize,      // Number of pages in this mapping
+    pub page_num: usize,  // Base virtual address shifted right by NACL_PAGESHIFT
+    pub npages: usize,    // Number of pages in this mapping
     pub prot: i32,        // Current memory protection flags (read/write/execute)
     pub maxprot: i32,     // Maximum allowed protection flags
     pub flags: i32,       // Memory mapping flags (shared/private/fixed/anonymous)
@@ -251,7 +251,8 @@ pub trait VmmapOps {
     fn last_entry(&self) -> Option<(&Interval<usize>, &VmmapEntry)>;
 
     // Method to iterate over entries in both directions
-    fn double_ended_iter(&self) -> impl DoubleEndedIterator<Item = (&Interval<usize>, &VmmapEntry)>;
+    fn double_ended_iter(&self)
+        -> impl DoubleEndedIterator<Item = (&Interval<usize>, &VmmapEntry)>;
 
     // Method to iterate over mutable entries in both directions
     fn double_ended_iter_mut(
@@ -285,18 +286,15 @@ pub trait VmmapOps {
 /// Fields:
 /// - entries: NoditMap storing the memory regions indexed by page number
 /// - cached_entry: Optional cached entry for performance optimization
-/// - base_address: Optional base address for WASM memory
-/// - logical_offset: Distance between the system addresses and the user
-///   addresses of this cage (see `set_logical_offset`)
+/// - host_base and guest_base: addresses of page zero in each address space
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Vmmap {
     pub entries: NoditMap<usize, Interval<usize>, VmmapEntry>, // Keyed by `page_num`
-    pub cached_entry: Option<VmmapEntry>,                  // TODO: is this still needed?
-    // Use Option for safety
-    pub base_address: Option<usize>, // wasm base address. None means uninitialized yet
-    // `sys - user`, wrapping. Nonzero for MPK cages forked in-process (gs-fork),
-    // whose guest addresses refer to the memory of the cage they were forked from.
-    pub logical_offset: usize,
+    pub cached_entry: Option<VmmapEntry>,                      // TODO: is this still needed?
+    /// Host address of page zero, set when the runtime installs the mapping.
+    pub host_base: Option<usize>,
+    /// Guest-visible address of page zero (zero for Wasm linear memory).
+    pub guest_base: usize,
 
     pub start_address: usize, // start address of valid vmmap address range
     pub end_address: usize,   // end address of valid vmmap address range
@@ -312,8 +310,8 @@ impl Vmmap {
         Vmmap {
             entries: NoditMap::new(),
             cached_entry: None,
-            base_address: None,
-            logical_offset: 0,
+            host_base: None,
+            guest_base: 0,
             start_address: 0,
             end_address: DEFAULT_VMMAP_SIZE,
             heap_start: 0,
@@ -329,8 +327,8 @@ impl Vmmap {
     pub fn clear(&mut self) {
         self.entries = NoditMap::new();
         self.cached_entry = None;
-        self.base_address = None;
-        self.logical_offset = 0;
+        self.host_base = None;
+        self.guest_base = 0;
         self.start_address = 0;
         self.end_address = DEFAULT_VMMAP_SIZE;
         self.heap_start = 0;
@@ -364,13 +362,19 @@ impl Vmmap {
         npages & !(pages_per_map - 1)
     }
 
-    /// Sets the base address for WASM memory
-    ///
-    /// Arguments:
-    /// - base_address: The base address to set
-    pub fn set_base_address(&mut self, base_address: usize) {
-        // Store the provided base address
-        self.base_address = Some(base_address);
+    /// Install the host and guest addresses that refer to the same page zero.
+    pub fn set_bases(&mut self, host_base: usize, guest_base: usize) {
+        self.host_base = Some(host_base);
+        self.guest_base = guest_base;
+    }
+
+    /// Wasm glibc already translates pointer arguments to host addresses.
+    /// Native callers pass guest pointers. Preserve NULL in both ABIs.
+    pub fn guest_ptr_to_sys(&self, ptr: usize) -> usize {
+        if ptr == 0 || self.user_addr_bit_width == VmmapBitWidth::Vmmap32Bit {
+            return ptr;
+        }
+        ptr.wrapping_add(self.host_base.unwrap().wrapping_sub(self.guest_base))
     }
 
     /// Sets the offset that is added to user addresses to get system
@@ -414,20 +418,24 @@ impl Vmmap {
     ///
     /// Returns the corresponding system address
     pub fn user_to_sys(&self, address: usize) -> usize {
-        // Add base address to user address to get system address
-        match self.user_addr_bit_width {
-            VmmapBitWidth::Vmmap32Bit => {
-                //TODO: do we need to check here whether address is > u32::MAX? 
-                address
-                    .checked_add(self.base_address.unwrap())
-                    .expect("user_to_sys: address overflow")
-                    .wrapping_add(self.logical_offset)
-            }
-            VmmapBitWidth::Vmmap64Bit => {
-                // For 64-bit, user and system addresses are the same up to the logical offset.
-                address.wrapping_add(self.logical_offset)
-            }
+        self.checked_user_to_sys(address)
+            .expect("user_to_sys: address overflow")
+    }
+
+    pub fn checked_user_to_sys(&self, address: usize) -> Option<usize> {
+        if self.user_addr_bit_width == VmmapBitWidth::Vmmap32Bit {
+            u32::try_from(address).ok()?;
         }
+        let offset = address.checked_sub(self.guest_base)?;
+        self.host_base?.checked_add(offset)
+    }
+
+    /// Checks a guest byte range against this cage's reserved page interval.
+    pub fn contains_user_range(&self, address: usize, length: usize) -> bool {
+        let Some(host) = self.checked_user_to_sys(address) else {
+            return false;
+        };
+        self.calculate_page_range(host as u64, length).is_some()
     }
 
     /// Converts a system address to a user address
@@ -437,50 +445,34 @@ impl Vmmap {
     ///
     /// Returns the corresponding user space address
     pub fn sys_to_user(&self, address: usize) -> usize {
-        // Subtract base address from system address to get user address
-        match self.user_addr_bit_width {
-            VmmapBitWidth::Vmmap32Bit => {
-                address
-                    .wrapping_sub(self.logical_offset)
-                    .checked_sub(self.base_address.unwrap())
-                    .expect("sys_to_user: address underflow")
-            }
-            VmmapBitWidth::Vmmap64Bit => {
-                // For 64-bit, user and system addresses are the same up to the logical offset.
-                address.wrapping_sub(self.logical_offset)
-            }
-        }
+        let offset = address
+            .checked_sub(self.host_base.unwrap())
+            .expect("sys_to_user: address below host base");
+        let user = self
+            .guest_base
+            .checked_add(offset)
+            .expect("sys_to_user: address overflow");
+        assert!(
+            self.user_addr_bit_width == VmmapBitWidth::Vmmap64Bit || u32::try_from(user).is_ok(),
+            "sys_to_user: result exceeds 32-bit space"
+        );
+        user
     }
 
-
     pub fn page_num_to_user(&self, page_num: usize) -> usize {
-        match self.user_addr_bit_width {
-            VmmapBitWidth::Vmmap32Bit => {
-                (page_num << PAGESHIFT).wrapping_sub(self.logical_offset)
-            }
-            VmmapBitWidth::Vmmap64Bit => {
-                ((page_num << PAGESHIFT) + self.base_address.unwrap()).wrapping_sub(self.logical_offset)
-            }
-        }
+        self.guest_base + (page_num << PAGESHIFT)
     }
 
     pub fn user_to_page_num(&self, user_addr: usize) -> usize {
-        match self.user_addr_bit_width {
-            VmmapBitWidth::Vmmap32Bit => {
-                user_addr.wrapping_add(self.logical_offset) >> PAGESHIFT
-            }
-            VmmapBitWidth::Vmmap64Bit => {
-                (user_addr.wrapping_add(self.logical_offset) - self.base_address.unwrap()) >> PAGESHIFT
-            }
-        }
+        (user_addr - self.guest_base) >> PAGESHIFT
     }
 
     pub fn sys_to_page_num(&self, sys_addr: usize) -> usize {
-        (sys_addr - self.base_address.unwrap()) >> PAGESHIFT
+        (sys_addr - self.host_base.unwrap()) >> PAGESHIFT
     }
 
     pub fn page_num_to_sys(&self, page_num: usize) -> usize {
-        (page_num << PAGESHIFT) + self.base_address.unwrap()
+        (page_num << PAGESHIFT) + self.host_base.unwrap()
     }
 
     // Visits each entry in the vmmap, applying a visitor function to each entry
@@ -515,11 +507,15 @@ impl Vmmap {
     /// # Returns
     /// * `Some((page_num, npages))` - The starting page number and number of pages
     /// * `None` - If the calculation would overflow
-    fn calculate_page_range(&self, addr: usize, length: usize) -> Option<(usize, usize)> {
-        let page_num = self.sys_to_page_num(addr);
-        
-        let sys_end_addr = addr.checked_add(length)?.checked_add(PAGESIZE as usize - 1)?;
-        let end_page = self.sys_to_page_num(sys_end_addr);
+    pub fn calculate_page_range(&self, addr: u64, length: usize) -> Option<(usize, usize)> {
+        let addr = usize::try_from(addr).ok()?;
+        addr.checked_add(length)?;
+        let offset = addr.checked_sub(self.host_base?)?;
+        let page_num = offset >> PAGESHIFT;
+        let end_page = offset.checked_add(length)?.div_ceil(PAGESIZE as usize);
+        if page_num < self.start_address || end_page > self.end_address {
+            return None;
+        }
 
         let npages = end_page.checked_sub(page_num)?;
         Some((page_num, npages))
@@ -768,7 +764,6 @@ impl VmmapOps for Vmmap {
     /// - Ok(()) on success
     /// - Err(io::Error) on failure
     fn remove_entry(&mut self, page_num: usize, npages: usize) -> Result<(), io::Error> {
-        vmmap_debug!("remove_entry page_num={page_num} npages={npages}");
         // Call update() with remove flag set to true
         self.update(
             page_num,
@@ -933,7 +928,6 @@ impl VmmapOps for Vmmap {
     /// - Maintains mapping consistency during protection changes
     /// - Updates protection flags for fully contained pages
     fn change_prot(&mut self, page_num: usize, npages: usize, new_prot: i32) {
-        vmmap_debug!("change_prot page_num={page_num} npages={npages} new_prot={new_prot:#x}");
         // Calculate page range
         let new_region_end_page = page_num.saturating_add(npages).min(self.end_address); //if addition overflows, clamp to maximum integer value instead of wrapping
         let new_region_start_page = page_num;
@@ -1037,9 +1031,6 @@ impl VmmapOps for Vmmap {
     /// - true if mapping exists with compatible protection
     /// - false if mapping doesn't exist or protection is incompatible
     fn check_existing_mapping(&self, page_num: usize, npages: usize, prot: i32) -> bool {
-        vmmap_debug!(
-            "check_existing_mapping page_num={page_num} npages={npages} prot={prot:#x}"
-        );
         // Calculate end page and create interval for region
         let region_end_page = match page_num.checked_add(npages) {
             Some(end) => end,
@@ -1100,7 +1091,6 @@ impl VmmapOps for Vmmap {
     /// - Enforces PROT_READ when other protections are set
     /// - Handles partial overlaps and gaps
     fn check_addr_mapping(&mut self, page_num: usize, npages: usize, prot: i32) -> Option<usize> {
-        vmmap_debug!("check_addr_mapping page_num={page_num} npages={npages} prot={prot:#x}");
         // Calculate end page of region
         let region_end_page = match page_num.checked_add(npages) {
             Some(end) => end,
@@ -1209,7 +1199,9 @@ impl VmmapOps for Vmmap {
     /// Creates a double-ended iterator over all entries
     ///
     /// Returns an iterator that can traverse entries in both directions
-    fn double_ended_iter(&self) -> impl DoubleEndedIterator<Item = (&Interval<usize>, &VmmapEntry)> {
+    fn double_ended_iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&Interval<usize>, &VmmapEntry)> {
         // Return iterator over all entries
         self.entries.iter()
     }
@@ -1432,81 +1424,22 @@ impl VmmapOps for Vmmap {
 mod tests {
     fn test_vmmap() -> Vmmap {
         let mut vmmap = Vmmap::new();
-        vmmap.base_address = Some(0);
+        vmmap.set_bases(0, 0);
         vmmap
     }
 
     use super::*;
 
-    #[test]
-    fn test_vmmap_debug_logging() {
-        // Run in subprocesses to isolate the environment and global provider.
-        if std::env::var_os("LIND_VMMAP_DEBUG_TEST_CHILD").is_some() {
-            thread_local! {
-                static CONTEXT: std::cell::Cell<Option<(u64, u64)>> =
-                    const { std::cell::Cell::new(None) };
-            }
-            set_debug_context_provider(|| CONTEXT.get());
-            vmmap_debug!("unset");
-            CONTEXT.set(Some((1, 101)));
-            vmmap_debug!("first");
-            CONTEXT.set(Some((2, 101)));
-            vmmap_debug!("switched");
-            std::thread::spawn(|| {
-                CONTEXT.set(Some((3, 202)));
-                vmmap_debug!("other thread");
-            })
-            .join()
-            .unwrap();
-            vmmap_debug!("original thread");
-            return;
-        }
-
-        for enabled in [false, true] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child
-                .args([
-                    "--exact",
-                    "memory::vmmap::tests::test_vmmap_debug_logging",
-                    "--nocapture",
-                ])
-                .env("LIND_VMMAP_DEBUG_TEST_CHILD", "1");
-            if enabled {
-                child.env("LIND_VMMAP_DEBUG", "1");
-            } else {
-                child.env_remove("LIND_VMMAP_DEBUG");
-            }
-            let output = child.output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            let stderr = String::from_utf8(output.stderr).unwrap();
-            if enabled {
-                assert_eq!(
-                    stderr,
-                    concat!(
-                        "[vmmap cage=unknown ostid=unknown] unset\n",
-                        "[vmmap cage=1 ostid=101] first\n",
-                        "[vmmap cage=2 ostid=101] switched\n",
-                        "[vmmap cage=3 ostid=202] other thread\n",
-                        "[vmmap cage=2 ostid=101] original thread\n",
-                    )
-                );
-            } else {
-                assert!(stderr.is_empty(), "{stderr}");
-            }
-        }
-    }
-
     /// Test: A logical offset shifts user addresses relative to system addresses
     /// Expected: Conversions round-trip and map user addresses onto the copy
     /// Mirrors an MPK cage forked in-process into memory below its parent
     #[test]
-    fn test_logical_offset_shifts_user_addresses() {
+    fn test_relocated_native_addresses() {
         let root_base = 0x7ffe_8000_0000;
         let child_base = 0x7ffd_0000_0000;
         let mut vmmap = Vmmap::new();
         vmmap.user_addr_bit_width = VmmapBitWidth::Vmmap64Bit;
-        vmmap.set_base_address(child_base);
-        vmmap.set_logical_offset(child_base.wrapping_sub(root_base));
+        vmmap.set_bases(child_base, root_base);
 
         let user = root_base + 0x1234_5000;
         let sys = child_base + 0x1234_5000;
@@ -1516,8 +1449,23 @@ mod tests {
         assert_eq!(vmmap.page_num_to_user(0x1234_5000 >> PAGESHIFT), user);
         assert_eq!(vmmap.sys_to_page_num(sys), 0x1234_5000 >> PAGESHIFT);
 
+        assert_eq!(vmmap.guest_ptr_to_sys(user), sys);
+        assert_eq!(vmmap.guest_ptr_to_sys(0), 0);
+        assert_eq!(vmmap.checked_user_to_sys(root_base - 1), None);
         vmmap.clear();
-        assert_eq!(vmmap.logical_offset, 0);
+        assert_eq!(vmmap.host_base, None);
+        assert_eq!(vmmap.guest_base, 0);
+    }
+
+    #[test]
+    fn wasm_syscall_pointer_already_includes_host_base() {
+        let mut vmmap = Vmmap::new();
+        vmmap.set_bases(0x2_0000_0000, 0);
+        let host = vmmap.user_to_sys(0x1000);
+        assert_eq!(host, 0x2_0000_1000);
+        assert_eq!(vmmap.sys_to_user(host), 0x1000);
+        assert_eq!(vmmap.guest_ptr_to_sys(host), host);
+        assert_eq!(vmmap.checked_user_to_sys(0x1_0000_0000), None);
     }
 
     /// Test: Change protection on entire continuous region

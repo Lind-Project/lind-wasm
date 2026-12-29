@@ -21,6 +21,7 @@ The vmmap internally uses a [discrete interval tree](https://docs.rs/nodit/lates
 ### Why the Vmmap is Necessary
 
 Without a vmmap, syscalls like mmap() and munmap() could still be implemented using a greedy approach with memory.grow, similar to how other systems simulate file-backed mmap, as described above. However, this method would be unsuitable for multi-processing and would violate POSIX compliance, as we explain in this section.
+Futhermore, Lind aims to support more isolation mechanisms than only WASM. Thus, memory management should not rely on a runtime specific mechanism like memory.grow.
 
 #### fork()
 
