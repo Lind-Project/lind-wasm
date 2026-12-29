@@ -26,9 +26,10 @@
   "gsl_monte_vegas_state": 47,
   "gsl_root_fdfsolver": 48,
   "gsl_multiroot_fsolver": 49,
-  "gsl_multiroot_fdfsolver": 50
+  "gsl_multiroot_fdfsolver": 50,
+  "gsl_multimin_fminimizer": 51
  },
- "next_class_id": 51,
+ "next_class_id": 52,
  "modules": {
   "rng": {
    "rs_out": "stub/src/rng_generated.rs",
@@ -413,6 +414,37 @@
     "gsl_multiroot_fdfsolver_iterate",
     "gsl_multiroot_fdfsolver_root",
     "gsl_multiroot_fdfsolver_free"
+   ]
+  },
+  "multimin_fminimizer": {
+   "_comment": "Phase 8: N-dim minimization (simplex). gsl_multimin_function is a VHANDLE carrier (handler_shape multimin_f): double f(const gsl_vector* x, void*) \u2014 vector handle in, scalar out, STORED. set takes TWO vectors (x, step_size), both handles. type-pointer alloc nmsimplex2/nmsimplex/nmsimplex2rand + trailing size_t n. x() returns a gsl_vector handle; minimum() a double.",
+   "rs_out": "stub/src/multimin_fminimizer_generated.rs",
+   "shim_out": "generated/multimin_fminimizer_shim.inc.c",
+   "include_prefix": "gsl_multimin_fminimizer_",
+   "handle_class": "gsl_multimin_fminimizer",
+   "type_pointer": {
+    "ctor": "gsl_multimin_fminimizer_alloc",
+    "enum_type": "gsl_multimin_fminimizer_type",
+    "descriptors": [
+     "gsl_multimin_fminimizer_nmsimplex2",
+     "gsl_multimin_fminimizer_nmsimplex",
+     "gsl_multimin_fminimizer_nmsimplex2rand"
+    ],
+    "trailing_args": [
+     {
+      "name": "n",
+      "rust": "usize",
+      "c": "size_t",
+      "wire": "USize"
+     }
+    ]
+   },
+   "only": [
+    "gsl_multimin_fminimizer_set",
+    "gsl_multimin_fminimizer_iterate",
+    "gsl_multimin_fminimizer_minimum",
+    "gsl_multimin_fminimizer_x",
+    "gsl_multimin_fminimizer_free"
    ]
   }
  }

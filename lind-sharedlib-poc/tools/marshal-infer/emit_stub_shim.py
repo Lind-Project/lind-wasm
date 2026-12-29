@@ -602,13 +602,71 @@ fn {hd['fdf']}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
 }}
 '''
 
+def callback_vhandle_multimin_f_infra_rust(carrier, spec):
+    """Rust infra for a VHANDLE carrier with handler_shape multimin_f: double f(const gsl_vector* x,
+    void* params) — a gsl_vector handle IN, a scalar OUT. Same 3-tuple store/guard as multiroot_f; the
+    handler copies x into a host buffer (served to the app via CALLBACK_BORROWED), runs the app's f, and
+    writes the returned double into a guest scratch slot (a[1]). n comes from the active binding."""
+    g = carrier_rust_struct(carrier) + "Guard"
+    stack, slot, handler = spec["active_stack"], spec["slot"], spec["handler"]
+    return f'''// --- @generated vhandle callback infra for {carrier}: double f(const gsl_vector*, void*) ---
+thread_local! {{
+    static {stack}: core::cell::RefCell<Vec<(usize, usize, usize)>> =
+        const {{ core::cell::RefCell::new(Vec::new()) }};
+}}
+// RAII: push the active (f, params, n) for one guest call (set/iterate), pop on drop.
+struct {g};
+impl {g} {{
+    fn from_parts(fp: usize, pp: usize, n: usize) -> Self {{
+        {stack}.with(|st| st.borrow_mut().push((fp, pp, n)));
+        {g}
+    }}
+}}
+impl Drop for {g} {{
+    fn drop(&mut self) {{ {stack}.with(|st| {{ st.borrow_mut().pop(); }}); }}
+}}
+
+// slot {slot}: multimin f(x, params) -> double. a = [guest x*, guest &result double]. n from the active binding.
+fn {handler}(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {{
+    let (xv, rv) = (a[0], a[1]);
+    let (fp, pp, n) = {stack}.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0)));
+    let (x_stride, x_data) = match ctx.read_bytes(xv, 12) {{
+        Some(h) if h.len() == 12 => (
+            u32::from_le_bytes(h[4..8].try_into().unwrap()) as i32,
+            u32::from_le_bytes(h[8..12].try_into().unwrap()) as i32,
+        ),
+        _ => return -1,
+    }};
+    let mut xbuf = vec![0f64; n];
+    for i in 0..n {{
+        let off = x_data + (i as i32) * x_stride * 8;
+        match ctx.read_bytes(off, 8) {{
+            Some(b) if b.len() == 8 => xbuf[i] = f64::from_le_bytes(b.try_into().unwrap()),
+            _ => return -1,
+        }}
+    }}
+    let x_sent = xbuf.as_ptr() as usize;
+    CALLBACK_BORROWED.with(|b| {{ b.borrow_mut().insert(x_sent, n); }});
+    let v = if fp != 0 {{
+        // SAFETY: fp is the app's native objective; C ABI double(const gsl_vector*, void*).
+        let f: extern "C" fn(*const c_void, *mut c_void) -> f64 = unsafe {{ core::mem::transmute(fp) }};
+        f(x_sent as *const c_void, pp as *mut c_void)
+    }} else {{ 0.0 }};
+    ctx.write_bytes(rv, &v.to_le_bytes());   // host wrote f(x) into the guest scratch double
+    CALLBACK_BORROWED.with(|b| {{ b.borrow_mut().remove(&x_sent); }});
+    0
+}}
+'''
+
 def callback_vhandle_infra_rust(carrier, spec):
     """Per-carrier Rust infra for a VHANDLE carrier: the active-binding stack, RAII guard, and the
-    copy-in/out slot handler(s). `handler_shape` picks the ABI: multiroot_f (one callback, vec->vec)
-    or multiroot_fdf (three callbacks f/df/fdf where df/fdf write a gsl_matrix Jacobian)."""
+    copy-in/out slot handler(s). `handler_shape` picks the ABI: multiroot_f (one callback, vec->vec),
+    multimin_f (vec->scalar), or multiroot_fdf (three callbacks f/df/fdf, df/fdf write a gsl_matrix)."""
     shape = spec.get("handler_shape", "multiroot_f")
     if shape == "multiroot_fdf":
         return callback_vhandle_fdf_infra_rust(carrier, spec)
+    if shape == "multimin_f":
+        return callback_vhandle_multimin_f_infra_rust(carrier, spec)
     if shape != "multiroot_f":
         sys.exit(f"ERROR: unknown vhandle handler_shape {shape!r} for {carrier}")
     g = carrier_rust_struct(carrier) + "Guard"
@@ -680,6 +738,21 @@ def callback_vhandle_infra_c(carrier, spec):
     shape = spec.get("handler_shape", "multiroot_f")
     if shape == "multiroot_fdf":
         return callback_vhandle_fdf_infra_c(carrier, spec)
+    if shape == "multimin_f":
+        tag, slot, tramp = spec["struct_tag"], spec["slot"], spec["trampoline"]
+        return f'''// --- @generated vhandle callback infra for {carrier} (shape: multimin_f) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct {tag} {{ double (*f)(const struct gsl_vector *x, void *params); size_t n; void *params; }};
+typedef struct {tag} {carrier};
+__attribute__((export_name("{tramp}")))
+double {tramp}(const struct gsl_vector *x, void *params) {{
+    (void)params;
+    double io;                                          // scratch for the scalar result
+    __lind_upcall({slot}, (int)(intptr_t)x, (int)(intptr_t)&io, 0);
+    return io;                                          // host wrote f(x) into io
+}}
+'''
     if shape != "multiroot_f":
         sys.exit(f"ERROR: unknown vhandle handler_shape {shape!r} for {carrier}")
     tag, slot, tramp = spec["struct_tag"], spec["slot"], spec["trampoline"]

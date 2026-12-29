@@ -134,6 +134,17 @@ int         gsl_multiroot_fdfsolver_iterate(void *s);
 gsl_vector *gsl_multiroot_fdfsolver_root(void *s);
 void        gsl_multiroot_fdfsolver_free(void *s);
 
+/* Phase 8: gsl_multimin_fminimizer (simplex) — the objective takes a gsl_vector and returns a scalar
+ * (vhandle vec-in/scalar-out). set() also takes a step-size gsl_vector. */
+typedef struct { double (*f)(const gsl_vector *x, void *params); size_t n; void *params; } gsl_multimin_function;
+extern void *gsl_multimin_fminimizer_nmsimplex2;   /* library-owned type descriptor (opaque) */
+void       *gsl_multimin_fminimizer_alloc(void *T, size_t n);
+int         gsl_multimin_fminimizer_set(void *s, gsl_multimin_function *f, const gsl_vector *x, const gsl_vector *step_size);
+int         gsl_multimin_fminimizer_iterate(void *s);
+double      gsl_multimin_fminimizer_minimum(void *s);
+gsl_vector *gsl_multimin_fminimizer_x(void *s);
+void        gsl_multimin_fminimizer_free(void *s);
+
 /* native integrands — never seen by the sandbox; the host runs them via the upcall */
 /* Rosenbrock system: f0 = 1 - x0, f1 = 10*(x1 - x0^2); root at (1, 1). Reads x and writes f
  * via gsl_vector_get/set — those resolve to host memory while inside the callback. */
@@ -154,6 +165,12 @@ static int rosenbrock_df(const gsl_vector *x, void *p, gsl_matrix *J) {
 }
 static int rosenbrock_fdf(const gsl_vector *x, void *p, gsl_vector *f, gsl_matrix *J) {
     rosenbrock_f(x, p, f); rosenbrock_df(x, p, J); return 0;
+}
+/* Paraboloid f(x,y) = (x-1)^2 + (y-2)^2 — minimum 0 at (1,2). Reads a gsl_vector, returns a scalar. */
+static double parab2(const gsl_vector *v, void *p) {
+    (void)p;
+    double x = gsl_vector_get(v, 0), y = gsl_vector_get(v, 1);
+    return (x - 1.0) * (x - 1.0) + (y - 2.0) * (y - 2.0);
 }
 static double mc_one(double *x, size_t dim, void *p) { (void)x; (void)dim; (void)p; return 1.0; } /* ∫ over unit box = 1, variance 0 */
 static double fdf_f(double x, void *p)  { (void)p; return x * x - 2.0; }                           /* root = sqrt(2) */
@@ -394,6 +411,33 @@ int main(void) {
         total++; pass += rc3;
         printf("multiroot_fdf hybridsj: Rosenbrock root=(%.9f,%.9f) (iters=%d, st=%d, expect (1,1)) -> %s\n",
                r0, r1, it, st, rc3 ? "PASS" : "FAIL");
+    }
+
+    /* Phase 8 (vhandle vec-in/scalar-out, slot 787): minimize (x-1)^2+(y-2)^2 with the Nelder-Mead
+     * simplex (no gradient) -> (1,2). The objective reads a gsl_vector and returns a double; the host
+     * handler copies x out, runs it, writes the scalar back. set() also passes a step-size vector. */
+    {
+        gsl_multimin_function MM = { parab2, 2, 0 };
+        gsl_vector *x0 = gsl_vector_alloc(2);
+        gsl_vector_set(x0, 0, 5.0); gsl_vector_set(x0, 1, 5.0);
+        gsl_vector *step = gsl_vector_alloc(2);
+        gsl_vector_set(step, 0, 1.0); gsl_vector_set(step, 1, 1.0);
+        void *mm = gsl_multimin_fminimizer_alloc(gsl_multimin_fminimizer_nmsimplex2, 2);
+        gsl_multimin_fminimizer_set(mm, &MM, x0, step);
+        int it = 0, st = 0;
+        for (it = 1; it <= 400; it++) {
+            st = gsl_multimin_fminimizer_iterate(mm);
+            if (st) break;
+            if (gsl_multimin_fminimizer_minimum(mm) < 1e-10) break;
+        }
+        gsl_vector *best = gsl_multimin_fminimizer_x(mm);
+        double bx = gsl_vector_get(best, 0), by = gsl_vector_get(best, 1);
+        gsl_multimin_fminimizer_free(mm);
+        gsl_vector_free(x0); gsl_vector_free(step);
+        int rc4 = near(bx, 1.0, 1e-3) && near(by, 2.0, 1e-3);
+        total++; pass += rc4;
+        printf("multimin nmsimplex2: min of (x-1)^2+(y-2)^2 at (%.6f,%.6f) (iters=%d, st=%d, expect (1,2)) -> %s\n",
+               bx, by, it, st, rc4 ? "PASS" : "FAIL");
     }
 
     printf("-----------------------------------------------------\n");

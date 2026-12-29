@@ -24652,11 +24652,16 @@
     },
     {
       "name":"gsl_multimin_fminimizer_set",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"handle","handle_class":"gsl_multimin_fminimizer"},
+        {"kind":"callback","carrier":"gsl_multimin_function"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg1 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg1: struct 'gsl_multimin_function' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg1: callback carrier 'gsl_multimin_function' — callback arg (trampoline emitted from config)"
       ]
     },
     {
@@ -45268,11 +45273,15 @@
     },
     {
       "name":"gsl_multimin_diff",
-      "decision":"force_local",
+      "decision":"marshal",
+      "ret":{"kind":"scalar","type":"int","size":4},
+      "args":[
+        {"kind":"callback","carrier":"gsl_multimin_function"},
+        {"kind":"handle","handle_class":"gsl_vector"},
+        {"kind":"handle","handle_class":"gsl_vector"}
+      ],
       "warnings":[
-        "arg0 field 'f': pointer to fn/unresolved — not marshalable",
-        "arg0: struct 'gsl_multimin_function' not fully resolvable — force_local",
-        "non-mappable component (by-value struct / nested pointer) — force_local"
+        "arg0: callback carrier 'gsl_multimin_function' — callback arg (trampoline emitted from config)"
       ]
     },
     {

@@ -372,6 +372,7 @@ include!("monte_vegas_generated.rs");       // Phase 5: GENERATED Monte Carlo (v
 include!("root_fdfsolver_generated.rs");    // Phase 6: GENERATED 1-D root finding WITH derivatives — FDF 3-callback carrier (stored)
 include!("multiroot_fsolver_generated.rs"); // Phase 7: GENERATED N-dim root finding — gsl_vector VHANDLE callback via copy-in/out
 include!("multiroot_fdfsolver_generated.rs"); // Phase 7: GENERATED multiroot_fdf — gsl_matrix Jacobian VHANDLE callback (copy-out)
+include!("multimin_fminimizer_generated.rs"); // Phase 8: GENERATED N-dim minimization (simplex) — gsl_vector VHANDLE callback (vec-in/scalar-out)
 include!("blas_float_generated.rs");       // Stage D2: single-precision BLAS over the float handles
 include!("wavelet.rs");                     // Stage F: wavelet transforms (type ptr + workspace + InOut)
 include!("rstat.rs");                       // Stage G: running statistics (single workspace handle)

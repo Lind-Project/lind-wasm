@@ -150,6 +150,54 @@ fn monte_func_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
     0
 }
 
+// --- @generated vhandle callback infra for gsl_multimin_function: double f(const gsl_vector*, void*) ---
+thread_local! {
+    static ACTIVE_MULTIMIN: core::cell::RefCell<Vec<(usize, usize, usize)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+// RAII: push the active (f, params, n) for one guest call (set/iterate), pop on drop.
+struct GslMultiminFunctionGuard;
+impl GslMultiminFunctionGuard {
+    fn from_parts(fp: usize, pp: usize, n: usize) -> Self {
+        ACTIVE_MULTIMIN.with(|st| st.borrow_mut().push((fp, pp, n)));
+        GslMultiminFunctionGuard
+    }
+}
+impl Drop for GslMultiminFunctionGuard {
+    fn drop(&mut self) { ACTIVE_MULTIMIN.with(|st| { st.borrow_mut().pop(); }); }
+}
+
+// slot 787: multimin f(x, params) -> double. a = [guest x*, guest &result double]. n from the active binding.
+fn multimin_f_upcall(ctx: &UpcallCtx, a: [i32; 3]) -> i32 {
+    let (xv, rv) = (a[0], a[1]);
+    let (fp, pp, n) = ACTIVE_MULTIMIN.with(|st| st.borrow().last().copied().unwrap_or((0, 0, 0)));
+    let (x_stride, x_data) = match ctx.read_bytes(xv, 12) {
+        Some(h) if h.len() == 12 => (
+            u32::from_le_bytes(h[4..8].try_into().unwrap()) as i32,
+            u32::from_le_bytes(h[8..12].try_into().unwrap()) as i32,
+        ),
+        _ => return -1,
+    };
+    let mut xbuf = vec![0f64; n];
+    for i in 0..n {
+        let off = x_data + (i as i32) * x_stride * 8;
+        match ctx.read_bytes(off, 8) {
+            Some(b) if b.len() == 8 => xbuf[i] = f64::from_le_bytes(b.try_into().unwrap()),
+            _ => return -1,
+        }
+    }
+    let x_sent = xbuf.as_ptr() as usize;
+    CALLBACK_BORROWED.with(|b| { b.borrow_mut().insert(x_sent, n); });
+    let v = if fp != 0 {
+        // SAFETY: fp is the app's native objective; C ABI double(const gsl_vector*, void*).
+        let f: extern "C" fn(*const c_void, *mut c_void) -> f64 = unsafe { core::mem::transmute(fp) };
+        f(x_sent as *const c_void, pp as *mut c_void)
+    } else { 0.0 };
+    ctx.write_bytes(rv, &v.to_le_bytes());   // host wrote f(x) into the guest scratch double
+    CALLBACK_BORROWED.with(|b| { b.borrow_mut().remove(&x_sent); });
+    0
+}
+
 // --- @generated vhandle callback infra for gsl_multiroot_function: int f(const gsl_vector*, void*, gsl_vector*) ---
 thread_local! {
     static ACTIVE_MULTIROOT: core::cell::RefCell<Vec<(usize, usize, usize)>> =
@@ -426,6 +474,7 @@ pub fn register_callback_upcalls() {
     register_upcall(781, Box::new(fdf_df_upcall));
     register_upcall(782, Box::new(fdf_fdf_upcall));
     register_upcall(779, Box::new(monte_func_upcall));
+    register_upcall(787, Box::new(multimin_f_upcall));
     register_upcall(783, Box::new(multiroot_f_upcall));
     register_upcall(784, Box::new(mrfdf_f_upcall));
     register_upcall(785, Box::new(mrfdf_df_upcall));

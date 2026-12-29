@@ -55,6 +55,19 @@ double lind_monte_f(double *x, size_t dim, void *params) {
     return io[dim];                                     // host wrote f(x) into io[dim]
 }
 
+// --- @generated vhandle callback infra for gsl_multimin_function (shape: multimin_f) ---
+#include <stdint.h>
+struct gsl_vector;                                      // incomplete; only pointers cross here
+struct gsl_multimin_function_s { double (*f)(const struct gsl_vector *x, void *params); size_t n; void *params; };
+typedef struct gsl_multimin_function_s gsl_multimin_function;
+__attribute__((export_name("lind_multimin_f")))
+double lind_multimin_f(const struct gsl_vector *x, void *params) {
+    (void)params;
+    double io;                                          // scratch for the scalar result
+    __lind_upcall(787, (int)(intptr_t)x, (int)(intptr_t)&io, 0);
+    return io;                                          // host wrote f(x) into io
+}
+
 // --- @generated vhandle callback infra for gsl_multiroot_function (shape: multiroot_f) ---
 #include <stdint.h>
 struct gsl_vector;                                      // incomplete; only pointers cross here
