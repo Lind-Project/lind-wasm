@@ -15,6 +15,8 @@ pub const LINDFS_ROOT: &str = "/home/lind/lind-wasm/lindfs";
 /// in `fdtables`. Used to distinguish kernel-backed FDs from fully virtual ones
 /// (e.g., in-memory pipes).
 pub const FDKIND_KERNEL: u32 = 0;
+/// An io_uring instance; the underfd is the memfd holding the cage-facing rings.
+pub const FDKIND_IOURING: u32 = 1;
 /// Maximum allowed Cage ID.  
 /// This limit is inherited from earlier implementations and may be
 /// adjusted in the future.

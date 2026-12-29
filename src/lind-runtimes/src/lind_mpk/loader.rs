@@ -435,8 +435,8 @@ pub fn build_process_auxv(
 //loads the custom ld.so and the application binary into memory
 //returns the entry point of ld.so
 pub fn mpk_load_ldso_and_binary_inplace(ldso_path: &str, binary_path: &str, vmmap: &mut Vmmap) -> Result<u64> {
-	if vmmap.base_address.is_none() {
-		bail!("vmmap base_address must be initialized before loading ELF images");
+	if vmmap.host_base.is_none() {
+		bail!("vmmap host_base must be initialized before loading ELF images");
 	}
 
 	let ldso = map_elf_into_vmmap(vmmap, Path::new(ldso_path))?;
@@ -449,8 +449,8 @@ pub fn mpk_load_ldso_and_binary_with_info(
 	binary_path: &str,
 	vmmap: &mut Vmmap,
 ) -> Result<LoadedImagesInfo> {
-	if vmmap.base_address.is_none() {
-		bail!("vmmap base_address must be initialized before loading ELF images");
+	if vmmap.host_base.is_none() {
+		bail!("vmmap host_base must be initialized before loading ELF images");
 	}
 
 	let ldso = map_elf_into_vmmap(vmmap, Path::new(ldso_path))?;
@@ -658,7 +658,7 @@ mod tests {
 		assert_ne!(base, libc::MAP_FAILED);
 
 		let mut vmmap = Vmmap::new();
-		vmmap.set_base_address(base as usize);
+		vmmap.set_bases(base as usize, base as usize);
 		vmmap.user_addr_bit_width = cage::VmmapBitWidth::Vmmap64Bit;
 		vmmap.start_address = 0;
 		vmmap.end_address = mapped_size >> PAGESHIFT;

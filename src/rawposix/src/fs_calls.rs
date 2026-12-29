@@ -16,7 +16,7 @@ use sysdefs::constants::fs_const::{
 };
 
 use sysdefs::constants::lind_platform_const::{
-    FDKIND_KERNEL, MAXFD, RAWPOSIX_CAGEID, UNUSED_ARG, UNUSED_ID, UNUSED_NAME, WASMTIME_CAGEID,
+    FDKIND_IOURING, FDKIND_KERNEL, MAXFD, RAWPOSIX_CAGEID, UNUSED_ARG, UNUSED_ID, UNUSED_NAME, WASMTIME_CAGEID,
 };
 use sysdefs::constants::syscall_const::{MMAP_SYSCALL, MPROTECT_SYSCALL};
 use sysdefs::constants::sys_const::{DEFAULT_GID, DEFAULT_UID, SIGPIPE};
@@ -910,6 +910,9 @@ pub extern "C" fn mmap_syscall(
         return syscall_error(Errno::EINVAL, "mmap", "length overflow") as i64;
     };
 
+    // Keep a selected range reserved until both the host mapping and vmmap
+    // entry are in place, so concurrent allocations cannot choose it as well.
+    let mut vmmap = cage.vmmap.write();
     let mut useraddr = addr;
     // if MAP_FIXED is not set, then we need to find an address for the user
     if flags & MAP_FIXED as i32 == 0 {
@@ -939,11 +942,7 @@ pub extern "C" fn mmap_syscall(
         useraddr = vmmap.page_num_to_user(space.start());
     }
 
-    if !cage
-        .vmmap
-        .read()
-        .contains_user_range(useraddr, rounded_length)
-    {
+    if !vmmap.contains_user_range(useraddr, rounded_length) {
         return syscall_error(Errno::EINVAL, "mmap", "address range outside cage") as i64;
     }
 
@@ -982,7 +981,6 @@ pub extern "C" fn mmap_syscall(
             panic!("MAP_FIXED not fixed");
         }
 
-        let mut vmmap = cage.vmmap.write();
         let backing = {
             if flags as u32 & MAP_ANONYMOUS > 0 {
                 MemoryBackingType::Anonymous
@@ -1347,10 +1345,6 @@ pub extern "C" fn brk_syscall(
             cageid,
             new_heap_end_sys,
             (old_brk_page - brk_page) * PAGESIZE as usize,
-            PROT_NONE,
-            (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as i32,
-            -1,
-            0,
         );
 
         if ret < 0 {
@@ -3307,7 +3301,14 @@ pub extern "C" fn dup_syscall(
         return syscall_error(Errno::EBADF, "dup", "Bad File Descriptor") as i64;
     }
     let vfd = wrappedvfd.unwrap();
-    let ret_kernelfd = unsafe { libc::dup(vfd.underfd as i32) };
+    // A ring is identified by its underfd, so its duplicates share it, like
+    // the ones made by dup2.
+    let shares_underfd = vfd.fdkind == FDKIND_IOURING;
+    let ret_kernelfd = if shares_underfd {
+        vfd.underfd as i32
+    } else {
+        unsafe { libc::dup(vfd.underfd as i32) }
+    };
     if ret_kernelfd < 0 {
         return handle_errno(get_errno(), "dup") as i64;
     }
@@ -3316,8 +3317,10 @@ pub extern "C" fn dup_syscall(
     match fdtables::get_unused_virtual_fd(cageid, vfd.fdkind, ret_kernelfd as u64, false, 0) {
         Ok(ret_vfd) => ret_vfd as i64,
         Err(_) => {
-            unsafe {
-                libc::close(ret_kernelfd);
+            if !shares_underfd {
+                unsafe {
+                    libc::close(ret_kernelfd);
+                }
             }
             syscall_error(Errno::EMFILE, "dup", "Too many open files") as i64
         }
@@ -5354,10 +5357,6 @@ pub extern "C" fn shmat_syscall(
         return (syscall_error(Errno::ENOMEM, "shmat", "no memory") as i32) as i64;
     }
     let space = result.unwrap();
-
-    // Convert the user address into a system address.
-    // Read the virtual memory map to access the user address space.
-    let vmmap = cage.vmmap.read();
 
     // Update the user address to the start of the allocated memory space.
     useraddr = vmmap.page_num_to_user(space.start());

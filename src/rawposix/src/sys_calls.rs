@@ -10,6 +10,9 @@ use libc::sched_yield;
 use parking_lot::RwLock;
 use std::ffi::CString;
 use std::sync::atomic::Ordering::*;
+use dashmap::DashMap;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysdefs::constants::err_const::{get_errno, handle_errno, syscall_error, Errno, VERBOSE};
@@ -347,6 +350,8 @@ pub extern "C" fn exec_syscall(
 /// exec never returns on success, so its runtime calls this itself after
 /// tearing down the old image.
 pub fn exec_reset_cage_state(cageid: u64) {
+    // In-flight io_uring operations refer to the old image's memory.
+    crate::io_uring::cancel_cage(cageid);
     fdtables::empty_fds_for_exec(cageid);
 
     let selfcage = get_cage(cageid).unwrap();

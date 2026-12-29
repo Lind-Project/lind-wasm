@@ -6,7 +6,15 @@
 use crate::cage::get_cage;
 use lind_if::{CageId, LindCore, LindRuntime, ThreadId};
 use std::sync::atomic::Ordering;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
+
+static CAGE_TEARDOWN_HOOK: OnceLock<fn(u64)> = OnceLock::new();
+
+/// Installs a hook run when a cage's last thread has exited, before its memory
+/// is released. It must stop any host activity that still uses that memory.
+pub fn set_cage_teardown_hook(hook: fn(u64)) {
+    let _ = CAGE_TEARDOWN_HOOK.set(hook);
+}
 
 static RUNTIMES: RwLock<Vec<(u64, &'static dyn LindRuntime)>> = RwLock::new(Vec::new());
 
@@ -49,6 +57,9 @@ impl LindCore for CageCore {
                 while cage.grate_inflight.load(Ordering::Acquire) > 0 {
                     std::hint::spin_loop();
                 }
+            }
+            if let Some(hook) = CAGE_TEARDOWN_HOOK.get() {
+                hook(cage_id);
             }
             if let Some(runtime) = cage_runtime(cage_id) {
                 // The cage is finalized regardless; a runtime that cannot

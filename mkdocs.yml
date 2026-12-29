@@ -28,6 +28,7 @@ nav:
     - Grate API: internal/grate-api.md
     - Clamping: internal/clamping.md
     - RawPOSIX: internal/rawposix.md
+    - io_uring: internal/io_uring.md
     - Multi-Processing: internal/multiprocess-support.md
     - Signals: internal/signals.md
     - Memory: internal/memory.md

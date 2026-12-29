@@ -573,7 +573,12 @@ mod memory_dispatch_tests {
             {
                 let mut vmmap = cage.vmmap.write();
                 vmmap.clear();
-                vmmap.set_base_address(reservation as usize);
+                let guest_base = if runtime == threei_const::RUNTIME_TYPE_WASMTIME {
+                    0
+                } else {
+                    reservation as usize
+                };
+                vmmap.set_bases(reservation as usize, guest_base);
                 vmmap.user_addr_bit_width = if runtime == threei_const::RUNTIME_TYPE_WASMTIME {
                     VmmapBitWidth::Vmmap32Bit
                 } else {

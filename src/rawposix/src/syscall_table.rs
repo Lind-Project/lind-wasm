@@ -22,6 +22,9 @@ use super::fs_calls::{
     write_syscall, writev_syscall,
 };
 use super::init::RawCallFunc;
+use super::io_uring::{
+    io_uring_enter_syscall, io_uring_register_syscall, io_uring_setup_syscall,
+};
 use super::net_calls::{
     accept4_syscall, accept_syscall, bind_syscall, connect_syscall, epoll_create1_syscall,
     epoll_create_syscall, epoll_ctl_syscall, epoll_wait_syscall, gethostname_syscall,
@@ -210,4 +213,16 @@ pub const SYSCALL_TABLE: &[(u64, RawCallFunc)] = &[
         copy_file_range_syscall,
     ),
     (syscall_const::CLONE3_SYSCALL as u64, fork_syscall),
+    (
+        syscall_const::IO_URING_SETUP_SYSCALL as u64,
+        io_uring_setup_syscall,
+    ),
+    (
+        syscall_const::IO_URING_ENTER_SYSCALL as u64,
+        io_uring_enter_syscall,
+    ),
+    (
+        syscall_const::IO_URING_REGISTER_SYSCALL as u64,
+        io_uring_register_syscall,
+    ),
 ];

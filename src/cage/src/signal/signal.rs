@@ -394,6 +394,38 @@ pub fn signal_check_trigger(cageid: u64) -> bool {
     }
 }
 
+/// Like `signal_check_trigger`, but also notices that the calling thread has
+/// been told to exit (or take a signal), whichever thread of the cage it is.
+/// Blocking host loops that any thread can enter should use this.
+pub fn thread_check_trigger(cageid: u64) -> bool {
+    #[cfg(feature = "disable_signals")]
+    return false;
+
+    #[cfg(not(feature = "disable_signals"))]
+    {
+        if signal_check_trigger(cageid) {
+            return true;
+        }
+        let Some(cage) = get_cage(cageid) else {
+            return false;
+        };
+        let os_tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let Some(thread_id) = cage
+            .os_tid_map
+            .iter()
+            .find(|entry| *entry.value() == os_tid)
+            .map(|entry| *entry.key())
+        else {
+            return false;
+        };
+        cage.epoch_handler.get(&thread_id).is_some_and(|handler| {
+            let epoch = handler.load(Ordering::Acquire);
+            // SAFETY: see comment at `signal_epoch_trigger`
+            !epoch.is_null() && unsafe { *epoch > EPOCH_NORMAL }
+        })
+    }
+}
+
 // check if the signal of the cage is in blocked state
 // thread safety: this function will only be invoked by main thread of the cage
 //                but should still work fine if accessed by multiple threads
