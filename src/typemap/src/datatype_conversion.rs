@@ -731,7 +731,7 @@ pub fn sc_convert_arg_nullity(arg: u64, arg_cageid: u64, cageid: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use sysdefs::data::fs_struct::TimeVal;
     // A cage ID used by tests that don't depend on cage ID validation.
     const CAGE: u64 = 1;
 
@@ -826,5 +826,88 @@ mod tests {
 
         converted.rlim_cur = 2048;
         assert_eq!(limit.rlim_cur, 2048);
+    }
+    #[test]
+    fn sigset_null_is_none() {
+        assert!(sc_convert_sigset(0, CAGE, CAGE).is_none());
+    }
+
+    #[test]
+    fn sigset_round_trip() {
+        let mut set: SigsetType = 0b1010;
+        let addr = &mut set as *mut SigsetType as u64;
+
+        let converted = sc_convert_sigset(addr, CAGE, CAGE).unwrap();
+        assert_eq!(*converted, 0b1010);
+
+        *converted = 0xFF;
+        assert_eq!(set, 0xFF);
+    }
+
+    #[test]
+    fn itimerval_null_is_none() {
+        assert!(sc_convert_itimerval(0, CAGE, CAGE).is_none());
+        assert!(sc_convert_itimerval_mut(0, CAGE, CAGE).is_none());
+    }
+
+    #[test]
+    fn itimerval_round_trip() {
+        let mut timer = ITimerVal {
+            it_interval: TimeVal {
+                tv_sec: 1,
+                tv_usec: 500,
+            },
+            it_value: TimeVal {
+                tv_sec: 2,
+                tv_usec: 0,
+            },
+        };
+        let addr = &mut timer as *mut ITimerVal as u64;
+
+        let read_only = sc_convert_itimerval(addr, CAGE, CAGE).unwrap();
+        assert_eq!(read_only.it_interval.tv_sec, 1);
+        assert_eq!(read_only.it_interval.tv_usec, 500);
+        assert_eq!(read_only.it_value.tv_sec, 2);
+
+        let writable = sc_convert_itimerval_mut(addr, CAGE, CAGE).unwrap();
+        writable.it_value.tv_sec = 7;
+        assert_eq!(timer.it_value.tv_sec, 7);
+    }
+
+    #[test]
+    fn statdata_round_trip() {
+        let mut stat: StatData = unsafe { std::mem::zeroed() };
+        stat.st_ino = 42;
+        stat.st_mode = 0o100644;
+        let addr = &mut stat as *mut StatData as u64;
+
+        let converted = sc_convert_addr_to_statdata(addr, CAGE, CAGE).unwrap();
+        assert_eq!(converted.st_ino, 42);
+        assert_eq!(converted.st_mode, 0o100644);
+
+        converted.st_ino = 99;
+        assert_eq!(stat.st_ino, 99);
+    }
+
+    #[test]
+    fn fstatdata_round_trip() {
+        let mut fs: FSData = unsafe { std::mem::zeroed() };
+        let addr = &mut fs as *mut FSData as u64;
+
+        let converted = sc_convert_addr_to_fstatdata(addr, CAGE, CAGE).unwrap();
+        assert!(std::ptr::eq(converted, &fs));
+    }
+
+    #[test]
+    fn shmidstruct_round_trip() {
+        let mut shm: ShmidsStruct = unsafe { std::mem::zeroed() };
+        shm.shm_segsz = 4096;
+        let addr = &mut shm as *mut ShmidsStruct as u64;
+
+        let converted = sc_convert_addr_to_shmidstruct(addr, CAGE, CAGE).unwrap();
+        assert_eq!(converted.shm_segsz, 4096);
+
+        converted.shm_segsz = 8192;
+        assert_eq!(shm.shm_segsz, 8192);
     }
 }
