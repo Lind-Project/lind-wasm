@@ -1,0 +1,75 @@
+name: Crate unit tests
+
+# Runs `cargo test --lib --tests` for each Rust crate under src/, but only for
+# crates that changed in this PR or push (or that depend on a crate that did).
+# See .github/scripts/changed_crates.py for how crates are selected.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    outputs:
+      crates: ${{ steps.select.outputs.crates }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Select crates to test
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+          else
+            base="$PUSH_BEFORE_SHA"
+          fi
+
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            # No usable base commit (e.g. first push): test every crate.
+            changed=".github/workflows/crate-tests.yml"
+          else
+            changed="$(git diff --name-only "$base" HEAD)"
+          fi
+
+          crates="$(printf '%s\n' "$changed" | python3 .github/scripts/changed_crates.py)"
+          echo "Crates to test: $crates"
+          echo "crates=$crates" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: detect
+    if: needs.detect.outputs.crates != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(needs.detect.outputs.crates) }}
+    name: test (${{ matrix.crate }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src/${{ matrix.crate }} -> target
+
+      - name: cargo test
+        working-directory: src/${{ matrix.crate }}
+        # --lib --tests skips doctests, which currently contain many
+        # non-compilable examples.
+        run: cargo test --lib --tests
